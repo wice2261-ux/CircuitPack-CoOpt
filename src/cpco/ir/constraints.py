@@ -1,0 +1,71 @@
+"""Engine-independent constraints for PCB placement and routing."""
+
+from typing import Literal
+
+from pydantic import BaseModel, Field
+
+from .board import BBox2D
+
+
+class ModuleGroupConstraint(BaseModel):
+    pack_id: str
+    members: list[str]
+    mode: Literal["rigid", "elastic"] = "rigid"
+    # Each tuple is (dx_mm, dy_mm, d_angle_deg).
+    template_offsets_mm: dict[str, tuple[float, float, float]] = Field(default_factory=dict)
+    allow_edge_fallback_elastic: bool = True
+    edge_fallback_tolerance_mm: float = 2.0
+    core_locked_members: list[str] = Field(default_factory=list)
+
+
+class DiffPairConstraint(BaseModel):
+    name: str
+    positive_net: str
+    negative_net: str
+    flow_chain: list[str] = Field(default_factory=list)
+    width_mm: float = 0.15
+    gap_mm: float = 0.15
+    max_vias: int = 2
+
+
+class DecouplingConstraint(BaseModel):
+    cap_ref: str
+    target_ic: str
+    target_pin: str = ""
+    power_net: str = ""
+    max_dist_mm: float = 2.5
+
+
+class LayerPolicyConstraint(BaseModel):
+    policy: Literal["top_only", "prefer_top", "both"] = "prefer_top"
+    bottom_penalty: float = 50.0
+    locked_layers: dict[str, Literal["TOP", "BOTTOM"]] = Field(default_factory=dict)
+
+
+class SpatialLockConstraint(BaseModel):
+    comp_ref: str
+    lock_type: Literal["fixed", "board_edge", "forbid_zone"]
+    edge: Literal["LEFT", "RIGHT", "TOP", "BOTTOM", "ANY"] | None = None
+    zone_bbox: BBox2D | None = None
+
+
+class NetClassConstraint(BaseModel):
+    name: str
+    nets: list[str]
+    width_mm: float
+    clearance_mm: float
+    via_drill_mm: float = 0.3
+    via_diameter_mm: float = 0.6
+
+
+class ConstraintContract(BaseModel):
+    schema_version: str = "1.0"
+    name: str = "default"
+    preserve_schematic_pins: bool = True
+    module_groups: list[ModuleGroupConstraint] = Field(default_factory=list)
+    diff_pairs: list[DiffPairConstraint] = Field(default_factory=list)
+    decoupling: list[DecouplingConstraint] = Field(default_factory=list)
+    layer_policy: LayerPolicyConstraint = Field(default_factory=LayerPolicyConstraint)
+    spatial_locks: list[SpatialLockConstraint] = Field(default_factory=list)
+    net_classes: list[NetClassConstraint] = Field(default_factory=list)
+    notes: list[str] = Field(default_factory=list)
