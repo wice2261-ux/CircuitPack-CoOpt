@@ -1,0 +1,23 @@
+# Python & packaging
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.eggs/
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Workspace scratch & local deliverables (not part of open-source repo)
+work_temp/
+outputs/
+
+# OS & IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
