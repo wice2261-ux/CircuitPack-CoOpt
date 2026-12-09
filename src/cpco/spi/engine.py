@@ -1,5 +1,6 @@
 """Open Python and subprocess interfaces for placement and routing engines."""
 
+import os
 import shlex
 import subprocess
 from abc import ABC, abstractmethod
@@ -75,15 +76,18 @@ class _SubprocessEngine:
                         input_path.write_text(data, encoding="utf-8")
 
                 completed = subprocess.run(
-                    cmd, input="" if file_input else data, capture_output=True,
-                    text=True, encoding="utf-8", timeout=self.timeout,
+                    cmd, input=b"" if file_input else data.encode("utf-8"),
+                    capture_output=True, timeout=self.timeout,
+                    env={**os.environ, "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"},
                 )
                 if completed.returncode:
-                    detail = (completed.stderr.strip() or completed.stdout.strip())[:1000]
+                    stderr = (completed.stderr or b"").decode("utf-8", errors="replace").strip()
+                    stdout = (completed.stdout or b"").decode("utf-8", errors="replace").strip()
+                    detail = (stderr or stdout)[:1000]
                     raise EngineError(
                         f"Engine {self.name} exited with code {completed.returncode}: {detail}"
                     )
-                output = output_path.read_bytes() if file_output else completed.stdout
+                output = output_path.read_bytes() if file_output else (completed.stdout or b"").decode("utf-8")
                 return response_type.model_validate_json(output)
         except subprocess.TimeoutExpired as exc:
             raise EngineError(f"Engine {self.name} timed out after {self.timeout:g}s") from exc
@@ -122,10 +126,18 @@ def _load_engine(spec: str, base: type[EngineT], bridge: type[EngineT]) -> Engin
 
 
 def load_placement_engine(spec: str) -> PlacementEngine:
+    if spec in ("builtin", "default"):
+        spec = "cpco.engines.placer:MinimalPlacementEngine"
+    elif spec == "identity":
+        return IdentityPlacementEngine()
     return _load_engine(spec, PlacementEngine, SubprocessPlacementEngine)
 
 
 def load_routing_engine(spec: str) -> RoutingEngine:
+    if spec in ("builtin", "default"):
+        spec = "cpco.engines.router:MinimalRoutingEngine"
+    elif spec == "passthrough":
+        return PassthroughRoutingEngine()
     return _load_engine(spec, RoutingEngine, SubprocessRoutingEngine)
 
 

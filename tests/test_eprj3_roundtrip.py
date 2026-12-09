@@ -264,3 +264,32 @@ def test_real_project_placement_validates(tmp_path):
     assert moved.x_mm == pytest.approx(c1.x_mm + 0.05)
     report = LcedaCli().validate_file(copy, lenient=True)
     assert report["summary"]["error"] == 0, report["problems"]
+
+
+def test_replace_unlocked_routes_removes_history_and_teardrops():
+    from cpco.ir import TrackSegment
+
+    stream = RecordStream.parse("\n".join([
+        record("DOCHEAD", {"docType": "PCB"}),
+        record("LINE", {"layerId": 1}, "stale", 2),
+        record("LINE", {"layerId": 1}, "stale", 3),
+        record("LINE", {"layerId": 1, "locked": True}, "locked", 4),
+        record("LINE", {"layerId": 1}, "updated", 5),
+        record("LINE", {"layerId": 3}, "silk", 6),
+        record("LINE", {"layerId": 10}, "outline", 7),
+        record("VIA", {"locked": True}, "locked-via", 8),
+        record("VIA", {}, "stale-via", 9),
+        record("TEARDROP", {"refs": ["stale-via"]}, "drop", 10),
+        record("TEARDROP", {"refs": ["locked"]}, "retain", 11),
+        record("DOCHEAD", {"docType": "FOOTPRINT"}),
+        record("LINE", {"layerId": 1}, "stale", 12),
+    ]))
+    result = RoutingResult(engine_name="test", tracks=[TrackSegment(
+        id="updated", net="N", layer_id=1, start_x_mm=1, start_y_mm=1,
+        end_x_mm=2, end_y_mm=1, width_mm=.2,
+    )])
+    apply_routing_to_epcb2(stream, result, replace_unlocked=True)
+    assert {r.id for r in stream.records if r.doc_index == 0 and r.id} == {
+        "locked", "locked-via", "updated", "silk", "outline", "retain",
+    }
+    assert any(r.doc_index == 1 and r.id == "stale" for r in stream.records)

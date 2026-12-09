@@ -91,9 +91,9 @@ def apply_placement_to_epcb2(
 
 def apply_routing_to_epcb2(
     source: str | Path | RecordStream, routing: RoutingResult,
-    output_path: str | Path | None = None,
+    output_path: str | Path | None = None, *, replace_unlocked: bool = False,
 ) -> RecordStream:
-    """Insert or update LINE and VIA records by ID, preserving unlisted routes."""
+    """Insert or update routes, optionally pruning unlisted unlocked copper."""
     stream, index, records = _pcb(source)
     layers, outlines, active_copper = _layers(records)
     copper = {layer.layer_id: layer.is_copper for layer in layers}
@@ -129,10 +129,34 @@ def apply_routing_to_epcb2(
             raise ValueError(f"Route ID {ref!r} is already used by a nonmatching PCB primitive")
 
     ticket = max((r.header.get("ticket", 0) for r in stream.records if r.doc_index == index), default=0)
+    if replace_unlocked:
+        updated_ids = {ref for _, ref, _ in routes}
+        removed = set()
+        for record in records:
+            if record.id in updated_ids or record.payload.get("locked"):
+                continue
+            if record.kind == "VIA":
+                removed.add((record.kind, record.id))
+            elif record.kind == "LINE":
+                layer = int(record.payload.get("layerId") or 1)
+                if layer not in outlines and _is_copper_layer(layer, copper):
+                    removed.add((record.kind, record.id))
+        removed_ids = {ref for _, ref in removed}
+        removed.update(
+            (record.kind, record.id) for record in records
+            if record.kind == "TEARDROP"
+            and removed_ids.intersection(record.payload.get("refs") or [])
+        )
+        # Remove every revision of a deleted primitive so an older one cannot resurface.
+        stream.records[:] = [
+            record for record in stream.records
+            if record.doc_index != index or (record.kind, record.id) not in removed
+        ]
     new = []
     for kind, ref, fields in routes:
         if ref in by_id:
-            by_id[ref].update_payload(**fields)
+            if not (replace_unlocked and by_id[ref].payload.get("locked")):
+                by_id[ref].update_payload(**fields)
             continue
         ticket += 1
         defaults = {"partitionId": "", "groupId": 0}
