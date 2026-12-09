@@ -14,8 +14,9 @@ description: >
 2. **写盘必校验**：修改 `.esch2` 或 `.epcb2` 后，必须运行 `cpco validate <file> --lenient`（底层调用 `lceda-pro format validate`）确认零错误。
 3. **跨平台与编码**：在 Windows 下通过 `cpco` CLI（Python `subprocess`）与 `lceda-pro` 交互，避免 PowerShell 直接重定向 `lceda-pro` 导致标准输出丢失。
 
-## 常用命令（M0 基线）
+## 常用命令（M0 + M1 基线）
 ```bash
+# === M0 · 检测、导入与校验 ===
 # 检查本机 lceda-pro / easyeda-pro 客户端与运行模式（推荐 HALF_OFFLINE / OFFLINE）
 cpco doctor
 
@@ -27,4 +28,29 @@ cpco inspect <Project.eprj3> --json
 
 # 校验生成的或修改后的 .epcb2 / .esch2 文件
 cpco validate <PCB1.epcb2> --lenient
+
+# === M1 · 双向硬件包 (.hwpack) 与约束编译 ===
+# 预览自动发现的子电路模块列表（不落盘）
+cpco decompile <Project.eprj3> --out-dir ./hwpacks --list-only --json
+
+# 反编译子电路为自包含 .hwpack（默认 rigid 刚性积木，可选 --mode elastic）
+cpco decompile <Project.eprj3> --out-dir ./hwpacks --mode rigid
+
+# 生成单文件交互式 HTML 开源模块导出勾选器
+cpco pack-selector <Project.eprj3> --out ./selector.html
+
+# 按勾选清单或指定模块导出开源发布包（原工程 + hwpacks/ + 索引目录 + selector.html）
+cpco pack-export <Project.eprj3> --out-dir ./release_bundle --select-file ./selection.json
+
+# 无冲突安装 .hwpack 到目标工程（同步更新 .esch2/.epcb2 与 cpco_constraints.json）
+cpco pack-install <Target.eprj3> ./hwpacks/<pack>.hwpack --mode rigid --net-map OLD=NEW
+
+# 自然语言编译约束契约（默认 rule 离线解析；配置 CPCO_LLM_* 时可走 api 模式）
+cpco compile-constraints <Project.eprj3> --text "单面贴片，背面禁放；USB1 锁定在板底边" --out ./cpco_constraints.json
 ```
+
+## Agent Harness 零 API 协作流程（Codex / Antigravity / Trae）
+当在付费订阅 Agent 宿主内运行且未配置外部 API Key 时：
+1. 先调用 `cpco compile-constraints <Project.eprj3> --text "<用户自然语言>" --emit-prompt` 获取紧凑的 `BoardIR` 摘要与 `ConstraintContract` Schema；
+2. 由宿主大模型直接生成符合 Schema 的约束补丁 JSON 文件 `patch.json`；
+3. 调用 `cpco compile-constraints <Project.eprj3> --apply-json patch.json --out cpco_constraints.json` 完成 `BoardIR` 合法性校验与合入。

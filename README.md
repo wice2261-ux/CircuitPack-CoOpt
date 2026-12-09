@@ -35,7 +35,7 @@ flowchart LR
 | 里程碑 | 状态 | 核心交付内容 |
 | :--- | :---: | :--- |
 | **M0 · 底座与协议层** | ✅ 已完成 | `BoardIR`、`ConstraintContract`（6 类约束原语 + `rigid`/`elastic` 模式）、开放 `Engine SPI`（Python + 跨语言 JSON CLI）、`.eprj3` 无损读写器、`lceda-pro` CLI 桥接与 `pytest` 回归套件 |
-| **M1 · 双向硬件包 `#4`** | ⏳ 规划中 | 子电路图聚类反编译、自包含 `.hwpack` 装包（位号/ID 无冲突重映射）、导出主动勾选打包与中文模块卡片生成 |
+| **M1 · 双向硬件包 `#4`** | ✅ 已完成 | 子电路图聚类反编译、自包含 `.hwpack`（`slice.esch2` 零错误校验）、无冲突 SCH/PCB 同步装包（位号/ID/内部网络隔离）、导出主动勾选打包、单文件交互式 HTML 勾选器与双模自然语言约束编译器 |
 | **M2 · 多因素摆放引擎** | ⏳ 规划中 | `rigid`（默认刚性积木）/`elastic` 宏块摆放、差分极性对齐、去耦贴近、背面禁放/少放与禁布区碰撞硬拦截 |
 | **M3 · 摆布双向协同 `#1`** | ⏳ 规划中 | 2/4 层分层布线器、`RoutingFeedback` 拥塞回传驱动器件微移/旋转/刚性边缘柔性降级、单文件交互式 HTML 看板 |
 | **M4 · 插件生态与四大案例** | ⏳ 规划中 | 第三方自定义引擎示例插件、原生 `PCB_Drc` 闭环复验、3 块基准板 × 4 个可运行验收测试案例 |
@@ -56,7 +56,7 @@ flowchart LR
 
 ---
 
-## 四、快速上手（M0 底座验证）
+## 四、快速上手（M0 + M1 已落地能力）
 
 ### 1. 环境准备
 - **Python**：`3.11+`
@@ -72,6 +72,7 @@ pip install -e ".[dev]"
 ### 2. 常用 CLI 命令（`cpco`）
 
 ```bash
+# === M0 · 底座解析与格式校验 ===
 # 1. 检测本机嘉立创 EDA 专业版 CLI 状态与运行模式
 cpco doctor
 
@@ -84,9 +85,33 @@ cpco inspect path/to/Project/Project.eprj3 --json
 # 4. 调用官方 lceda-pro format validate 对 .esch2 / .epcb2 执行格式与引用校验
 cpco validate path/to/Project/pcb/PCB1.epcb2 --lenient
 
-# 5. 运行自动化单元测试与 .eprj3 无损往返回归套件
+# === M1 · 双向标准化硬件包 (.hwpack) 与约束编译 ===
+# 5. 自动聚类发现子电路并反编译为自包含 .hwpack（含 slice.esch2、layout_template.json、constraints.json 与中文 PACK_README.md）
+cpco decompile path/to/Project/Project.eprj3 --out-dir ./hwpacks --mode rigid
+
+# 6. 生成单文件交互式 HTML 开源模块导出勾选器（双击打开即可在 2D PCB 视图勾选模块、切换 rigid/elastic 并下载 selection.json）
+cpco pack-selector path/to/Project/Project.eprj3 --out ./selector.html
+
+# 7. 开源发布时按勾选配置一键打包「原工程 + hwpacks/ + HWPACK_INDEX.json + HWPACK_CATALOG.md + selector.html」
+cpco pack-export path/to/Project/Project.eprj3 --out-dir ./release_bundle --select-file ./selection.json
+
+# 8. 将 .hwpack 无冲突装入目标工程（同步更新 .esch2 + .epcb2 + cpco_constraints.json，自动重排位号/ID 并隔离包内私有网络，支持同包多次安装）
+cpco pack-install path/to/Target/Target.eprj3 ./hwpacks/power-ldo-tps7a2033pdbvr-u2.hwpack --mode rigid --net-map 3V3_SENS=3V3_AUX
+
+# 9. 自然语言编译为 ConstraintContract（离线规则 / OpenAI 兼容 API / Agent Harness 三模支持）
+cpco compile-constraints path/to/Project/Project.eprj3 \
+  --text "单面贴片，背面禁放；USB1 锁定在板底边；3V3_SENS 去耦电容距离不超过 2.0mm；USB_DP/USB_DM 差分对按 USB1 -> D1 -> U9 顺序，最多 1 个过孔" \
+  --out ./cpco_constraints.json
+
+# 10. Harness 模式（零额外 API Key，供 Codex / Google Antigravity / Trae 宿主直接驱动）
+cpco compile-constraints path/to/Project/Project.eprj3 --text "电源模块改为 elastic" --emit-prompt
+cpco compile-constraints path/to/Project/Project.eprj3 --apply-json ./agent_patch.json --out ./cpco_constraints.json
+
+# 11. 运行全量自动化单元测试与 .eprj3 / .hwpack 往返回归套件
 pytest -q
 ```
+
+> **多模型配置说明**：默认离线确定性 `rule` 模式无需 API Key；如需对接外部大模型（DeepSeek / Qwen / GLM / Kimi / 豆包 / MiniMax / OpenAI / 本地 Ollama），只需设置环境变量 `CPCO_LLM_PROVIDER`、`CPCO_LLM_MODEL`、`CPCO_LLM_API_KEY`（Ollama 可留空）及可选 `CPCO_LLM_BASE_URL`。
 
 ---
 

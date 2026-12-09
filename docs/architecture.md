@@ -1,6 +1,6 @@
-# CircuitPack-CoOpt 架构与接口规范（M0 基线）
+# CircuitPack-CoOpt 架构与接口规范（M0 + M1 基线）
 
-本文档定义 `CircuitPack-CoOpt` 的核心数据底座、`.eprj3` 读写语义以及开放式摆布协同插件接口（`Engine SPI`）。
+本文档定义 `CircuitPack-CoOpt` 的核心数据底座、`.eprj3` 读写语义、开放式摆布协同插件接口（`Engine SPI`）、双向标准化硬件包（`.hwpack`）以及双模 AI 约束编译层。
 
 ---
 
@@ -53,3 +53,32 @@
 - `congestion_hotspots`（包围盒 `bbox_mm`、所在层、溢出度、挡路器件 `blocking_components` 与建议推开矢量 `push_vectors_mm`）
 - `diff_pair_violations`（极性交叉或换层超限诊断及建议旋转动作）
 - `decoupling_detours`（实际布线绕远告警）
+
+---
+
+## 5. 双向标准化硬件包（`.hwpack`）规范（M1）
+
+每个 `.hwpack/` 目录为自包含、可直接复用的硬件模块包：
+
+```text
+<pack-id>.hwpack/
+├── manifest.json          # 包元数据、分类、默认模式 (rigid/elastic)、对外端口 ports[]、私有网络 internal_nets[] 与 BOM
+├── slice.esch2            # 自包含原理图切片（内联所需 SYMBOL/FOOTPRINT/DEVICE 段，过滤悬空 LINE，经 lceda-pro validate 0 error）
+├── layout_template.json   # 以锚点器件为原点的毫米级相对位姿 (dx_mm, dy_mm, d_angle_deg) 与 PCB 封装/焊盘模板
+├── constraints.json       # 包内逻辑位号表示的 ConstraintContract（含 rigid 宏块、去耦、差分穿通顺序、板边锁与网络类）
+└── PACK_README.md         # 中文模块复用卡片（端口表、BOM 表、布局约束与一键装包命令）
+```
+
+### 关键工程机制
+1. **无硬编码图拓扑聚类（`cpco.pack.clustering`）**：剥离全局电源/地超节点与高扇出共享总线后，以 USB 接口链、LDO/DC-DC 稳压器、传感器、MCU 与驱动器为种子吸收私有网络阻容，并结合 PCB 物理距离自动绑定去耦电容至最近同电源轨 IC 引脚、推导差分对穿通顺序（如 `USB1 -> D1 -> U9`）与板边锁。
+2. **双流同步无冲突装包（`cpco.pack.installer`）**：同时扫描目标 `.esch2` 与 `.epcb2`，按需前置注入去重后的 `SYMBOL/FOOTPRINT/DEVICE` 库段；自动重排冲突位号、生成全新 16 位 hex 图元 ID 与 SCH↔PCB 一致的 `Unique ID`；对 `internal_nets` 自动施加实例前缀隔离，确保同一 `.hwpack` 多次安装进同一工程也不会发生内部网络短路；并同步合并改写后的 `cpco_constraints.json`。
+3. **开源发布主动导出（`cpco.pack.exporter` + `cpco.viz`）**：支持在零依赖单文件交互式 HTML 勾选器（`selector.html`）的 2D PCB 拓扑图上勾选公开模块、切换 `rigid`/`elastic` 模式并导出 `selection.json`，由 `cpco pack-export` 一键生成「原工程 + `hwpacks/` + `HWPACK_INDEX.json` + `HWPACK_CATALOG.md` + `selector.html`」。
+
+---
+
+## 6. 双模 AI 与自然语言约束编译层（`cpco.llm`）
+
+为兼顾无额外 API 费用开销（如 Codex / Google Antigravity 宿主订阅）与多模型厂商兼容性验证，提供三模统一入口：
+- **`rule`（默认离线确定性模式）**：内置中英文自然语言约束编译器，支持全部 6 类约束原语解析，并与 `BoardIR` 交叉校验器件位号与网络存在性，强制保持 `preserve_schematic_pins = true`。
+- **`harness`（Agent 宿主协作模式）**：通过 `--emit-prompt` 输出紧凑工程摘要与契约 Schema，再通过 `--apply-json` 校验并合入宿主 Agent 生成的结构化补丁，零 API Key 开销。
+- **`api`（OpenAI 兼容 HTTP 客户端）**：基于 Python 标准库 `urllib.request`，零额外依赖，内置 OpenAI / DeepSeek / Qwen / GLM / Kimi / 豆包 / MiniMax / Ollama 预设端点并记录 Token 与耗时遥测。
