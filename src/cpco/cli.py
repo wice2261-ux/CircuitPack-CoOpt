@@ -214,6 +214,39 @@ def _compile_cli(args: argparse.Namespace) -> tuple[dict, str]:
     return metadata | {"contract": contract.model_dump(mode="json")}, serialized
 
 
+def _coopt_cli(args: argparse.Namespace) -> tuple[dict, str]:
+    from cpco.orchestrator import run_coopt_project
+
+    if args.validate and args.out_dir is None and not args.write_back:
+        raise ValueError("--validate requires --out-dir or --write-back")
+    report = run_coopt_project(
+        args.project_path, contract_path=args.constraints, placement_engine_spec=args.placement_engine,
+        routing_engine_spec=args.routing_engine, max_iterations=args.iterations, out_dir=args.out_dir,
+        write_back=args.write_back, replace_unlocked_routes=not args.keep_existing_routes,
+        emit_report_html=not args.no_report, run_validate=args.validate,
+    )
+    lines = [
+        f"{report.project_name} co-optimization",
+        f"Best iteration {report.best_iteration} | score {report.baseline_metrics.composite_score:.2f}"
+        f" → {report.best_metrics.composite_score:.2f} | routed {report.best_metrics.routed_ratio:.1%}",
+    ]
+    if report.writeback_pcb_path:
+        lines.append(f"PCB  {report.writeback_pcb_path}")
+    if report.report_html_path:
+        lines.append(f"Report  {report.report_html_path}")
+    if report.validation_summary is not None:
+        lines.append(f"Validation  {report.validation_summary['error']} errors"
+                     f", {report.validation_summary.get('warning', 0)} warnings")
+    return report.model_dump(mode="json"), "\n".join(lines)
+
+
+def _positive_iterations(value: str) -> int:
+    count = int(value)
+    if count < 1:
+        raise argparse.ArgumentTypeError("iterations must be >= 1")
+    return count
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="cpco", description="Inspect EasyEDA Pro projects and PCB data.")
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
@@ -272,12 +305,27 @@ def _parser() -> argparse.ArgumentParser:
     compiler.add_argument("--emit-prompt", action="store_true", help="Output the harness prompt")
     compiler.set_defaults(handler=_compile_cli)
 
-    for command in (doctor, importer, inspect, validate, decompile, install, export, selector, compiler):
+    coopt = commands.add_parser("coopt", help="Co-optimize placement and routing")
+    coopt.add_argument("project_path", type=Path, metavar="PROJECT")
+    coopt.add_argument("--constraints", type=Path)
+    coopt.add_argument("--placement-engine", default="builtin")
+    coopt.add_argument("--routing-engine", default="builtin")
+    coopt.add_argument("--iterations", type=_positive_iterations, default=3)
+    coopt.add_argument("--out-dir", type=Path)
+    coopt.add_argument("--write-back", action="store_true")
+    coopt.add_argument("--keep-existing-routes", action="store_true")
+    coopt.add_argument("--no-report", action="store_true")
+    coopt.add_argument("--validate", action="store_true")
+    coopt.set_defaults(handler=_coopt_cli)
+
+    for command in (doctor, importer, inspect, validate, decompile, install, export, selector, compiler, coopt):
         command.add_argument("--json", action="store_true", help="Print JSON")
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
+    from cpco.spi import EngineError
+
     args = _parser().parse_args(argv)
     status = 0
     try:
@@ -297,7 +345,9 @@ def main(argv: list[str] | None = None) -> int:
             message = _validation_text(data)
         else:
             data, message = args.handler(args)
-    except (OSError, ValueError, LcedaCliError) as exc:
+            if args.command == "coopt":
+                status = int((data["validation_summary"] or {}).get("error", 0) > 0)
+    except (OSError, ValueError, LcedaCliError, EngineError) as exc:
         detail = "\n".join([str(exc), *getattr(exc, "__notes__", [])])
         if args.json:
             print(json.dumps({"error": detail}, ensure_ascii=False))

@@ -166,3 +166,20 @@ def test_selector_template_and_fallback_preserve_embedded_payload(tmp_path, monk
     assert html == output.read_text(encoding="utf-8")
     assert html.count("</script>") == 1
     assert json.loads(html.removeprefix("<script>const data = ").removesuffix(";</script>")) == payload
+
+def test_coopt_cli_outputs_text_and_json(tmp_path, capsys):
+    project = tmp_path / "Demo.eprj3"
+    project.write_text('{"name":"Demo","format":"folder"}', encoding="utf-8")
+    pcb = tmp_path / "pcb" / "Test.epcb2"
+    pcb.parent.mkdir()
+    pcb.write_text('{"type":"DOCHEAD","ticket":1}||{"docType":"PCB"}|', encoding="utf-8")
+    output = tmp_path / "run"
+    args = ["coopt", str(project), "--iterations", "1", "--out-dir", str(output)]
+    assert main(args) == 0
+    assert "Demo" in capsys.readouterr().out
+    assert main([*args, "--json"]) == 0
+    data = json.loads(capsys.readouterr().out)
+    assert data["best_iteration"] == 1
+    assert Path(data["writeback_pcb_path"]).is_file()
+    assert Path(data["report_html_path"]).is_file()
+    assert json.loads(Path(data["history_json_path"]).read_text(encoding="utf-8")) == data
