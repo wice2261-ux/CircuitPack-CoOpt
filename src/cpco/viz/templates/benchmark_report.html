@@ -1,0 +1,591 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <!-- MANDATORY: Declare support for both light and dark themes -->
+  <meta name="color-scheme" content="light dark">
+  <title>CircuitPack-CoOpt · 开放引擎横向评测榜单 (Engine SPI Benchmark)</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+
+      --bg-light: #f3f6fa;
+      --bg-dark: #0b1017;
+      --surface-light: #ffffff;
+      --surface-dark: #121a25;
+      --surface-alt-light: #edf2f7;
+      --surface-alt-dark: #1a2434;
+      --surface-hover-light: #e2eaf3;
+      --surface-hover-dark: #233146;
+      --border-light: #d4dde8;
+      --border-dark: #263549;
+      --border-strong-light: #b2c1d4;
+      --border-strong-dark: #3a4f6b;
+
+      --text-light: #0f172a;
+      --text-dark: #e8eef7;
+      --text-muted-light: #475569;
+      --text-muted-dark: #94a6be;
+      --text-subtle-light: #64748b;
+      --text-subtle-dark: #7487a1;
+
+      --brand-light: #1d4ed8;
+      --brand-dark: #60a5fa;
+      --brand-ink-light: #ffffff;
+      --brand-ink-dark: #071324;
+      --brand-soft-light: #dbeafe;
+      --brand-soft-dark: #172d4d;
+
+      --emerald-light: #047857;
+      --emerald-dark: #34d399;
+      --amber-light: #b45309;
+      --amber-dark: #fbbf24;
+      --rose-light: #be123c;
+      --rose-dark: #fb7185;
+
+      --scroll-track-light: #e8edf3;
+      --scroll-track-dark: #111822;
+      --scroll-thumb-light: #9aa8bc;
+      --scroll-thumb-dark: #3d506b;
+
+      --bg: var(--bg-light);
+      --surface: var(--surface-light);
+      --surface-alt: var(--surface-alt-light);
+      --surface-hover: var(--surface-hover-light);
+      --border: var(--border-light);
+      --border-strong: var(--border-strong-light);
+      --text: var(--text-light);
+      --text-muted: var(--text-muted-light);
+      --text-subtle: var(--text-subtle-light);
+      --brand: var(--brand-light);
+      --brand-ink: var(--brand-ink-light);
+      --brand-soft: var(--brand-soft-light);
+      --emerald: var(--emerald-light);
+      --amber: var(--amber-light);
+      --rose: var(--rose-light);
+      --scroll-track: var(--scroll-track-light);
+      --scroll-thumb: var(--scroll-thumb-light);
+
+      @media (prefers-color-scheme: dark) {
+        --bg: var(--bg-dark);
+        --surface: var(--surface-dark);
+        --surface-alt: var(--surface-alt-dark);
+        --surface-hover: var(--surface-hover-dark);
+        --border: var(--border-dark);
+        --border-strong: var(--border-strong-dark);
+        --text: var(--text-dark);
+        --text-muted: var(--text-muted-dark);
+        --text-subtle: var(--text-subtle-dark);
+        --brand: var(--brand-dark);
+        --brand-ink: var(--brand-ink-dark);
+        --brand-soft: var(--brand-soft-dark);
+        --emerald: var(--emerald-dark);
+        --amber: var(--amber-dark);
+        --rose: var(--rose-dark);
+        --scroll-track: var(--scroll-track-dark);
+        --scroll-thumb: var(--scroll-thumb-dark);
+      }
+
+      @supports (color: light-dark(white, black)) {
+        --bg: light-dark(var(--bg-light), var(--bg-dark));
+        --surface: light-dark(var(--surface-light), var(--surface-dark));
+        --surface-alt: light-dark(var(--surface-alt-light), var(--surface-alt-dark));
+        --surface-hover: light-dark(var(--surface-hover-light), var(--surface-hover-dark));
+        --border: light-dark(var(--border-light), var(--border-dark));
+        --border-strong: light-dark(var(--border-strong-light), var(--border-strong-dark));
+        --text: light-dark(var(--text-light), var(--text-dark));
+        --text-muted: light-dark(var(--text-muted-light), var(--text-muted-dark));
+        --text-subtle: light-dark(var(--text-subtle-light), var(--text-subtle-dark));
+        --brand: light-dark(var(--brand-light), var(--brand-dark));
+        --brand-ink: light-dark(var(--brand-ink-light), var(--brand-ink-dark));
+        --brand-soft: light-dark(var(--brand-soft-light), var(--brand-soft-dark));
+        --emerald: light-dark(var(--emerald-light), var(--emerald-dark));
+        --amber: light-dark(var(--amber-light), var(--amber-dark));
+        --rose: light-dark(var(--rose-light), var(--rose-dark));
+        --scroll-track: light-dark(var(--scroll-track-light), var(--scroll-track-dark));
+        --scroll-thumb: light-dark(var(--scroll-thumb-light), var(--scroll-thumb-dark));
+      }
+
+      --font-sans: "Segoe UI", "PingFang SC", "Microsoft YaHei", system-ui, -apple-system, sans-serif;
+      --font-mono: "Cascadia Code", "JetBrains Mono", "Consolas", ui-monospace, monospace;
+      --radius-sm: 6px;
+      --radius-md: 11px;
+      --radius-lg: 14px;
+      --shadow-md: 0 10px 28px rgba(0, 0, 0, 0.16);
+
+      accent-color: var(--brand);
+      scrollbar-color: var(--scroll-thumb) var(--scroll-track);
+    }
+
+    :root[data-theme="light"] { color-scheme: light; }
+    :root[data-theme="dark"] { color-scheme: dark; }
+
+    @supports not (color: light-dark(white, black)) {
+      :root[data-theme="light"] {
+        --bg: var(--bg-light); --surface: var(--surface-light); --surface-alt: var(--surface-alt-light);
+        --surface-hover: var(--surface-hover-light); --border: var(--border-light); --border-strong: var(--border-strong-light);
+        --text: var(--text-light); --text-muted: var(--text-muted-light); --text-subtle: var(--text-subtle-light);
+        --brand: var(--brand-light); --brand-ink: var(--brand-ink-light); --brand-soft: var(--brand-soft-light);
+        --emerald: var(--emerald-light); --amber: var(--amber-light); --rose: var(--rose-light);
+        --scroll-track: var(--scroll-track-light); --scroll-thumb: var(--scroll-thumb-light);
+      }
+      :root[data-theme="dark"] {
+        --bg: var(--bg-dark); --surface: var(--surface-dark); --surface-alt: var(--surface-alt-dark);
+        --surface-hover: var(--surface-hover-dark); --border: var(--border-dark); --border-strong: var(--border-strong-dark);
+        --text: var(--text-dark); --text-muted: var(--text-muted-dark); --text-subtle: var(--text-subtle-dark);
+        --brand: var(--brand-dark); --brand-ink: var(--brand-ink-dark); --brand-soft: var(--brand-soft-dark);
+        --emerald: var(--emerald-dark); --amber: var(--amber-dark); --rose: var(--rose-dark);
+        --scroll-track: var(--scroll-track-dark); --scroll-thumb: var(--scroll-thumb-dark);
+      }
+    }
+
+    *, *::before, *::after { box-sizing: border-box; }
+    body {
+      margin: 0; background: var(--bg); color: var(--text);
+      font-family: var(--font-sans); font-size: 14px; line-height: 1.55;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    .scroller { scrollbar-width: thin; scrollbar-color: var(--scroll-thumb) var(--scroll-track); }
+    @supports not (scrollbar-color: auto) {
+      .scroller { scrollbar-width: auto; }
+      .scroller::-webkit-scrollbar { width: 8px; height: 8px; }
+      .scroller::-webkit-scrollbar-thumb { background: var(--scroll-thumb); border-radius: 4px; }
+      .scroller::-webkit-scrollbar-track { background: var(--scroll-track); }
+    }
+
+    .topbar {
+      display: flex; align-items: center; justify-content: space-between; gap: 14px;
+      padding: 12px 24px; background: var(--surface); border-bottom: 1px solid var(--border); flex-wrap: wrap;
+    }
+    .brand { display: flex; align-items: center; gap: 12px; }
+    .brand-mark {
+      width: 34px; height: 34px; border-radius: 9px;
+      background: linear-gradient(135deg, #1d4ed8, #0d9488); color: #fff;
+      display: grid; place-items: center; font-family: var(--font-mono); font-weight: 700; font-size: 13px;
+    }
+    .brand h1 { margin: 0; font-size: 16px; font-weight: 700; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .pill {
+      display: inline-flex; align-items: center; padding: 2px 9px; border-radius: 999px;
+      background: var(--surface-alt); border: 1px solid var(--border);
+      font-family: var(--font-mono); font-size: 11.5px; font-weight: 600; color: var(--text-muted);
+    }
+    .pill.winner { color: var(--emerald); border-color: color-mix(in srgb, var(--emerald) 50%, var(--border)); }
+    .actions { display: flex; gap: 8px; flex-wrap: wrap; }
+
+    button {
+      font-family: inherit; font-size: 12.5px; font-weight: 600;
+      border-radius: var(--radius-sm); border: 1px solid var(--border);
+      background: var(--surface); color: var(--text);
+      padding: 6px 12px; cursor: pointer; display: inline-flex; align-items: center; gap: 6px;
+    }
+    button:hover { background: var(--surface-hover); border-color: var(--border-strong); }
+    button:focus-visible, .table-wrapper:focus-visible { outline: 2px solid var(--brand); outline-offset: 2px; }
+    button.primary { background: var(--brand); border-color: var(--brand); color: var(--brand-ink); }
+    button.ghost { background: var(--surface-alt); font-size: 12px; padding: 5px 10px; }
+    button[aria-pressed="true"] { background: var(--brand-soft); border-color: var(--brand); color: var(--brand); }
+
+    .container {
+      max-width: 1280px; margin: 0 auto; padding: 20px 24px 40px;
+      display: flex; flex-direction: column; gap: 18px;
+    }
+
+    .winner-banner {
+      background: linear-gradient(135deg, color-mix(in srgb, var(--brand) 12%, var(--surface)), color-mix(in srgb, var(--emerald) 10%, var(--surface)));
+      border: 1px solid color-mix(in srgb, var(--emerald) 45%, var(--border));
+      border-radius: var(--radius-lg); padding: 16px 20px;
+      display: flex; align-items: center; justify-content: space-between; gap: 16px; flex-wrap: wrap;
+    }
+    .winner-banner h2 { margin: 0 0 4px; font-size: 18px; font-weight: 700; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .winner-banner p { margin: 0; font-size: 13px; color: var(--text-muted); font-family: var(--font-mono); }
+    .winner-metrics { display: flex; gap: 16px; flex-wrap: wrap; }
+    .wm-box { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-md); padding: 8px 14px; min-width: 112px; }
+    .wm-box small { display: block; font-size: 11px; color: var(--text-muted); }
+    .wm-box strong { font-family: var(--font-mono); font-size: 18px; }
+
+    .chart-grid {
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 16px;
+    }
+    .card {
+      background: var(--surface); border: 1px solid var(--border);
+      border-radius: var(--radius-lg); padding: 16px 18px; display: flex; flex-direction: column; gap: 12px;
+    }
+    .card-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+    .card h3 { margin: 0; font-size: 14.5px; font-weight: 700; }
+    .card-sub { font-size: 12px; color: var(--text-muted); }
+
+    .bar-list { display: flex; flex-direction: column; gap: 10px; }
+    .bar-row { display: flex; flex-direction: column; gap: 4px; }
+    .bar-meta { display: flex; justify-content: space-between; font-size: 12px; font-family: var(--font-mono); }
+    .bar-track { height: 11px; border-radius: 999px; background: var(--surface-alt); overflow: hidden; border: 1px solid var(--border); }
+    .bar-fill { height: 100%; border-radius: 999px; transition: width 0.25s ease; }
+
+    /* Responsive Table (modern-web-guidance compliant) */
+    .table-wrapper {
+      overflow: auto; max-inline-size: 100%; max-block-size: 460px;
+      border: 1px solid var(--border); border-radius: var(--radius-md);
+      container-type: inline-size; background: var(--surface);
+    }
+    .data-table { width: 100%; border-collapse: separate; border-spacing: 0; font-size: 12.5px; }
+    .data-table caption { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+    .data-table thead { position: sticky; inset-block-start: 0; z-index: 2; }
+    .data-table th, .data-table td {
+      padding: 8px 10px; text-align: left; border-bottom: 1px solid var(--border); white-space: nowrap;
+      font-family: var(--font-mono); font-size: 12px;
+    }
+    .data-table thead th { background: var(--surface-alt); color: var(--text-muted); font-family: var(--font-sans); font-weight: 700; }
+    .data-table tbody th { position: sticky; inset-inline-start: 0; background: var(--surface); font-weight: 700; z-index: 1; }
+    .data-table tbody tr.is-winner th,
+    .data-table tbody tr.is-winner td { background: color-mix(in srgb, var(--emerald) 8%, var(--surface)); }
+
+    @container (width < 600px) {
+      .data-table, .data-table thead, .data-table tbody, .data-table tr, .data-table th, .data-table td { display: block; }
+      .data-table thead { display: none; }
+      .data-table tr { margin-block-end: 10px; border-bottom: 1px solid var(--border-strong); }
+      .data-table tbody th { position: sticky; inset-block-start: 0; background: var(--surface-alt); z-index: 2; }
+      .data-table td::before { content: attr(data-label) ": "; font-family: var(--font-sans); font-weight: 700; color: var(--text-muted); }
+    }
+
+    .tag-ok { color: var(--emerald); font-weight: 700; }
+    .tag-bad { color: var(--rose); font-weight: 700; }
+    .sort-group { display: flex; gap: 6px; flex-wrap: wrap; }
+
+    .cli-snippet {
+      margin: 0; padding: 12px 14px; border-radius: var(--radius-sm);
+      background: var(--surface-alt); border: 1px solid var(--border);
+      font-family: var(--font-mono); font-size: 12px; overflow-x: auto; white-space: pre;
+    }
+
+    /* Native Modal Dialog */
+    dialog:modal {
+      overscroll-behavior: contain; max-width: min(820px, 92vw); width: 100%; max-height: 84vh;
+      border: 1px solid var(--border-strong); border-radius: var(--radius-lg);
+      background: var(--surface); color: var(--text); padding: 0; box-shadow: var(--shadow-md);
+    }
+    dialog[open] { display: flex; flex-direction: column; }
+    dialog::backdrop { background: rgba(8, 13, 22, 0.56); backdrop-filter: blur(2px); overflow: hidden; overscroll-behavior: contain; }
+    .dialog-header { display: flex; align-items: center; justify-content: space-between; padding: 14px 18px; border-bottom: 1px solid var(--border); }
+    .dialog-header h1 { margin: 0; font-size: 15px; font-weight: 700; }
+    .dialog-body { padding: 14px 18px; overflow: auto; flex: 1; }
+    .dialog-footer { padding: 12px 18px; border-top: 1px solid var(--border); display: flex; justify-content: flex-end; gap: 8px; }
+
+    .toast {
+      position: fixed; right: 20px; bottom: 20px; padding: 9px 14px; border-radius: 8px;
+      background: var(--text); color: var(--surface); font-size: 12.5px; font-weight: 600;
+      opacity: 0; transform: translateY(8px); pointer-events: none; transition: opacity 0.18s ease, transform 0.18s ease; z-index: 40;
+    }
+    .toast.show { opacity: 1; transform: translateY(0); }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-mark" aria-hidden="true">CP</div>
+      <div>
+        <h1>
+          CircuitPack-CoOpt · 开放引擎横向评测榜单
+          <span class="pill" id="project-pill">载入中…</span>
+          <span class="pill winner" id="winner-pill"></span>
+        </h1>
+      </div>
+    </div>
+    <div class="actions">
+      <button type="button" class="ghost" id="btn-theme">主题：跟随系统</button>
+      <button type="button" class="ghost" id="btn-json-modal">查看 JSON</button>
+      <button type="button" class="primary" id="btn-download-json">下载 benchmark_results.json</button>
+    </div>
+  </header>
+
+  <main class="container">
+    <section class="winner-banner" id="winner-banner" aria-label="本轮评测优胜引擎"></section>
+
+    <section class="chart-grid" aria-label="关键指标柱状对比">
+      <article class="card">
+        <div class="card-head">
+          <h3>综合得分对比（0–100，越高越优）</h3>
+          <span class="card-sub">同板同约束契约横向评测</span>
+        </div>
+        <div class="bar-list" id="chart-score"></div>
+      </article>
+      <article class="card">
+        <div class="card-head">
+          <h3>布通率与去耦达标对比</h3>
+          <span class="card-sub">网络布通比例 (%)</span>
+        </div>
+        <div class="bar-list" id="chart-routed"></div>
+      </article>
+      <article class="card">
+        <div class="card-head">
+          <h3>求解耗时与走线规模对比</h3>
+          <span class="card-sub">总耗时 (ms) · 越短越快</span>
+        </div>
+        <div class="bar-list" id="chart-speed"></div>
+      </article>
+    </section>
+
+    <section class="card" aria-label="完整引擎指标对比表">
+      <div class="card-head">
+        <h3>完整指标排行榜（Engine SPI 统一评测口径）</h3>
+        <div class="sort-group" id="sort-group" role="group" aria-label="排序维度"></div>
+      </div>
+      <div class="table-wrapper scroller" tabindex="0" role="region" aria-labelledby="bench-table-cap">
+        <table class="data-table">
+          <caption id="bench-table-cap">不同摆放与布线引擎组合在同一工程与约束下的量化得分对比</caption>
+          <thead>
+            <tr>
+              <th scope="col">方案标签</th>
+              <th scope="col">Placement SPI</th>
+              <th scope="col">Routing SPI</th>
+              <th scope="col">基线分</th>
+              <th scope="col">最优分</th>
+              <th scope="col">提升</th>
+              <th scope="col">布通率</th>
+              <th scope="col">硬违例</th>
+              <th scope="col">去耦达标</th>
+              <th scope="col">走线(mm)</th>
+              <th scope="col">过孔</th>
+              <th scope="col">耗时(ms)</th>
+              <th scope="col">官方校验</th>
+            </tr>
+          </thead>
+          <tbody id="bench-tbody"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="card" aria-label="接入自定义或满血引擎命令">
+      <div class="card-head">
+        <h3>通过开放 Engine SPI 接入自定义 / 满血引擎对比</h3>
+        <button type="button" class="ghost" id="btn-copy-cli">复制命令</button>
+      </div>
+      <pre class="cli-snippet scroller" id="cli-snippet"></pre>
+    </section>
+  </main>
+
+  <dialog id="json-dialog" closedby="any" aria-labelledby="json-dialog-title">
+    <div class="dialog-header">
+      <h1 id="json-dialog-title">benchmark_results.json 评测数据预览</h1>
+      <form method="dialog"><button type="submit" value="close">关闭</button></form>
+    </div>
+    <div class="dialog-body scroller">
+      <pre class="cli-snippet" id="json-preview"></pre>
+    </div>
+    <div class="dialog-footer">
+      <button type="button" id="btn-copy-json">复制 JSON</button>
+      <button type="button" class="primary" id="btn-dialog-dl" autofocus>下载 JSON</button>
+    </div>
+  </dialog>
+
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+  <script id="cpco-benchmark-data" type="application/json">__CPCO_BENCHMARK_DATA__</script>
+  <script>
+    (() => {
+      "use strict";
+
+      const raw = document.getElementById("cpco-benchmark-data");
+      let DATA = {};
+      try { DATA = JSON.parse(raw ? raw.textContent : "{}"); } catch (e) { console.error(e); }
+      const entries = Array.isArray(DATA.entries) ? DATA.entries : [];
+      const PALETTE = ["#0d9488", "#2563eb", "#7c3aed", "#ea580c", "#e11d48", "#0284c7"];
+
+      const state = { sortBy: "score", theme: "system" };
+
+      function h(tag, attrs = {}, ...children) {
+        const node = document.createElement(tag);
+        for (const [k, v] of Object.entries(attrs)) {
+          if (v === null || v === undefined || v === false) continue;
+          if (k === "className") node.className = v;
+          else if (k === "textContent") node.textContent = v;
+          else if (k.startsWith("on") && typeof v === "function") node.addEventListener(k.slice(2).toLowerCase(), v);
+          else if (v === true) node.setAttribute(k, "");
+          else node.setAttribute(k, String(v));
+        }
+        for (const c of children.flat()) {
+          if (c === null || c === undefined || c === false) continue;
+          node.appendChild(typeof c === "string" ? document.createTextNode(c) : c);
+        }
+        return node;
+      }
+
+      let toastTimer = null;
+      function showToast(msg) {
+        const el = document.getElementById("toast");
+        el.textContent = msg;
+        el.classList.add("show");
+        clearTimeout(toastTimer);
+        toastTimer = setTimeout(() => el.classList.remove("show"), 2000);
+      }
+
+      function sortedEntries() {
+        const copy = [...entries];
+        if (state.sortBy === "score") copy.sort((a, b) => (b.best_score - a.best_score) || (a.hard_violation_count - b.hard_violation_count));
+        else if (state.sortBy === "routed") copy.sort((a, b) => (b.routed_ratio - a.routed_ratio) || (b.best_score - a.best_score));
+        else if (state.sortBy === "violations") copy.sort((a, b) => (a.hard_violation_count - b.hard_violation_count) || (b.best_score - a.best_score));
+        else if (state.sortBy === "speed") copy.sort((a, b) => a.total_elapsed_ms - b.total_elapsed_ms);
+        return copy;
+      }
+
+      function renderBanner() {
+        document.getElementById("project-pill").textContent = `${DATA.project_name || "Project"} · ${DATA.iterations || 3} 轮协同 · ${entries.length} 组方案`;
+        document.getElementById("winner-pill").textContent = `优胜：${DATA.winner_label || "-"}`;
+
+        const winner = entries.find((e) => e.label === DATA.winner_label) || entries[0];
+        const banner = document.getElementById("winner-banner");
+        if (!winner) { banner.replaceChildren(); return; }
+        banner.replaceChildren(
+          h("div", {},
+            h("h2", {}, `★ 优胜引擎组合：${winner.label}`),
+            h("p", { textContent: `Placement: ${winner.placement_engine_name} (${winner.placement_engine})  |  Routing: ${winner.routing_engine_name} (${winner.routing_engine})` }),
+          ),
+          h("div", { className: "winner-metrics" },
+            h("div", { className: "wm-box" }, h("small", { textContent: "最优综合得分" }), h("strong", { textContent: winner.best_score.toFixed(2) })),
+            h("div", { className: "wm-box" }, h("small", { textContent: "较基线提升" }), h("strong", { textContent: `${winner.score_delta >= 0 ? "+" : ""}${winner.score_delta.toFixed(2)}` })),
+            h("div", { className: "wm-box" }, h("small", { textContent: "布通率" }), h("strong", { textContent: `${(winner.routed_ratio * 100).toFixed(1)}%` })),
+            h("div", { className: "wm-box" }, h("small", { textContent: "硬约束违例" }), h("strong", { textContent: String(winner.hard_violation_count) })),
+          ),
+        );
+      }
+
+      function renderBars(containerId, items) {
+        const el = document.getElementById(containerId);
+        el.replaceChildren(
+          ...items.map((item, idx) =>
+            h("div", { className: "bar-row" },
+              h("div", { className: "bar-meta" }, h("span", { textContent: item.label }), h("strong", { textContent: item.text })),
+              h("div", { className: "bar-track" },
+                h("div", { className: "bar-fill", style: `width:${Math.max(2, Math.min(100, item.pct)).toFixed(1)}%;background:${item.color || PALETTE[idx % PALETTE.length]}` })
+              ),
+            )
+          )
+        );
+      }
+
+      function renderCharts() {
+        const maxElapsed = Math.max(1, ...entries.map((e) => e.total_elapsed_ms || 0));
+        renderBars("chart-score", entries.map((e, i) => ({
+          label: `${e.label}${e.label === DATA.winner_label ? " ★" : ""}`,
+          text: `${e.best_score.toFixed(2)} (${e.score_delta >= 0 ? "+" : ""}${e.score_delta.toFixed(2)})`,
+          pct: e.best_score,
+          color: e.label === DATA.winner_label ? "#10b981" : PALETTE[(i + 1) % PALETTE.length],
+        })));
+        renderBars("chart-routed", entries.map((e, i) => ({
+          label: e.label,
+          text: `布通 ${(e.routed_ratio * 100).toFixed(1)}% · 去耦 ${(e.decoupling_pass_ratio * 100).toFixed(0)}%`,
+          pct: e.routed_ratio * 100,
+          color: PALETTE[i % PALETTE.length],
+        })));
+        renderBars("chart-speed", entries.map((e, i) => ({
+          label: e.label,
+          text: `${e.total_elapsed_ms.toFixed(0)} ms · ${e.total_track_length_mm.toFixed(0)} mm / ${e.via_count} 过孔`,
+          pct: (e.total_elapsed_ms / maxElapsed) * 100,
+          color: PALETTE[(i + 2) % PALETTE.length],
+        })));
+      }
+
+      function renderSortControls() {
+        const group = document.getElementById("sort-group");
+        const opts = [["score", "按综合分"], ["routed", "按布通率"], ["violations", "按违例最少"], ["speed", "按耗时最短"]];
+        group.replaceChildren(
+          ...opts.map(([key, label]) =>
+            h("button", {
+              type: "button", className: "ghost", "aria-pressed": state.sortBy === key ? "true" : "false",
+              textContent: label,
+              onClick: () => { state.sortBy = key; renderSortControls(); renderTable(); },
+            })
+          )
+        );
+      }
+
+      function renderTable() {
+        const tbody = document.getElementById("bench-tbody");
+        tbody.replaceChildren(
+          ...sortedEntries().map((e) => {
+            const isWinner = e.label === DATA.winner_label;
+            const valText = e.validation_errors === null || e.validation_errors === undefined
+              ? "未校验"
+              : (e.validation_errors === 0 ? "0 错误 ✓" : `${e.validation_errors} 错误`);
+            const valClass = e.validation_errors === 0 ? "tag-ok" : (e.validation_errors > 0 ? "tag-bad" : "");
+            return h("tr", { className: isWinner ? "is-winner" : "" },
+              h("th", { scope: "row", textContent: `${e.label}${isWinner ? " ★" : ""}` }),
+              h("td", { "data-label": "Placement SPI", textContent: e.placement_engine_name }),
+              h("td", { "data-label": "Routing SPI", textContent: e.routing_engine_name }),
+              h("td", { "data-label": "基线分", textContent: e.baseline_score.toFixed(2) }),
+              h("td", { "data-label": "最优分", textContent: e.best_score.toFixed(2) }),
+              h("td", { "data-label": "提升", className: e.score_delta > 0 ? "tag-ok" : "", textContent: `${e.score_delta >= 0 ? "+" : ""}${e.score_delta.toFixed(2)}` }),
+              h("td", { "data-label": "布通率", textContent: `${(e.routed_ratio * 100).toFixed(1)}%` }),
+              h("td", { "data-label": "硬违例", className: e.hard_violation_count === 0 ? "tag-ok" : "tag-bad", textContent: String(e.hard_violation_count) }),
+              h("td", { "data-label": "去耦达标", textContent: `${(e.decoupling_pass_ratio * 100).toFixed(0)}%` }),
+              h("td", { "data-label": "走线(mm)", textContent: e.total_track_length_mm.toFixed(1) }),
+              h("td", { "data-label": "过孔", textContent: String(e.via_count) }),
+              h("td", { "data-label": "耗时(ms)", textContent: e.total_elapsed_ms.toFixed(1) }),
+              h("td", { "data-label": "官方校验", className: valClass, textContent: valText }),
+            );
+          })
+        );
+      }
+
+      const cliText = `cpco benchmark "${DATA.project_path || "benchmarks/boards/BoardA_USB_Power/BoardA_USB_Power.eprj3"}" \\
+  --candidate "builtin-mvp|builtin|builtin" \\
+  --candidate "my-full-engine|my_pkg.placer:FullPlacer|cmd:python ./my_router.py --input {input} --output {output}" \\
+  --iterations ${DATA.iterations || 3} --out-dir ./benchmark_out --validate`;
+      document.getElementById("cli-snippet").textContent = cliText;
+
+      /* Theme, Dialog, Download */
+      const THEME_ORDER = ["system", "dark", "light"];
+      const THEME_LABEL = { system: "主题：跟随系统", dark: "主题：深色", light: "主题：浅色" };
+      const themeBtn = document.getElementById("btn-theme");
+      function applyTheme() {
+        if (state.theme === "system") document.documentElement.removeAttribute("data-theme");
+        else document.documentElement.setAttribute("data-theme", state.theme);
+        themeBtn.textContent = THEME_LABEL[state.theme];
+      }
+      themeBtn.addEventListener("click", () => {
+        state.theme = THEME_ORDER[(THEME_ORDER.indexOf(state.theme) + 1) % THEME_ORDER.length];
+        applyTheme();
+      });
+
+      function downloadJson() {
+        const blob = new Blob([JSON.stringify(DATA, null, 2) + "\n"], { type: "application/json;charset=utf-8" });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url; a.download = "benchmark_results.json";
+        document.body.appendChild(a); a.click(); a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+        showToast("已下载 benchmark_results.json");
+      }
+      async function copyText(text, label) {
+        try { await navigator.clipboard.writeText(text); showToast(`已复制${label}`); }
+        catch { showToast("复制失败，请手动选中复制"); }
+      }
+
+      const dialog = document.getElementById("json-dialog");
+      document.getElementById("btn-json-modal").addEventListener("click", () => {
+        document.getElementById("json-preview").textContent = JSON.stringify(DATA, null, 2);
+        dialog.showModal();
+      });
+      dialog.addEventListener("close", () => { dialog.returnValue = ""; });
+      if (!("closedBy" in HTMLDialogElement.prototype)) {
+        const outside = (e, d) => {
+          const r = d.getBoundingClientRect();
+          return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+        };
+        let downOut = false;
+        dialog.addEventListener("pointerdown", (e) => { downOut = outside(e, dialog); });
+        dialog.addEventListener("pointerup", (e) => { if (downOut && outside(e, dialog)) dialog.close(); });
+      }
+      document.getElementById("btn-download-json").addEventListener("click", downloadJson);
+      document.getElementById("btn-dialog-dl").addEventListener("click", downloadJson);
+      document.getElementById("btn-copy-json").addEventListener("click", () => copyText(JSON.stringify(DATA, null, 2), " JSON"));
+      document.getElementById("btn-copy-cli").addEventListener("click", () => copyText(cliText, " Benchmark 命令"));
+
+      applyTheme();
+      renderBanner();
+      renderCharts();
+      renderSortControls();
+      renderTable();
+    })();
+  </script>
+</body>
+</html>
