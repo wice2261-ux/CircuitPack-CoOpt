@@ -36,8 +36,8 @@ flowchart LR
 | :--- | :---: | :--- |
 | **M0 · 底座与协议层** | ✅ 已完成 | `BoardIR`、`ConstraintContract`（6 类约束原语 + `rigid`/`elastic` 模式）、开放 `Engine SPI`（Python + 跨语言 JSON CLI）、`.eprj3` 无损读写器、`lceda-pro` CLI 桥接与 `pytest` 回归套件 |
 | **M1 · 双向硬件包 `#4`** | ✅ 已完成 | 子电路图聚类反编译、自包含 `.hwpack`（`slice.esch2` 零错误校验）、无冲突 SCH/PCB 同步装包（位号/ID/内部网络隔离）、导出主动勾选打包、单文件交互式 HTML 勾选器与双模自然语言约束编译器 |
-| **M2 · 多因素摆放引擎** | ⏳ 规划中 | `rigid`（默认刚性积木）/`elastic` 宏块摆放、差分极性对齐、去耦贴近、背面禁放/少放与禁布区碰撞硬拦截 |
-| **M3 · 摆布双向协同 `#1`** | ⏳ 规划中 | 2/4 层分层布线器、`RoutingFeedback` 拥塞回传驱动器件微移/旋转/刚性边缘柔性降级、单文件交互式 HTML 看板 |
+| **M2 · 多因素摆放引擎（最小可插拔闭环）** | ✅ 已跑通（基线） | 纯标准库 `MinimalPlacementEngine`（`rigid`/`elastic` 宏块、禁布区/板边/单面约束、去耦贴近与 `RoutingFeedback` 推力/边缘微调响应），已接入 `Engine SPI` 随时可热插拔升级满血引擎 |
+| **M3 · 摆布双向协同 `#1`（最小可插拔闭环）** | ✅ 已跑通（基线） | 2/4 层极简 `MinimalRoutingEngine` + 完整 `CoOptOrchestrator` 双向闭环 + `.epcb2` 替换回写（清理旧泪滴，`lceda-pro` 0 错误）+ 单文件交互式 HTML 迭代看板 `report.html` |
 | **M4 · 插件生态与四大案例** | ⏳ 规划中 | 第三方自定义引擎示例插件、原生 `PCB_Drc` 闭环复验、3 块基准板 × 4 个可运行验收测试案例 |
 | **M5 · 多模型横向实测** | ⏳ 规划中 | Harness 模式（Codex / Google Antigravity / Trae）与 OpenAI 兼容 API / Ollama 多厂商横向实测报告 |
 
@@ -56,7 +56,7 @@ flowchart LR
 
 ---
 
-## 四、快速上手（M0 + M1 已落地能力）
+## 四、快速上手（M0 – M3 全闭环已跑通）
 
 ### 1. 环境准备
 - **Python**：`3.11+`
@@ -107,7 +107,16 @@ cpco compile-constraints path/to/Project/Project.eprj3 \
 cpco compile-constraints path/to/Project/Project.eprj3 --text "电源模块改为 elastic" --emit-prompt
 cpco compile-constraints path/to/Project/Project.eprj3 --apply-json ./agent_patch.json --out ./cpco_constraints.json
 
-# 11. 运行全量自动化单元测试与 .eprj3 / .hwpack 往返回归套件
+# 11. 运行 2/4 层摆布双向协同闭环（支持默认基线引擎或任意 Engine SPI 插件，自动生成 report.html 并回写校验）
+cpco coopt path/to/Project/Project.eprj3 --iterations 3 --out-dir ./coopt_out --validate
+
+# 12. 通过开放 Engine SPI 热插拔自定义 / 第三方 / 满血引擎（Python 模块或跨语言子进程 JSON CLI）
+cpco coopt path/to/Project/Project.eprj3 \
+  --placement-engine my_pkg.placer:FullPlacementEngine \
+  --routing-engine "cmd:python ./my_router.py" \
+  --iterations 5 --out-dir ./coopt_custom --validate
+
+# 13. 运行全量自动化单元测试与 .eprj3 / .hwpack / coopt 往返回归套件
 pytest -q
 ```
 

@@ -14,7 +14,7 @@ description: >
 2. **写盘必校验**：修改 `.esch2` 或 `.epcb2` 后，必须运行 `cpco validate <file> --lenient`（底层调用 `lceda-pro format validate`）确认零错误。
 3. **跨平台与编码**：在 Windows 下通过 `cpco` CLI（Python `subprocess`）与 `lceda-pro` 交互，避免 PowerShell 直接重定向 `lceda-pro` 导致标准输出丢失。
 
-## 常用命令（M0 + M1 基线）
+## 常用命令（M0 – M3 闭环基线）
 ```bash
 # === M0 · 检测、导入与校验 ===
 # 检查本机 lceda-pro / easyeda-pro 客户端与运行模式（推荐 HALF_OFFLINE / OFFLINE）
@@ -47,6 +47,13 @@ cpco pack-install <Target.eprj3> ./hwpacks/<pack>.hwpack --mode rigid --net-map 
 
 # 自然语言编译约束契约（默认 rule 离线解析；配置 CPCO_LLM_* 时可走 api 模式）
 cpco compile-constraints <Project.eprj3> --text "单面贴片，背面禁放；USB1 锁定在板底边" --out ./cpco_constraints.json
+
+# === M2 + M3 · 摆布双向协同闭环与引擎热插拔 ===
+# 运行默认可插拔基线引擎（生成优化版 .epcb2 副本、coopt_history.json 与交互式 report.html 并做官方校验）
+cpco coopt <Project.eprj3> --iterations 3 --out-dir ./coopt_out --validate
+
+# 挂接自定义或第三方引擎（Python module:Class 或跨语言 cmd:...）
+cpco coopt <Project.eprj3> --placement-engine <pkg.mod:Class> --routing-engine "cmd:<command>" --out-dir ./coopt_out --validate
 ```
 
 ## Agent Harness 零 API 协作流程（Codex / Antigravity / Trae）

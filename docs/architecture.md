@@ -1,6 +1,6 @@
-# CircuitPack-CoOpt 架构与接口规范（M0 + M1 基线）
+# CircuitPack-CoOpt 架构与接口规范（M0 – M3 闭环基线）
 
-本文档定义 `CircuitPack-CoOpt` 的核心数据底座、`.eprj3` 读写语义、开放式摆布协同插件接口（`Engine SPI`）、双向标准化硬件包（`.hwpack`）以及双模 AI 约束编译层。
+本文档定义 `CircuitPack-CoOpt` 的核心数据底座、`.eprj3` 读写语义、开放式摆布协同插件接口（`Engine SPI`）、双向标准化硬件包（`.hwpack`）、双模 AI 约束编译层以及摆布双向协同调度闭环。
 
 ---
 
@@ -82,3 +82,17 @@
 - **`rule`（默认离线确定性模式）**：内置中英文自然语言约束编译器，支持全部 6 类约束原语解析，并与 `BoardIR` 交叉校验器件位号与网络存在性，强制保持 `preserve_schematic_pins = true`。
 - **`harness`（Agent 宿主协作模式）**：通过 `--emit-prompt` 输出紧凑工程摘要与契约 Schema，再通过 `--apply-json` 校验并合入宿主 Agent 生成的结构化补丁，零 API Key 开销。
 - **`api`（OpenAI 兼容 HTTP 客户端）**：基于 Python 标准库 `urllib.request`，零额外依赖，内置 OpenAI / DeepSeek / Qwen / GLM / Kimi / 豆包 / MiniMax / Ollama 预设端点并记录 Token 与耗时遥测。
+
+---
+
+## 7. 摆布双向协同调度闭环与引擎热插拔（`cpco.orchestrator` & `cpco.engines`）
+
+为保证“**先跑通全链路闭环与总验收，再按需无痛升级满血求解引擎**”，系统严格解耦调度/评分/回写层与算法引擎层：
+1. **稳定底座层（`cpco.orchestrator` + `cpco.eprj3.writer` + `cpco.viz`）**：
+   - `CoOptOrchestrator` 固定执行 `Iteration 0`（初始布局基线评测）与 `Iteration 1..N`（`PlacementEngine` ↔ `RoutingEngine` ↔ `RoutingFeedback` 双向迭代），强制维持 `preserve_schematic_pins = true`；
+   - `evaluate_iteration` 以引擎无关方式统一量化布通率、硬约束违例（重叠/禁布/越界/锁层）、去耦达标率、差分违例、拥塞热区、总走线长与过孔数并计算 `0–100` 综合得分；
+   - 最优轮次回写 `.epcb2` 时支持 `replace_unlocked=True`，仅替换未锁定铜皮走线/过孔并同步清理引用已删走线的 `TEARDROP`，保证 `lceda-pro format validate --lenient` 零错误；
+   - 自动输出 `coopt_history.json` 与零依赖单文件交互式 HTML 迭代看板 `report.html`。
+2. **可插拔基线引擎（`cpco.engines`）**：
+   - 内置纯标准库极简 `MinimalPlacementEngine`（`builtin`）与 `MinimalRoutingEngine`（`builtin`），可在 1–2 秒内跑通 61 器件真实工程闭环；
+   - 后续接入满血摆放/布线引擎时，仅需实现 `PlacementEngine` / `RoutingEngine` 接口（或提供标准 JSON CLI）并通过 `--placement-engine` / `--routing-engine` 挂载即可无缝替代。
