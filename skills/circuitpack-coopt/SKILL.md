@@ -14,7 +14,7 @@ description: >
 2. **写盘必校验**：修改 `.esch2` 或 `.epcb2` 后，必须运行 `cpco validate <file> --lenient`（底层调用 `lceda-pro format validate`）确认零错误。
 3. **跨平台与编码**：在 Windows 下通过 `cpco` CLI（Python `subprocess`）与 `lceda-pro` 交互，避免 PowerShell 直接重定向 `lceda-pro` 导致标准输出丢失。
 
-## 常用命令（M0 – M3 闭环基线）
+## 常用命令（M0 – M4 全流程基线）
 ```bash
 # === M0 · 检测、导入与校验 ===
 # 检查本机 lceda-pro / easyeda-pro 客户端与运行模式（推荐 HALF_OFFLINE / OFFLINE）
@@ -54,6 +54,16 @@ cpco coopt <Project.eprj3> --iterations 3 --out-dir ./coopt_out --validate
 
 # 挂接自定义或第三方引擎（Python module:Class 或跨语言 cmd:...）
 cpco coopt <Project.eprj3> --placement-engine <pkg.mod:Class> --routing-engine "cmd:<command>" --out-dir ./coopt_out --validate
+
+# === M4 · 引擎横向评测、DRC 复验与四大官方验收 ===
+# 同板同约束横向对比多组 Engine SPI 引擎并生成 benchmark.html
+cpco benchmark <Project.eprj3> --candidate "builtin-mvp|builtin|builtin" --candidate "custom|pkg:Placer|cmd:python router.py" --out-dir ./bench_out --validate
+
+# 运行原生 PCB_Drc（桌面已连接时）或离线格式校验 + 几何预检
+cpco drc <Project.eprj3> --json
+
+# 一键执行全部 4 个官方验收测试案例
+python benchmarks/run_acceptance.py --out-dir ./work_temp/acceptance_run
 ```
 
 ## Agent Harness 零 API 协作流程（Codex / Antigravity / Trae）

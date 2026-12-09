@@ -1,4 +1,4 @@
-# CircuitPack-CoOpt 架构与接口规范（M0 – M3 闭环基线）
+# CircuitPack-CoOpt 架构与接口规范（M0 – M4 验收基线）
 
 本文档定义 `CircuitPack-CoOpt` 的核心数据底座、`.eprj3` 读写语义、开放式摆布协同插件接口（`Engine SPI`）、双向标准化硬件包（`.hwpack`）、双模 AI 约束编译层以及摆布双向协同调度闭环。
 
@@ -96,3 +96,11 @@
 2. **可插拔基线引擎（`cpco.engines`）**：
    - 内置纯标准库极简 `MinimalPlacementEngine`（`builtin`）与 `MinimalRoutingEngine`（`builtin`），可在 1–2 秒内跑通 61 器件真实工程闭环；
    - 后续接入满血摆放/布线引擎时，仅需实现 `PlacementEngine` / `RoutingEngine` 接口（或提供标准 JSON CLI）并通过 `--placement-engine` / `--routing-engine` 挂载即可无缝替代。
+
+---
+
+## 8. 统一评测榜单、原生 DRC 桥接与四大验收案例（M4）
+
+- **开放插件示例与 Benchmark（`plugins_examples/` & `cpco.benchmark`）**：提供 Python SPI 示例（`SpreadPlacementEngine`）与零 `cpco` 依赖的跨语言 JSON CLI 示例（`cli_json_router.py`）；`cpco benchmark` 在同一板与同一 `ConstraintContract` 下统一跑分、排序并生成 `benchmark_results.json`、`BENCHMARK_SUMMARY.md` 与单文件交互式排行榜 `benchmark.html`。
+- **原生 `PCB_Drc` 桥接（`cpco.eprj3.drc_bridge` & `cpco drc`）**：检测到桌面编辑器可见会话时调用 `eda.pcb_Drc.check` 汇总原生违例；离线无 GUI 会话时诚实回报 `editor_disconnected` 并自动给出 `lceda-pro format validate` + `BoardIR` 几何预检结果，绝不伪造 DRC。
+- **3 块基准板 × 4 大验收案例（`benchmarks/`）**：仓库内置 `BoardA_USB_Power`（2 层）、`BoardB_MCU_Base`（2 层）与 `BoardC_IMU_4L`（4 层 61 器件）三块全零错误真实工程，通过 `python benchmarks/run_acceptance.py` 一键复现全部 4 项核心验收。

@@ -38,7 +38,7 @@ flowchart LR
 | **M1 · 双向硬件包 `#4`** | ✅ 已完成 | 子电路图聚类反编译、自包含 `.hwpack`（`slice.esch2` 零错误校验）、无冲突 SCH/PCB 同步装包（位号/ID/内部网络隔离）、导出主动勾选打包、单文件交互式 HTML 勾选器与双模自然语言约束编译器 |
 | **M2 · 多因素摆放引擎（最小可插拔闭环）** | ✅ 已跑通（基线） | 纯标准库 `MinimalPlacementEngine`（`rigid`/`elastic` 宏块、禁布区/板边/单面约束、去耦贴近与 `RoutingFeedback` 推力/边缘微调响应），已接入 `Engine SPI` 随时可热插拔升级满血引擎 |
 | **M3 · 摆布双向协同 `#1`（最小可插拔闭环）** | ✅ 已跑通（基线） | 2/4 层极简 `MinimalRoutingEngine` + 完整 `CoOptOrchestrator` 双向闭环 + `.epcb2` 替换回写（清理旧泪滴，`lceda-pro` 0 错误）+ 单文件交互式 HTML 迭代看板 `report.html` |
-| **M4 · 插件生态与四大案例** | ⏳ 规划中 | 第三方自定义引擎示例插件、原生 `PCB_Drc` 闭环复验、3 块基准板 × 4 个可运行验收测试案例 |
+| **M4 · 插件生态与四大案例** | ✅ 已完成 | Python 与跨语言 JSON CLI 示例插件、`cpco benchmark` 横向评测与交互式 `benchmark.html`、`cpco drc` 原生 DRC/预检桥接、3 块全 0 错误真实基准板 × 4 个一键验收测试案例 |
 | **M5 · 多模型横向实测** | ⏳ 规划中 | Harness 模式（Codex / Google Antigravity / Trae）与 OpenAI 兼容 API / Ollama 多厂商横向实测报告 |
 
 ---
@@ -56,7 +56,7 @@ flowchart LR
 
 ---
 
-## 四、快速上手（M0 – M3 全闭环已跑通）
+## 四、快速上手（M0 – M4 全流程验收已跑通）
 
 ### 1. 环境准备
 - **Python**：`3.11+`
@@ -111,13 +111,27 @@ cpco compile-constraints path/to/Project/Project.eprj3 --apply-json ./agent_patc
 cpco coopt path/to/Project/Project.eprj3 --iterations 3 --out-dir ./coopt_out --validate
 
 # 12. 通过开放 Engine SPI 热插拔自定义 / 第三方 / 满血引擎（Python 模块或跨语言子进程 JSON CLI）
-cpco coopt path/to/Project/Project.eprj3 \
-  --placement-engine my_pkg.placer:FullPlacementEngine \
-  --routing-engine "cmd:python ./my_router.py" \
-  --iterations 5 --out-dir ./coopt_custom --validate
+cpco coopt benchmarks/boards/BoardA_USB_Power/BoardA_USB_Power.eprj3 \
+  --placement-engine plugins_examples.python_spread_placer:SpreadPlacementEngine \
+  --routing-engine "cmd:python plugins_examples/cli_json_router.py --input {input} --output {output}" \
+  --iterations 3 --out-dir ./coopt_custom --validate
 
-# 13. 运行全量自动化单元测试与 .eprj3 / .hwpack / coopt 往返回归套件
-pytest -q
+# === M4 · 引擎横向评测、DRC 桥接与四大官方验收案例 ===
+# 13. 运行统一 Benchmark 榜单（生成 BENCHMARK_SUMMARY.md、benchmark_results.json 与交互式 benchmark.html）
+cpco benchmark benchmarks/boards/BoardA_USB_Power/BoardA_USB_Power.eprj3 \
+  --candidate "identity-baseline|identity|builtin" \
+  --candidate "builtin-mvp|builtin|builtin" \
+  --candidate "custom-spi|plugins_examples.python_spread_placer:SpreadPlacementEngine|cmd:python plugins_examples/cli_json_router.py --input {input} --output {output}" \
+  --iterations 3 --out-dir ./bench_out --validate
+
+# 14. 执行原生 PCB_Drc（桌面编辑器已连接时）或离线几何预检 + 官方格式校验
+cpco drc benchmarks/boards/BoardC_IMU_4L/BoardC_IMU_4L.eprj3
+
+# 15. 一键运行全部 4 个官方验收测试案例（覆盖 2/4 层、双向硬件包、异常冲突自恢复与插件热插拔）
+python benchmarks/run_acceptance.py --out-dir ./work_temp/acceptance_run
+
+# 16. 运行全量自动化单元测试回归套件
+pytest -q -p no:cacheprovider
 ```
 
 > **多模型配置说明**：默认离线确定性 `rule` 模式无需 API Key；如需对接外部大模型（DeepSeek / Qwen / GLM / Kimi / 豆包 / MiniMax / OpenAI / 本地 Ollama），只需设置环境变量 `CPCO_LLM_PROVIDER`、`CPCO_LLM_MODEL`、`CPCO_LLM_API_KEY`（Ollama 可留空）及可选 `CPCO_LLM_BASE_URL`。
@@ -131,7 +145,7 @@ pytest -q
 - **`PlacementEngine`**：输入 `(BoardIR, ConstraintContract, RoutingFeedback | None)` → 输出 `PlacementPlan`
 - **`RoutingEngine`**：输入 `(BoardIR, PlacementPlan, ConstraintContract)` → 输出 `(RoutingResult, RoutingFeedback)`
 
-详见架构与接口规范文档：[docs/architecture.md](docs/architecture.md)。
+详见架构与接口规范文档：[docs/architecture.md](docs/architecture.md)、插件开发指南：[plugins_examples/README.md](plugins_examples/README.md) 与基准验收说明：[benchmarks/README.md](benchmarks/README.md)。
 
 ---
 
