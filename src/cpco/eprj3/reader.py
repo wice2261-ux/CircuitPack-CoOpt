@@ -394,14 +394,11 @@ def _schematic_data(
     return summary, pairs
 
 
-def load_board(path: str | Path) -> BoardIR:
-    """Read a standalone PCB, or the first PCB and its schematics in a folder project."""
-    path = Path(path)
-    suffix = path.suffix.lower()
-    if suffix == ".epcb2":
-        return _extract(RecordStream.load(path), path, path.stem, path, SchematicSummary(), {})
-    if suffix != ".eprj3":
-        raise ValueError(f"Expected an .eprj3 project or .epcb2 board: {path}")
+def resolve_project_files(project_path: str | Path) -> dict[str, Any]:
+    """Resolve the primary board and its sheets from a folder project index."""
+    path = Path(project_path)
+    if path.suffix.lower() != ".eprj3":
+        raise ValueError(f"Expected an .eprj3 folder project: {path}")
     index = json.loads(path.read_text(encoding="utf-8-sig"))
     if not isinstance(index, dict) or index.get("format", "folder") != "folder":
         raise ValueError(f"{path}: expected a folder-format .eprj3 index")
@@ -427,18 +424,31 @@ def load_board(path: str | Path) -> BoardIR:
     if names:
         sheets = [
             root / "sch" / names[sch_id] / f"{sheet['title']}.esch2"
-            for sheet in sheet_entries.values()
+            for sheet in sorted(sheet_entries.values(), key=lambda item: item.get("zIndex") or 0)
             if (sch_id := sheet.get("schematic_uuid")) in names and names[sch_id] and sheet.get("title")
         ]
         if not sheet_entries:
-            sheets = [sheet for name in names.values() if name
-                      for sheet in (root / "sch" / name).glob("*.esch2")]
+            sheets = sorted(sheet for name in names.values() if name
+                            for sheet in (root / "sch" / name).glob("*.esch2"))
         configs = [config for name in names.values() if name
                    for config in (root / "sch" / name).glob("*.ecfg")]
     elif not schematics:
-        sheets = list((root / "sch").rglob("*.esch2"))
+        sheets = sorted((root / "sch").rglob("*.esch2"))
         configs = list((root / "sch").rglob("*.ecfg"))
     else:
         sheets, configs = [], []
-    summary, pairs = _schematic_data(sheets, configs)
-    return _extract(RecordStream.load(pcb), pcb, _text(index.get("name")) or path.stem, path, summary, pairs)
+    return {"project_name": _text(index.get("name")) or path.stem, "root": root, "index_path": path,
+            "pcb_path": pcb, "sheet_paths": list(dict.fromkeys(sheets)), "config_paths": sorted(set(configs))}
+
+
+def load_board(path: str | Path) -> BoardIR:
+    """Read a standalone PCB, or the first PCB and its schematics in a folder project."""
+    path = Path(path)
+    if path.suffix.lower() == ".epcb2":
+        return _extract(RecordStream.load(path), path, path.stem, path, SchematicSummary(), {})
+    if path.suffix.lower() != ".eprj3":
+        raise ValueError(f"Expected an .eprj3 project or .epcb2 board: {path}")
+    files = resolve_project_files(path)
+    summary, pairs = _schematic_data(files["sheet_paths"], files["config_paths"])
+    pcb = files["pcb_path"]
+    return _extract(RecordStream.load(pcb), pcb, files["project_name"], path, summary, pairs)

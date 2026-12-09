@@ -4,7 +4,8 @@ import json
 import os
 import re
 from collections.abc import Iterator
-from dataclasses import dataclass
+from copy import deepcopy
+from dataclasses import dataclass, replace
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import Any
@@ -120,6 +121,44 @@ class RecordStream:
 
     def sections(self, doc_type: str) -> Iterator[StreamRecord]:
         return (record for record in self.records if record.kind == "DOCHEAD" and record.doc_type == doc_type)
+
+    def section_records(self, doc_index: int) -> list[StreamRecord]:
+        return [record for record in self.records if record.doc_index == doc_index]
+
+    def section_doc_keys(self, doc_types: set[str] | None = None) -> set[tuple[str, str]]:
+        return {
+            (record.doc_type, record.payload["uuid"])
+            for record in self.records
+            if record.kind == "DOCHEAD" and isinstance(record.payload.get("uuid"), str)
+            and (doc_types is None or record.doc_type in doc_types)
+        }
+
+    def insert_section_before(self, target_doc_index: int, section_records: list[StreamRecord]) -> int:
+        if not section_records or section_records[0].kind != "DOCHEAD" or any(
+            record.kind == "DOCHEAD" for record in section_records[1:]
+        ):
+            raise ValueError("Expected exactly one DOCHEAD section")
+        position = next((i for i, record in enumerate(self.records)
+                         if record.doc_index == target_doc_index and record.kind == "DOCHEAD"), None)
+        if position is None:
+            raise ValueError(f"No DOCHEAD section at index {target_doc_index}")
+        ending = self.records[position].line_ending or next(
+            (record.line_ending for record in self.records if record.line_ending), "\n"
+        )
+        doc_type = section_records[0].doc_type
+        cloned = []
+        for record in section_records:
+            line = record.serialize().rstrip("\r\n")
+            if record.kind and not line.rstrip().endswith("|"):
+                line += "|"
+            cloned.append(replace(record, header=deepcopy(record.header), payload=deepcopy(record.payload),
+                                  doc_index=target_doc_index, doc_type=doc_type,
+                                  raw_line=line + ending, line_ending=ending, _modified=False))
+        for record in self.records[position:]:
+            if record.doc_index >= target_doc_index:
+                record.doc_index += 1
+        self.records[position:position] = cloned
+        return target_doc_index
 
     def active_records(self, doc_index: int) -> list[StreamRecord]:
         """Resolve the latest record by type/id in a section, honoring tombstones."""
