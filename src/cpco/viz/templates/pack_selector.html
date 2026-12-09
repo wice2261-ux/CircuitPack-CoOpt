@@ -1,0 +1,2453 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <!-- MANDATORY: Declare support for both light and dark themes -->
+  <meta name="color-scheme" content="light dark">
+  <title>CircuitPack-CoOpt · 开源硬件包导出勾选器</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+
+      --bg-light: #f4f6f9;
+      --bg-dark: #0c1118;
+      --surface-light: #ffffff;
+      --surface-dark: #131b26;
+      --surface-alt-light: #eef2f6;
+      --surface-alt-dark: #1a2433;
+      --surface-hover-light: #e5ecf4;
+      --surface-hover-dark: #223044;
+      --border-light: #d5dde8;
+      --border-dark: #263447;
+      --border-strong-light: #b6c3d4;
+      --border-strong-dark: #384c66;
+
+      --text-light: #0f172a;
+      --text-dark: #e8eef7;
+      --text-muted-light: #475569;
+      --text-muted-dark: #94a6be;
+      --text-subtle-light: #64748b;
+      --text-subtle-dark: #7487a1;
+
+      --brand-light: #1d4ed8;
+      --brand-dark: #60a5fa;
+      --brand-ink-light: #ffffff;
+      --brand-ink-dark: #071324;
+      --brand-soft-light: #dbeafe;
+      --brand-soft-dark: #172d4d;
+
+      --emerald-light: #047857;
+      --emerald-dark: #34d399;
+      --amber-light: #b45309;
+      --amber-dark: #fbbf24;
+      --rose-light: #be123c;
+      --rose-dark: #fb7185;
+
+      --pcb-bg-light: #e9eef3;
+      --pcb-bg-dark: #090e14;
+      --pcb-board-light: #123c2c;
+      --pcb-board-dark: #0c2c20;
+      --pcb-grid-light: rgba(15, 23, 42, 0.08);
+      --pcb-grid-dark: rgba(148, 163, 184, 0.10);
+      --pcb-board-grid-light: rgba(255, 255, 255, 0.08);
+      --pcb-board-grid-dark: rgba(52, 211, 153, 0.10);
+
+      --scroll-track-light: #e8edf3;
+      --scroll-track-dark: #111822;
+      --scroll-thumb-light: #9aa8bc;
+      --scroll-thumb-dark: #3d506b;
+
+      --bg: var(--bg-light);
+      --surface: var(--surface-light);
+      --surface-alt: var(--surface-alt-light);
+      --surface-hover: var(--surface-hover-light);
+      --border: var(--border-light);
+      --border-strong: var(--border-strong-light);
+      --text: var(--text-light);
+      --text-muted: var(--text-muted-light);
+      --text-subtle: var(--text-subtle-light);
+      --brand: var(--brand-light);
+      --brand-ink: var(--brand-ink-light);
+      --brand-soft: var(--brand-soft-light);
+      --emerald: var(--emerald-light);
+      --amber: var(--amber-light);
+      --rose: var(--rose-light);
+      --pcb-bg: var(--pcb-bg-light);
+      --pcb-board: var(--pcb-board-light);
+      --pcb-grid: var(--pcb-grid-light);
+      --pcb-board-grid: var(--pcb-board-grid-light);
+      --scroll-track: var(--scroll-track-light);
+      --scroll-thumb: var(--scroll-thumb-light);
+
+      @media (prefers-color-scheme: dark) {
+        --bg: var(--bg-dark);
+        --surface: var(--surface-dark);
+        --surface-alt: var(--surface-alt-dark);
+        --surface-hover: var(--surface-hover-dark);
+        --border: var(--border-dark);
+        --border-strong: var(--border-strong-dark);
+        --text: var(--text-dark);
+        --text-muted: var(--text-muted-dark);
+        --text-subtle: var(--text-subtle-dark);
+        --brand: var(--brand-dark);
+        --brand-ink: var(--brand-ink-dark);
+        --brand-soft: var(--brand-soft-dark);
+        --emerald: var(--emerald-dark);
+        --amber: var(--amber-dark);
+        --rose: var(--rose-dark);
+        --pcb-bg: var(--pcb-bg-dark);
+        --pcb-board: var(--pcb-board-dark);
+        --pcb-grid: var(--pcb-grid-dark);
+        --pcb-board-grid: var(--pcb-board-grid-dark);
+        --scroll-track: var(--scroll-track-dark);
+        --scroll-thumb: var(--scroll-thumb-dark);
+      }
+
+      @supports (color: light-dark(white, black)) {
+        --bg: light-dark(var(--bg-light), var(--bg-dark));
+        --surface: light-dark(var(--surface-light), var(--surface-dark));
+        --surface-alt: light-dark(var(--surface-alt-light), var(--surface-alt-dark));
+        --surface-hover: light-dark(var(--surface-hover-light), var(--surface-hover-dark));
+        --border: light-dark(var(--border-light), var(--border-dark));
+        --border-strong: light-dark(var(--border-strong-light), var(--border-strong-dark));
+        --text: light-dark(var(--text-light), var(--text-dark));
+        --text-muted: light-dark(var(--text-muted-light), var(--text-muted-dark));
+        --text-subtle: light-dark(var(--text-subtle-light), var(--text-subtle-dark));
+        --brand: light-dark(var(--brand-light), var(--brand-dark));
+        --brand-ink: light-dark(var(--brand-ink-light), var(--brand-ink-dark));
+        --brand-soft: light-dark(var(--brand-soft-light), var(--brand-soft-dark));
+        --emerald: light-dark(var(--emerald-light), var(--emerald-dark));
+        --amber: light-dark(var(--amber-light), var(--amber-dark));
+        --rose: light-dark(var(--rose-light), var(--rose-dark));
+        --pcb-bg: light-dark(var(--pcb-bg-light), var(--pcb-bg-dark));
+        --pcb-board: light-dark(var(--pcb-board-light), var(--pcb-board-dark));
+        --pcb-grid: light-dark(var(--pcb-grid-light), var(--pcb-grid-dark));
+        --pcb-board-grid: light-dark(var(--pcb-board-grid-light), var(--pcb-board-grid-dark));
+        --scroll-track: light-dark(var(--scroll-track-light), var(--scroll-track-dark));
+        --scroll-thumb: light-dark(var(--scroll-thumb-light), var(--scroll-thumb-dark));
+      }
+
+      --font-sans: "Segoe UI", "PingFang SC", "Microsoft YaHei", system-ui, -apple-system, sans-serif;
+      --font-mono: "Cascadia Code", "JetBrains Mono", "Consolas", ui-monospace, monospace;
+      --radius-sm: 6px;
+      --radius-md: 10px;
+      --radius-lg: 14px;
+      --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.08);
+      --shadow-md: 0 10px 28px rgba(0, 0, 0, 0.16);
+
+      accent-color: var(--brand);
+      scrollbar-color: var(--scroll-thumb) var(--scroll-track);
+    }
+
+    :root[data-theme="light"] {
+      color-scheme: light;
+    }
+
+    :root[data-theme="dark"] {
+      color-scheme: dark;
+    }
+
+    /* Fallback when light-dark() is unsupported and user toggles theme manually */
+    @supports not (color: light-dark(white, black)) {
+      :root[data-theme="light"] {
+        --bg: var(--bg-light);
+        --surface: var(--surface-light);
+        --surface-alt: var(--surface-alt-light);
+        --surface-hover: var(--surface-hover-light);
+        --border: var(--border-light);
+        --border-strong: var(--border-strong-light);
+        --text: var(--text-light);
+        --text-muted: var(--text-muted-light);
+        --text-subtle: var(--text-subtle-light);
+        --brand: var(--brand-light);
+        --brand-ink: var(--brand-ink-light);
+        --brand-soft: var(--brand-soft-light);
+        --emerald: var(--emerald-light);
+        --amber: var(--amber-light);
+        --rose: var(--rose-light);
+        --pcb-bg: var(--pcb-bg-light);
+        --pcb-board: var(--pcb-board-light);
+        --pcb-grid: var(--pcb-grid-light);
+        --pcb-board-grid: var(--pcb-board-grid-light);
+        --scroll-track: var(--scroll-track-light);
+        --scroll-thumb: var(--scroll-thumb-light);
+      }
+      :root[data-theme="dark"] {
+        --bg: var(--bg-dark);
+        --surface: var(--surface-dark);
+        --surface-alt: var(--surface-alt-dark);
+        --surface-hover: var(--surface-hover-dark);
+        --border: var(--border-dark);
+        --border-strong: var(--border-strong-dark);
+        --text: var(--text-dark);
+        --text-muted: var(--text-muted-dark);
+        --text-subtle: var(--text-subtle-dark);
+        --brand: var(--brand-dark);
+        --brand-ink: var(--brand-ink-dark);
+        --brand-soft: var(--brand-soft-dark);
+        --emerald: var(--emerald-dark);
+        --amber: var(--amber-dark);
+        --rose: var(--rose-dark);
+        --pcb-bg: var(--pcb-bg-dark);
+        --pcb-board: var(--pcb-board-dark);
+        --pcb-grid: var(--pcb-grid-dark);
+        --pcb-board-grid: var(--pcb-board-grid-dark);
+        --scroll-track: var(--scroll-track-dark);
+        --scroll-thumb: var(--scroll-thumb-dark);
+      }
+    }
+
+    *, *::before, *::after {
+      box-sizing: border-box;
+    }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      height: 100%;
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--font-sans);
+      font-size: 14px;
+      line-height: 1.5;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    .scroller {
+      scrollbar-width: thin;
+      scrollbar-color: var(--scroll-thumb) var(--scroll-track);
+    }
+
+    @supports not (scrollbar-color: auto) {
+      .scroller {
+        scrollbar-width: auto;
+      }
+      .scroller::-webkit-scrollbar {
+        width: 8px;
+        height: 8px;
+      }
+      .scroller::-webkit-scrollbar-thumb {
+        background: var(--scroll-thumb);
+        border-radius: 4px;
+      }
+      .scroller::-webkit-scrollbar-track {
+        background: var(--scroll-track);
+      }
+    }
+
+    .app {
+      display: grid;
+      grid-template-rows: auto 1fr;
+      height: 100vh;
+      min-height: 620px;
+      overflow: hidden;
+    }
+
+    /* Top Header */
+    .topbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 14px;
+      padding: 10px 18px;
+      background: var(--surface);
+      border-bottom: 1px solid var(--border);
+      flex-wrap: wrap;
+      z-index: 10;
+    }
+
+    .brand-block {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      min-width: 0;
+    }
+
+    .brand-mark {
+      width: 34px;
+      height: 34px;
+      border-radius: 9px;
+      background: linear-gradient(135deg, #1d4ed8, #0d9488);
+      color: #ffffff;
+      display: grid;
+      place-items: center;
+      font-family: var(--font-mono);
+      font-weight: 700;
+      font-size: 13px;
+      letter-spacing: -0.02em;
+      flex-shrink: 0;
+      box-shadow: var(--shadow-sm);
+    }
+
+    .brand-titles {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+      min-width: 0;
+    }
+
+    .brand-titles h1 {
+      margin: 0;
+      font-size: 15px;
+      font-weight: 700;
+      letter-spacing: -0.01em;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .project-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 2px 9px;
+      border-radius: 999px;
+      background: var(--surface-alt);
+      border: 1px solid var(--border);
+      font-family: var(--font-mono);
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--text-muted);
+    }
+
+    .stats-strip {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-size: 12px;
+      color: var(--text-muted);
+      font-family: var(--font-mono);
+      flex-wrap: wrap;
+    }
+
+    .stats-strip strong {
+      color: var(--text);
+      font-weight: 700;
+    }
+
+    .topbar-actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    button, .btn {
+      font-family: inherit;
+      font-size: 13px;
+      font-weight: 600;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--text);
+      padding: 6px 12px;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      transition: background-color 0.14s ease, border-color 0.14s ease, transform 0.08s ease;
+    }
+
+    button:hover {
+      background: var(--surface-hover);
+      border-color: var(--border-strong);
+    }
+
+    button:active {
+      transform: translateY(1px);
+    }
+
+    button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-visible, .table-wrapper:focus-visible {
+      outline: 2px solid var(--brand);
+      outline-offset: 2px;
+    }
+
+    button.primary {
+      background: var(--brand);
+      border-color: var(--brand);
+      color: var(--brand-ink);
+    }
+
+    button.primary:hover {
+      filter: brightness(1.08);
+      background: var(--brand);
+      border-color: var(--brand);
+    }
+
+    button.ghost {
+      background: var(--surface-alt);
+      font-size: 12px;
+      padding: 5px 10px;
+    }
+
+    button.active-pill {
+      background: var(--brand-soft);
+      border-color: var(--brand);
+      color: var(--brand);
+    }
+
+    /* Main 3-Pane Workspace */
+    .workspace {
+      display: grid;
+      grid-template-columns: 330px minmax(360px, 1fr) 390px;
+      min-height: 0;
+      overflow: hidden;
+    }
+
+    @media (max-width: 1180px) {
+      .workspace {
+        grid-template-columns: 290px minmax(320px, 1fr) 340px;
+      }
+    }
+
+    @media (max-width: 960px) {
+      .app {
+        height: auto;
+        overflow: visible;
+      }
+      .workspace {
+        grid-template-columns: 1fr;
+        overflow: visible;
+      }
+      .canvas-pane {
+        min-height: 460px;
+      }
+    }
+
+    /* Left Panel: Module List */
+    .sidebar {
+      display: flex;
+      flex-direction: column;
+      background: var(--surface);
+      border-right: 1px solid var(--border);
+      min-height: 0;
+    }
+
+    .sidebar-controls {
+      padding: 12px 14px 10px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      gap: 9px;
+    }
+
+    .search-input {
+      width: 100%;
+      padding: 7px 11px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border);
+      background: var(--surface-alt);
+      color: var(--text);
+      font-family: inherit;
+      font-size: 13px;
+    }
+
+    .filter-row {
+      display: flex;
+      gap: 5px;
+      flex-wrap: wrap;
+    }
+
+    .filter-chip {
+      padding: 3px 9px;
+      font-size: 11.5px;
+      border-radius: 999px;
+      background: var(--surface-alt);
+      border: 1px solid var(--border);
+      color: var(--text-muted);
+      font-weight: 600;
+    }
+
+    .filter-chip[aria-pressed="true"] {
+      background: var(--brand-soft);
+      border-color: var(--brand);
+      color: var(--brand);
+    }
+
+    .bulk-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+    }
+
+    .bulk-row .group {
+      display: flex;
+      gap: 5px;
+      flex-wrap: wrap;
+    }
+
+    .module-list {
+      flex: 1;
+      overflow-y: auto;
+      padding: 10px 10px 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .module-card {
+      border: 1px solid var(--border);
+      border-radius: var(--radius-md);
+      background: var(--surface);
+      padding: 10px 11px;
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+      cursor: pointer;
+      transition: border-color 0.14s ease, background-color 0.14s ease, box-shadow 0.14s ease;
+    }
+
+    .module-card:hover {
+      border-color: var(--border-strong);
+      background: var(--surface-alt);
+    }
+
+    .module-card.focused {
+      border-color: var(--brand);
+      box-shadow: 0 0 0 2px color-mix(in srgb, var(--brand) 22%, transparent);
+    }
+
+    .module-card.unselected {
+      opacity: 0.62;
+    }
+
+    .card-top {
+      display: flex;
+      align-items: flex-start;
+      gap: 9px;
+    }
+
+    .card-check {
+      margin-top: 3px;
+      width: 16px;
+      height: 16px;
+      cursor: pointer;
+      flex-shrink: 0;
+    }
+
+    .card-swatch {
+      width: 10px;
+      height: 10px;
+      border-radius: 3px;
+      margin-top: 6px;
+      flex-shrink: 0;
+    }
+
+    .card-meta {
+      flex: 1;
+      min-width: 0;
+    }
+
+    .card-title {
+      font-weight: 700;
+      font-size: 13.5px;
+      color: var(--text);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .card-id {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--text-subtle);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .card-bottom {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+
+    .badge-row {
+      display: flex;
+      gap: 4px;
+      flex-wrap: wrap;
+      align-items: center;
+    }
+
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      padding: 1px 6px;
+      border-radius: 4px;
+      font-size: 11px;
+      font-family: var(--font-mono);
+      font-weight: 600;
+      background: var(--surface-alt);
+      border: 1px solid var(--border);
+      color: var(--text-muted);
+    }
+
+    .badge.dp {
+      color: var(--amber);
+      border-color: color-mix(in srgb, var(--amber) 45%, var(--border));
+    }
+
+    .badge.dec {
+      color: var(--emerald);
+      border-color: color-mix(in srgb, var(--emerald) 45%, var(--border));
+    }
+
+    .badge.lock {
+      color: var(--rose);
+      border-color: color-mix(in srgb, var(--rose) 45%, var(--border));
+    }
+
+    .mode-switch {
+      display: inline-flex;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      overflow: hidden;
+      background: var(--surface-alt);
+    }
+
+    .mode-switch button {
+      border: none;
+      border-radius: 0;
+      padding: 2px 7px;
+      font-size: 11px;
+      font-family: var(--font-mono);
+      background: transparent;
+      color: var(--text-muted);
+    }
+
+    .mode-switch button.is-active {
+      background: var(--brand);
+      color: var(--brand-ink);
+    }
+
+    /* Center Stage: Interactive SVG PCB Viewport */
+    .canvas-pane {
+      position: relative;
+      display: flex;
+      flex-direction: column;
+      background: var(--pcb-bg);
+      min-width: 0;
+      min-height: 0;
+      overflow: hidden;
+    }
+
+    .viewport-toolbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 8px 12px;
+      background: color-mix(in srgb, var(--surface) 90%, transparent);
+      border-bottom: 1px solid var(--border);
+      flex-wrap: wrap;
+      z-index: 4;
+    }
+
+    .overlay-group {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+
+    .overlay-check {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--text-muted);
+      cursor: pointer;
+      user-select: none;
+    }
+
+    .overlay-check input {
+      margin: 0;
+      cursor: pointer;
+    }
+
+    .zoom-group {
+      display: flex;
+      align-items: center;
+      gap: 5px;
+    }
+
+    .zoom-readout {
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      color: var(--text-muted);
+      min-width: 44px;
+      text-align: center;
+    }
+
+    .svg-stage {
+      position: relative;
+      flex: 1;
+      min-height: 0;
+      overflow: hidden;
+      cursor: grab;
+      user-select: none;
+    }
+
+    .svg-stage.panning {
+      cursor: grabbing;
+    }
+
+    #pcb-svg {
+      width: 100%;
+      height: 100%;
+      display: block;
+    }
+
+    .pcb-tooltip {
+      position: absolute;
+      pointer-events: none;
+      z-index: 20;
+      max-width: 280px;
+      padding: 8px 10px;
+      border-radius: 8px;
+      background: color-mix(in srgb, var(--surface) 96%, transparent);
+      border: 1px solid var(--border-strong);
+      box-shadow: var(--shadow-md);
+      font-size: 12px;
+      color: var(--text);
+      display: none;
+    }
+
+    .pcb-tooltip.visible {
+      display: block;
+    }
+
+    .pcb-tooltip .tt-head {
+      font-family: var(--font-mono);
+      font-weight: 700;
+      margin-bottom: 3px;
+      display: flex;
+      justify-content: space-between;
+      gap: 10px;
+    }
+
+    .pcb-tooltip .tt-meta {
+      color: var(--text-muted);
+      font-size: 11.5px;
+      font-family: var(--font-mono);
+      line-height: 1.45;
+    }
+
+    .legend-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 6px 12px;
+      background: var(--surface);
+      border-top: 1px solid var(--border);
+      font-size: 11.5px;
+      color: var(--text-muted);
+      flex-wrap: wrap;
+    }
+
+    .legend-items {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+
+    .legend-item {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+    }
+
+    .legend-dot {
+      width: 9px;
+      height: 9px;
+      border-radius: 2px;
+    }
+
+    /* Right Panel: Inspector & Export Builder */
+    .inspector {
+      display: flex;
+      flex-direction: column;
+      background: var(--surface);
+      border-left: 1px solid var(--border);
+      min-height: 0;
+    }
+
+    .inspector-scroll {
+      flex: 1;
+      overflow-y: auto;
+      padding: 14px 16px 18px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+
+    .inspector-head {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 10px;
+    }
+
+    .inspector-head h2 {
+      margin: 0;
+      font-size: 16px;
+      font-weight: 700;
+      line-height: 1.3;
+    }
+
+    .inspector-sub {
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      color: var(--text-subtle);
+      margin-top: 3px;
+    }
+
+    .field-group {
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+    }
+
+    .field-label {
+      font-size: 12px;
+      font-weight: 700;
+      color: var(--text-muted);
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+
+    .text-field, .textarea-field {
+      width: 100%;
+      padding: 7px 10px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border);
+      background: var(--surface-alt);
+      color: var(--text);
+      font-family: inherit;
+      font-size: 13px;
+    }
+
+    .textarea-field {
+      resize: vertical;
+      min-height: 58px;
+    }
+
+    .mode-fieldset {
+      border: 1px solid var(--border);
+      border-radius: var(--radius-md);
+      padding: 9px 11px;
+      margin: 0;
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 8px;
+      background: var(--surface-alt);
+    }
+
+    .mode-fieldset legend {
+      font-size: 11.5px;
+      font-weight: 700;
+      color: var(--text-muted);
+      padding: 0 5px;
+    }
+
+    .mode-option {
+      display: flex;
+      align-items: flex-start;
+      gap: 7px;
+      padding: 7px 8px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border);
+      background: var(--surface);
+      cursor: pointer;
+    }
+
+    .mode-option.checked {
+      border-color: var(--brand);
+      background: color-mix(in srgb, var(--brand-soft) 50%, var(--surface));
+    }
+
+    .mode-option input {
+      margin-top: 2px;
+    }
+
+    .mode-option strong {
+      display: block;
+      font-size: 12.5px;
+    }
+
+    .mode-option small {
+      display: block;
+      font-size: 11px;
+      color: var(--text-muted);
+      line-height: 1.35;
+    }
+
+    /* Tabs */
+    .tab-bar {
+      display: flex;
+      gap: 4px;
+      border-bottom: 1px solid var(--border);
+      padding-bottom: 6px;
+    }
+
+    .tab-btn {
+      font-size: 12.5px;
+      padding: 5px 10px;
+      border-radius: var(--radius-sm);
+      background: transparent;
+      border: 1px solid transparent;
+      color: var(--text-muted);
+    }
+
+    .tab-btn[aria-selected="true"] {
+      background: var(--brand-soft);
+      border-color: color-mix(in srgb, var(--brand) 35%, transparent);
+      color: var(--brand);
+    }
+
+    /* Responsive Table (modern-web-guidance compliant) */
+    .table-wrapper {
+      overflow: auto;
+      max-inline-size: 100%;
+      max-block-size: 270px;
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      container-type: inline-size;
+      background: var(--surface);
+    }
+
+    .data-table {
+      width: 100%;
+      border-collapse: separate;
+      border-spacing: 0;
+      font-size: 12px;
+    }
+
+    .data-table caption {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      overflow: hidden;
+      clip-path: inset(50%);
+      white-space: nowrap;
+    }
+
+    .data-table thead {
+      position: sticky;
+      inset-block-start: 0;
+      z-index: 2;
+    }
+
+    .data-table th, .data-table td {
+      padding: 6px 8px;
+      text-align: left;
+      border-bottom: 1px solid var(--border);
+      white-space: nowrap;
+    }
+
+    .data-table thead th {
+      background: var(--surface-alt);
+      color: var(--text-muted);
+      font-weight: 700;
+      font-size: 11.5px;
+    }
+
+    .data-table tbody th {
+      position: sticky;
+      inset-inline-start: 0;
+      background: var(--surface);
+      font-family: var(--font-mono);
+      font-weight: 700;
+      color: var(--text);
+      z-index: 1;
+    }
+
+    .data-table tbody tr:last-child th,
+    .data-table tbody tr:last-child td {
+      border-bottom: none;
+    }
+
+    @container (width < 320px) {
+      .data-table, .data-table thead, .data-table tbody, .data-table tr, .data-table th, .data-table td {
+        display: block;
+      }
+      .data-table thead {
+        display: none;
+      }
+      .data-table tr {
+        margin-block-end: 8px;
+        border-bottom: 1px solid var(--border-strong);
+      }
+      .data-table tbody th {
+        position: sticky;
+        inset-block-start: 0;
+        background: var(--surface-alt);
+        z-index: 2;
+      }
+      .data-table td::before {
+        content: attr(data-label) ": ";
+        font-weight: 700;
+        color: var(--text-muted);
+      }
+    }
+
+    .constraint-list {
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+    }
+
+    .constraint-item {
+      padding: 8px 10px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border);
+      background: var(--surface-alt);
+      font-size: 12px;
+      line-height: 1.45;
+    }
+
+    .constraint-item code {
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      padding: 1px 4px;
+      border-radius: 4px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+    }
+
+    /* Bottom Export Footer */
+    .export-footer {
+      border-top: 1px solid var(--border);
+      padding: 12px 16px;
+      background: var(--surface-alt);
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .cli-box {
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      padding: 8px 10px;
+      border-radius: var(--radius-sm);
+      background: var(--surface);
+      border: 1px solid var(--border);
+      color: var(--text);
+      overflow-x: auto;
+      white-space: pre;
+      user-select: all;
+    }
+
+    .footer-actions {
+      display: flex;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .footer-actions button {
+      flex: 1;
+      justify-content: center;
+      min-width: 108px;
+    }
+
+    /* Native Modal Dialog (modern-web-guidance compliant) */
+    dialog:modal {
+      overscroll-behavior: contain;
+      max-width: min(760px, 92vw);
+      width: 100%;
+      max-height: 84vh;
+      border: 1px solid var(--border-strong);
+      border-radius: var(--radius-lg);
+      background: var(--surface);
+      color: var(--text);
+      padding: 0;
+      box-shadow: var(--shadow-md);
+    }
+
+    dialog[open] {
+      display: flex;
+      flex-direction: column;
+    }
+
+    dialog::backdrop {
+      background: rgba(8, 13, 22, 0.56);
+      backdrop-filter: blur(2px);
+      overflow: hidden;
+      overscroll-behavior: contain;
+    }
+
+    .dialog-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 14px 18px;
+      border-bottom: 1px solid var(--border);
+    }
+
+    .dialog-header h1 {
+      margin: 0;
+      font-size: 15px;
+      font-weight: 700;
+    }
+
+    .dialog-body {
+      padding: 14px 18px;
+      overflow: auto;
+      flex: 1;
+    }
+
+    .json-pre {
+      margin: 0;
+      padding: 12px;
+      border-radius: var(--radius-sm);
+      background: var(--surface-alt);
+      border: 1px solid var(--border);
+      font-family: var(--font-mono);
+      font-size: 12px;
+      line-height: 1.5;
+      white-space: pre;
+      overflow: auto;
+    }
+
+    .dialog-footer {
+      padding: 12px 18px;
+      border-top: 1px solid var(--border);
+      display: flex;
+      justify-content: flex-end;
+      gap: 8px;
+    }
+
+    .toast {
+      position: fixed;
+      right: 20px;
+      bottom: 20px;
+      padding: 9px 14px;
+      border-radius: 8px;
+      background: var(--text);
+      color: var(--surface);
+      font-size: 12.5px;
+      font-weight: 600;
+      box-shadow: var(--shadow-md);
+      opacity: 0;
+      transform: translateY(8px);
+      pointer-events: none;
+      transition: opacity 0.18s ease, transform 0.18s ease;
+      z-index: 40;
+    }
+
+    .toast.show {
+      opacity: 1;
+      transform: translateY(0);
+    }
+  </style>
+</head>
+<body>
+  <div class="app">
+    <header class="topbar">
+      <div class="brand-block">
+        <div class="brand-mark" aria-hidden="true">CP</div>
+        <div class="brand-titles">
+          <h1>
+            CircuitPack-CoOpt · 开源硬件包导出勾选器
+            <span class="project-pill" id="project-pill">载入中…</span>
+          </h1>
+          <div class="stats-strip" id="stats-strip"></div>
+        </div>
+      </div>
+      <div class="topbar-actions">
+        <button type="button" class="ghost" id="btn-theme" title="切换明暗主题">主题：跟随系统</button>
+        <button type="button" class="ghost" id="btn-preview-json">预览 JSON</button>
+        <button type="button" id="btn-copy-cli-top">复制导出命令</button>
+        <button type="button" class="primary" id="btn-download-top">下载 selection.json</button>
+      </div>
+    </header>
+
+    <main class="workspace">
+      <!-- Left Sidebar: Module Selection -->
+      <aside class="sidebar" aria-label="候选硬件模块列表">
+        <div class="sidebar-controls">
+          <input
+            type="search"
+            id="module-search"
+            class="search-input"
+            placeholder="搜索模块名、ID、位号（如 U2 / USB1）或网络…"
+            aria-label="搜索候选模块"
+          >
+          <div class="filter-row" id="category-filters" role="group" aria-label="按类别筛选"></div>
+          <div class="bulk-row">
+            <div class="group">
+              <button type="button" class="ghost" id="btn-select-core" title="仅勾选包含核心电路或 ≥2 个器件的模块">仅选核心</button>
+              <button type="button" class="ghost" id="btn-select-all">全选</button>
+              <button type="button" class="ghost" id="btn-select-none">清空</button>
+            </div>
+            <div class="group">
+              <button type="button" class="ghost" id="btn-all-rigid" title="将已选模块全部设为默认刚性积木">全刚性</button>
+              <button type="button" class="ghost" id="btn-all-elastic" title="将已选模块全部设为弹性约束组">全弹性</button>
+            </div>
+          </div>
+        </div>
+        <div class="module-list scroller" id="module-list" role="listbox" aria-label="硬件模块列表"></div>
+      </aside>
+
+      <!-- Center: 2D PCB Topology Map -->
+      <section class="canvas-pane" aria-label="PCB 模块拓扑与约束视图">
+        <div class="viewport-toolbar">
+          <div class="overlay-group">
+            <label class="overlay-check"><input type="checkbox" id="ov-hulls" checked> 模块边界</label>
+            <label class="overlay-check"><input type="checkbox" id="ov-diff" checked> 差分链路</label>
+            <label class="overlay-check"><input type="checkbox" id="ov-decouple" checked> 去耦标尺</label>
+            <label class="overlay-check"><input type="checkbox" id="ov-keepout" checked> 禁布区</label>
+            <label class="overlay-check"><input type="checkbox" id="ov-pads" checked> 焊盘</label>
+          </div>
+          <div class="zoom-group">
+            <button type="button" class="ghost" id="btn-zoom-out" aria-label="缩小">−</button>
+            <span class="zoom-readout" id="zoom-readout">100%</span>
+            <button type="button" class="ghost" id="btn-zoom-in" aria-label="放大">+</button>
+            <button type="button" class="ghost" id="btn-zoom-fit">适应画布</button>
+          </div>
+        </div>
+        <div class="svg-stage" id="svg-stage">
+          <svg id="pcb-svg" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="PCB 器件与模块聚类平面图"></svg>
+          <div class="pcb-tooltip" id="pcb-tooltip" role="status" aria-live="polite"></div>
+        </div>
+        <div class="legend-bar">
+          <div class="legend-items" id="legend-items"></div>
+          <span>滚轮缩放 · 拖拽平移 · 点击板面器件定位所属模块（实线框 = rigid 刚性 / 虚线框 = elastic 弹性）</span>
+        </div>
+      </section>
+
+      <!-- Right: Active Module Inspector -->
+      <aside class="inspector" aria-label="当前模块详情与导出配置">
+        <div class="inspector-scroll scroller" id="inspector-body"></div>
+        <div class="export-footer">
+          <div class="field-label">
+            <span>一键开源导出命令（含选定 `.hwpack` 与目录索引）</span>
+            <span id="export-count-label"></span>
+          </div>
+          <div class="cli-box scroller" id="cli-command"></div>
+          <div class="footer-actions">
+            <button type="button" id="btn-copy-cli">复制命令</button>
+            <button type="button" class="primary" id="btn-download-json">下载 selection.json</button>
+          </div>
+        </div>
+      </aside>
+    </main>
+  </div>
+
+  <!-- Native Modal Dialog for selection.json Preview -->
+  <dialog id="json-dialog" closedby="any" aria-labelledby="json-dialog-title">
+    <div class="dialog-header">
+      <h1 id="json-dialog-title">selection.json 导出勾选配置预览</h1>
+      <form method="dialog">
+        <button type="submit" value="close" aria-label="关闭预览">关闭</button>
+      </form>
+    </div>
+    <div class="dialog-body scroller">
+      <pre class="json-pre" id="json-preview-code"></pre>
+    </div>
+    <div class="dialog-footer">
+      <button type="button" id="btn-copy-json">复制 JSON</button>
+      <button type="button" class="primary" id="btn-dialog-download" autofocus>下载 selection.json</button>
+    </div>
+  </dialog>
+
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+  <script id="cpco-selector-data" type="application/json">__CPCO_SELECTOR_DATA__</script>
+  <script>
+    (() => {
+      "use strict";
+
+      const rawEl = document.getElementById("cpco-selector-data");
+      let DATA = {};
+      try {
+        DATA = JSON.parse(rawEl ? rawEl.textContent : "{}");
+      } catch (err) {
+        console.error("Failed to parse selector data", err);
+      }
+
+      const CATEGORY_META = {
+        power: { label: "电源", palette: ["#ea580c", "#d97706", "#c2410c", "#f97316"] },
+        interface: { label: "接口/USB", palette: ["#2563eb", "#0284c7", "#3b82f6", "#0ea5e9"] },
+        sensor: { label: "传感器", palette: ["#0d9488", "#059669", "#10b981", "#14b8a6", "#0891b2"] },
+        mcu: { label: "主控", palette: ["#7c3aed", "#6d28d9", "#8b5cf6"] },
+        driver: { label: "驱动", palette: ["#e11d48", "#db2777", "#f43f5e"] },
+        other: { label: "其他", palette: ["#475569", "#64748b"] },
+      };
+
+      const PORT_ROLE_LABEL = {
+        power_in: "供电输入",
+        power_out: "供电输出",
+        ground: "参考地",
+        diff_pair_p: "差分正 (+)",
+        diff_pair_n: "差分负 (−)",
+        bus_spi: "SPI 总线",
+        bus_i2c: "I2C 总线",
+        uart: "UART 串口",
+        analog: "模拟信号",
+        clock: "时钟",
+        control: "控制/中断",
+        signal: "通用信号",
+      };
+
+      const components = Array.isArray(DATA.components) ? DATA.components : [];
+      const compByRef = new Map(components.map((c) => [c.designator, c]));
+      const keepouts = Array.isArray(DATA.keepouts) ? DATA.keepouts : [];
+
+      const categoryCounters = {};
+      const modules = (Array.isArray(DATA.modules) ? DATA.modules : []).map((m) => {
+        const cat = CATEGORY_META[m.category] ? m.category : "other";
+        const idx = categoryCounters[cat] || 0;
+        categoryCounters[cat] = idx + 1;
+        const pal = CATEGORY_META[cat].palette;
+        const color = pal[idx % pal.length];
+        return {
+          ...m,
+          category: cat,
+          color,
+          selected: m.selected !== false,
+          mode: m.default_mode === "elastic" ? "elastic" : "rigid",
+          editedName: m.display_name || m.pack_id,
+          editedDescription: m.description || "",
+        };
+      });
+      const modById = new Map(modules.map((m) => [m.pack_id, m]));
+
+      const state = {
+        focusedId: modules[0] ? modules[0].pack_id : null,
+        search: "",
+        category: "all",
+        activeTab: "ports",
+        theme: "system",
+        overlays: { hulls: true, diff: true, decouple: true, keepout: true, pads: true },
+        viewBox: null,
+        baseViewBox: null,
+      };
+
+      /* Helpers */
+      const SVG_NS = "http://www.w3.org/2000/svg";
+      function h(tag, attrs = {}, ...children) {
+        const node = document.createElement(tag);
+        for (const [k, v] of Object.entries(attrs)) {
+          if (v === null || v === undefined || v === false) continue;
+          if (k === "className") node.className = v;
+          else if (k === "textContent") node.textContent = v;
+          else if (k.startsWith("on") && typeof v === "function") node.addEventListener(k.slice(2).toLowerCase(), v);
+          else if (v === true) node.setAttribute(k, "");
+          else node.setAttribute(k, String(v));
+        }
+        for (const child of children.flat()) {
+          if (child === null || child === undefined || child === false) continue;
+          node.appendChild(typeof child === "string" ? document.createTextNode(child) : child);
+        }
+        return node;
+      }
+
+      function svgEl(tag, attrs = {}) {
+        const node = document.createElementNS(SVG_NS, tag);
+        for (const [k, v] of Object.entries(attrs)) {
+          if (v !== null && v !== undefined) node.setAttribute(k, String(v));
+        }
+        return node;
+      }
+
+      let toastTimer = null;
+      function showToast(message) {
+        const el = document.getElementById("toast");
+        el.textContent = message;
+        el.classList.add("show");
+        clearTimeout(toastTimer);
+        toastTimer = setTimeout(() => el.classList.remove("show"), 2200);
+      }
+
+      function isCoreModule(m) {
+        return m.members.length >= 2 || ["power", "sensor", "mcu", "driver"].includes(m.category);
+      }
+
+      function buildSelectionSpec() {
+        return {
+          schema_version: "1.0",
+          project_name: DATA.project_name || "",
+          modules: modules.map((m) => ({
+            pack_id: m.pack_id,
+            selected: Boolean(m.selected),
+            mode: m.mode,
+            display_name: m.editedName.trim() || m.display_name,
+            description: m.editedDescription.trim() || m.description,
+          })),
+        };
+      }
+
+      function buildExportCommand() {
+        const projectPath = DATA.project_path || `<${DATA.project_name || "Project"}.eprj3>`;
+        const safePath = projectPath.includes(" ") ? `"${projectPath}"` : projectPath;
+        const selectedCount = modules.filter((m) => m.selected).length;
+        if (selectedCount === 0) {
+          return "# 请先在左侧至少勾选 1 个要开源导出的硬件模块";
+        }
+        return `cpco pack-export ${safePath} --out-dir ./release_bundle --select-file ./selection.json`;
+      }
+
+      function downloadSelectionJson() {
+        const spec = buildSelectionSpec();
+        const blob = new Blob([JSON.stringify(spec, null, 2) + "\n"], { type: "application/json;charset=utf-8" });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = "selection.json";
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+        showToast("已下载 selection.json");
+      }
+
+      async function copyText(text, label) {
+        try {
+          await navigator.clipboard.writeText(text);
+          showToast(`已复制${label}`);
+        } catch {
+          const ta = document.createElement("textarea");
+          ta.value = text;
+          ta.style.position = "fixed";
+          ta.style.opacity = "0";
+          document.body.appendChild(ta);
+          ta.select();
+          document.execCommand("copy");
+          ta.remove();
+          showToast(`已复制${label}`);
+        }
+      }
+
+      /* Compute Board Extents in mm */
+      function computeBoardBounds() {
+        const ob = DATA.board_outline_bbox;
+        if (ob && Number.isFinite(ob.min_x_mm) && Number.isFinite(ob.max_x_mm)) {
+          return {
+            minX: ob.min_x_mm,
+            minY: ob.min_y_mm,
+            maxX: ob.max_x_mm,
+            maxY: ob.max_y_mm,
+            hasOutline: true,
+          };
+        }
+        if (components.length === 0) {
+          return { minX: 0, minY: 0, maxX: 50, maxY: 36, hasOutline: false };
+        }
+        let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+        for (const c of components) {
+          minX = Math.min(minX, c.x_mm - 3);
+          maxX = Math.max(maxX, c.x_mm + 3);
+          minY = Math.min(minY, c.y_mm - 3);
+          maxY = Math.max(maxY, c.y_mm + 3);
+        }
+        return { minX: minX - 2, minY: minY - 2, maxX: maxX + 2, maxY: maxY + 2, hasOutline: false };
+      }
+
+      const BOUNDS = computeBoardBounds();
+      const boardW = Math.max(1, BOUNDS.maxX - BOUNDS.minX);
+      const boardH = Math.max(1, BOUNDS.maxY - BOUNDS.minY);
+      const padMargin = Math.max(4, Math.min(10, Math.max(boardW, boardH) * 0.14));
+      state.baseViewBox = {
+        x: BOUNDS.minX - padMargin,
+        y: -(BOUNDS.maxY + padMargin),
+        w: boardW + padMargin * 2,
+        h: boardH + padMargin * 2,
+      };
+      state.viewBox = { ...state.baseViewBox };
+
+      function compBodyBox(c) {
+        if (c.courtyard_bbox) {
+          const b = c.courtyard_bbox;
+          const w = Math.max(0.8, b.max_x_mm - b.min_x_mm);
+          const ht = Math.max(0.8, b.max_y_mm - b.min_y_mm);
+          return { x: b.min_x_mm, y: -b.max_y_mm, w, h: ht };
+        }
+        if (Array.isArray(c.pads) && c.pads.length > 0) {
+          let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+          for (const p of c.pads) {
+            const hw = Math.max(0.25, (p.width_mm || 0.5) / 2);
+            const hh = Math.max(0.25, (p.height_mm || 0.5) / 2);
+            x0 = Math.min(x0, p.rel_x_mm - hw);
+            x1 = Math.max(x1, p.rel_x_mm + hw);
+            y0 = Math.min(y0, p.rel_y_mm - hh);
+            y1 = Math.max(y1, p.rel_y_mm + hh);
+          }
+          const m = 0.28;
+          return { x: x0 - m, y: -(y1 + m), w: Math.max(0.9, x1 - x0 + m * 2), h: Math.max(0.9, y1 - y0 + m * 2) };
+        }
+        return { x: -0.9, y: -0.6, w: 1.8, h: 1.2 };
+      }
+
+      /* Render Header & Summary */
+      function renderHeader() {
+        const pill = document.getElementById("project-pill");
+        pill.textContent = `${DATA.project_name || "Project"} · ${DATA.copper_layer_count || 2} 层板 · ${boardW.toFixed(1)} × ${boardH.toFixed(1)} mm`;
+
+        const selectedMods = modules.filter((m) => m.selected);
+        const selectedComps = selectedMods.reduce((acc, m) => acc + m.members.length, 0);
+        const rigidCount = selectedMods.filter((m) => m.mode === "rigid").length;
+        const elasticCount = selectedMods.length - rigidCount;
+
+        const strip = document.getElementById("stats-strip");
+        strip.replaceChildren(
+          h("span", {}, "已选模块 ", h("strong", { textContent: `${selectedMods.length}/${modules.length}` })),
+          h("span", {}, "覆盖器件 ", h("strong", { textContent: `${selectedComps}/${components.length}` })),
+          h("span", {}, "rigid ", h("strong", { textContent: String(rigidCount) }), " · elastic ", h("strong", { textContent: String(elasticCount) })),
+        );
+
+        document.getElementById("cli-command").textContent = buildExportCommand();
+        document.getElementById("export-count-label").textContent = `已选 ${selectedMods.length} 个模块`;
+      }
+
+      /* Render Category Filters */
+      function renderFilters() {
+        const container = document.getElementById("category-filters");
+        const counts = { all: modules.length };
+        for (const m of modules) {
+          counts[m.category] = (counts[m.category] || 0) + 1;
+        }
+        const entries = [["all", `全部 (${counts.all})`]];
+        for (const [key, meta] of Object.entries(CATEGORY_META)) {
+          if (counts[key]) entries.push([key, `${meta.label} (${counts[key]})`]);
+        }
+        container.replaceChildren(
+          ...entries.map(([key, label]) =>
+            h("button", {
+              type: "button",
+              className: "filter-chip",
+              "aria-pressed": state.category === key ? "true" : "false",
+              textContent: label,
+              onClick: () => {
+                state.category = key;
+                renderFilters();
+                renderModuleList();
+              },
+            })
+          )
+        );
+      }
+
+      function matchesSearch(m) {
+        if (state.category !== "all" && m.category !== state.category) return false;
+        const q = state.search.trim().toLowerCase();
+        if (!q) return true;
+        if (m.pack_id.toLowerCase().includes(q)) return true;
+        if (m.editedName.toLowerCase().includes(q)) return true;
+        if (m.members.some((ref) => ref.toLowerCase().includes(q))) return true;
+        if ((m.ports || []).some((p) => p.net.toLowerCase().includes(q))) return true;
+        return false;
+      }
+
+      /* Render Module List */
+      function renderModuleList() {
+        const list = document.getElementById("module-list");
+        const visible = modules.filter(matchesSearch);
+        if (visible.length === 0) {
+          list.replaceChildren(
+            h("div", {
+              style: "padding: 20px; text-align: center; color: var(--text-muted); font-size: 13px;",
+              textContent: "没有匹配当前筛选条件的模块",
+            })
+          );
+          return;
+        }
+
+        list.replaceChildren(
+          ...visible.map((m) => {
+            const c = m.constraints || {};
+            const dpCount = (c.diff_pairs || []).length;
+            const decCount = (c.decoupling || []).length;
+            const lockCount = (c.spatial_locks || []).length;
+
+            const checkbox = h("input", {
+              type: "checkbox",
+              className: "card-check",
+              checked: m.selected,
+              "aria-label": `选择导出模块 ${m.editedName}`,
+              onClick: (e) => e.stopPropagation(),
+              onChange: (e) => {
+                m.selected = e.target.checked;
+                syncAll();
+              },
+            });
+
+            const rigidBtn = h("button", {
+              type: "button",
+              className: m.mode === "rigid" ? "is-active" : "",
+              textContent: "rigid",
+              title: "刚性积木（默认）：保留原板验证过的紧凑内部相对摆放",
+              onClick: (e) => {
+                e.stopPropagation();
+                m.mode = "rigid";
+                syncAll();
+              },
+            });
+
+            const elasticBtn = h("button", {
+              type: "button",
+              className: m.mode === "elastic" ? "is-active" : "",
+              textContent: "elastic",
+              title: "弹性约束组：允许摆放引擎在聚类约束内自由重排",
+              onClick: (e) => {
+                e.stopPropagation();
+                m.mode = "elastic";
+                syncAll();
+              },
+            });
+
+            const card = h(
+              "div",
+              {
+                className: `module-card${state.focusedId === m.pack_id ? " focused" : ""}${m.selected ? "" : " unselected"}`,
+                role: "option",
+                "aria-selected": state.focusedId === m.pack_id ? "true" : "false",
+                "data-pack-id": m.pack_id,
+                onClick: () => {
+                  state.focusedId = m.pack_id;
+                  renderModuleList();
+                  renderInspector();
+                  renderPcbSvg();
+                },
+              },
+              h(
+                "div",
+                { className: "card-top" },
+                checkbox,
+                h("span", { className: "card-swatch", style: `background:${m.color}` }),
+                h(
+                  "div",
+                  { className: "card-meta" },
+                  h("div", { className: "card-title", textContent: m.editedName }),
+                  h("div", { className: "card-id", textContent: m.pack_id }),
+                ),
+              ),
+              h(
+                "div",
+                { className: "card-bottom" },
+                h(
+                  "div",
+                  { className: "badge-row" },
+                  h("span", { className: "badge", textContent: `${m.members.length} 器件` }),
+                  dpCount > 0 && h("span", { className: "badge dp", textContent: `差分×${dpCount}` }),
+                  decCount > 0 && h("span", { className: "badge dec", textContent: `去耦×${decCount}` }),
+                  lockCount > 0 && h("span", { className: "badge lock", textContent: "板边锁" }),
+                ),
+                h("div", { className: "mode-switch", role: "group", "aria-label": "摆放模式" }, rigidBtn, elasticBtn),
+              ),
+            );
+            return card;
+          })
+        );
+      }
+
+      /* Render Legend */
+      function renderLegend() {
+        const legend = document.getElementById("legend-items");
+        const present = new Set(modules.map((m) => m.category));
+        legend.replaceChildren(
+          ...Object.entries(CATEGORY_META)
+            .filter(([k]) => present.has(k))
+            .map(([, meta]) =>
+              h("span", { className: "legend-item" },
+                h("span", { className: "legend-dot", style: `background:${meta.palette[0]}` }),
+                meta.label,
+              )
+            )
+        );
+      }
+
+      /* Render Interactive 2D SVG PCB Map */
+      function applyViewBox() {
+        const svg = document.getElementById("pcb-svg");
+        const vb = state.viewBox;
+        svg.setAttribute("viewBox", `${vb.x.toFixed(3)} ${vb.y.toFixed(3)} ${vb.w.toFixed(3)} ${vb.h.toFixed(3)}`);
+        const zoomPct = Math.round((state.baseViewBox.w / vb.w) * 100);
+        document.getElementById("zoom-readout").textContent = `${zoomPct}%`;
+      }
+
+      function renderPcbSvg() {
+        const svg = document.getElementById("pcb-svg");
+        applyViewBox();
+
+        const frag = document.createDocumentFragment();
+
+        /* Defs: grid patterns, keepout hatch, arrowhead */
+        const defs = svgEl("defs");
+
+        const gridMinor = svgEl("pattern", { id: "cpco-grid-1", width: 1, height: 1, patternUnits: "userSpaceOnUse" });
+        gridMinor.appendChild(svgEl("path", { d: "M 1 0 L 0 0 0 1", fill: "none", stroke: "var(--pcb-board-grid)", "stroke-width": 0.05 }));
+        defs.appendChild(gridMinor);
+
+        const gridMajor = svgEl("pattern", { id: "cpco-grid-5", width: 5, height: 5, patternUnits: "userSpaceOnUse" });
+        gridMajor.appendChild(svgEl("rect", { width: 5, height: 5, fill: "url(#cpco-grid-1)" }));
+        gridMajor.appendChild(svgEl("path", { d: "M 5 0 L 0 0 0 5", fill: "none", stroke: "rgba(255,255,255,0.16)", "stroke-width": 0.09 }));
+        defs.appendChild(gridMajor);
+
+        const hatch = svgEl("pattern", { id: "cpco-keepout-hatch", width: 1.4, height: 1.4, patternUnits: "userSpaceOnUse", patternTransform: "rotate(45)" });
+        hatch.appendChild(svgEl("line", { x1: 0, y1: 0, x2: 0, y2: 1.4, stroke: "#f43f5e", "stroke-width": 0.35, "stroke-opacity": 0.65 }));
+        defs.appendChild(hatch);
+
+        const marker = svgEl("marker", { id: "cpco-arrow", viewBox: "0 0 10 10", refX: 8, refY: 5, markerWidth: 4.5, markerHeight: 4.5, orient: "auto-start-reverse" });
+        marker.appendChild(svgEl("path", { d: "M 0 1.5 L 10 5 L 0 8.5 z", fill: "#fbbf24" }));
+        defs.appendChild(marker);
+
+        frag.appendChild(defs);
+
+        /* Board substrate */
+        const boardGroup = svgEl("g");
+        boardGroup.appendChild(svgEl("rect", {
+          x: BOUNDS.minX,
+          y: -BOUNDS.maxY,
+          width: boardW,
+          height: boardH,
+          rx: 0.6,
+          fill: "var(--pcb-board)",
+          stroke: "#34d399",
+          "stroke-width": 0.28,
+        }));
+        boardGroup.appendChild(svgEl("rect", {
+          x: BOUNDS.minX,
+          y: -BOUNDS.maxY,
+          width: boardW,
+          height: boardH,
+          rx: 0.6,
+          fill: "url(#cpco-grid-5)",
+          "pointer-events": "none",
+        }));
+
+        /* Millimeter ruler ticks along top & left of board */
+        const tickStep = boardW > 80 ? 10 : 5;
+        for (let x = Math.ceil(BOUNDS.minX / tickStep) * tickStep; x <= BOUNDS.maxX + 0.01; x += tickStep) {
+          const lbl = svgEl("text", {
+            x: x,
+            y: -BOUNDS.maxY - 0.9,
+            fill: "var(--text-subtle)",
+            "font-size": 1.15,
+            "font-family": "var(--font-mono)",
+            "text-anchor": "middle",
+          });
+          lbl.textContent = `${x.toFixed(0)}`;
+          boardGroup.appendChild(lbl);
+        }
+        for (let y = Math.ceil(BOUNDS.minY / tickStep) * tickStep; y <= BOUNDS.maxY + 0.01; y += tickStep) {
+          const lbl = svgEl("text", {
+            x: BOUNDS.minX - 0.9,
+            y: -y + 0.4,
+            fill: "var(--text-subtle)",
+            "font-size": 1.15,
+            "font-family": "var(--font-mono)",
+            "text-anchor": "end",
+          });
+          lbl.textContent = `${y.toFixed(0)}`;
+          boardGroup.appendChild(lbl);
+        }
+        frag.appendChild(boardGroup);
+
+        /* Keepout Zones */
+        if (state.overlays.keepout && keepouts.length > 0) {
+          const koGroup = svgEl("g");
+          for (const k of keepouts) {
+            if (!k.bbox) continue;
+            const b = k.bbox;
+            const w = Math.max(0.5, b.max_x_mm - b.min_x_mm);
+            const ht = Math.max(0.5, b.max_y_mm - b.min_y_mm);
+            koGroup.appendChild(svgEl("rect", {
+              x: b.min_x_mm,
+              y: -b.max_y_mm,
+              width: w,
+              height: ht,
+              fill: "url(#cpco-keepout-hatch)",
+              stroke: "#fb7185",
+              "stroke-width": 0.22,
+              "stroke-dasharray": "0.8 0.5",
+            }));
+          }
+          frag.appendChild(koGroup);
+        }
+
+        /* Module Hulls */
+        if (state.overlays.hulls) {
+          const hullGroup = svgEl("g");
+          for (const m of modules) {
+            let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+            for (const ref of m.members) {
+              const c = compByRef.get(ref);
+              if (!c) continue;
+              const box = compBodyBox(c);
+              const r = Math.hypot(box.w / 2, box.h / 2) + 0.65;
+              x0 = Math.min(x0, c.x_mm - r);
+              x1 = Math.max(x1, c.x_mm + r);
+              y0 = Math.min(y0, c.y_mm - r);
+              y1 = Math.max(y1, c.y_mm + r);
+            }
+            if (!Number.isFinite(x0)) continue;
+            const isFocused = state.focusedId === m.pack_id;
+            const strokeOpacity = m.selected ? (isFocused ? 1 : 0.78) : 0.3;
+            const fillOpacity = m.selected ? (isFocused ? 0.22 : 0.11) : 0.03;
+
+            const rect = svgEl("rect", {
+              x: x0,
+              y: -y1,
+              width: Math.max(1.5, x1 - x0),
+              height: Math.max(1.5, y1 - y0),
+              rx: 0.7,
+              fill: m.color,
+              "fill-opacity": fillOpacity,
+              stroke: m.color,
+              "stroke-opacity": strokeOpacity,
+              "stroke-width": isFocused ? 0.42 : 0.22,
+              "stroke-dasharray": m.mode === "elastic" ? "0.9 0.55" : "",
+              style: "cursor:pointer",
+            });
+            rect.addEventListener("click", (e) => {
+              e.stopPropagation();
+              selectFocusModule(m.pack_id);
+            });
+            hullGroup.appendChild(rect);
+
+            if (isFocused || m.members.length >= 3) {
+              const tag = svgEl("text", {
+                x: x0 + 0.35,
+                y: -y1 - 0.35,
+                fill: isFocused ? "#ffffff" : m.color,
+                "fill-opacity": m.selected ? 0.95 : 0.45,
+                "font-size": isFocused ? 1.15 : 0.95,
+                "font-weight": 700,
+                "font-family": "var(--font-mono)",
+                "pointer-events": "none",
+              });
+              tag.textContent = `${m.pack_id} [${m.mode}]`;
+              hullGroup.appendChild(tag);
+            }
+          }
+          frag.appendChild(hullGroup);
+        }
+
+        /* Components & Pads */
+        const compGroup = svgEl("g");
+        for (const c of components) {
+          const mod = modById.get(c.module_id);
+          const color = mod ? mod.color : "#94a3b8";
+          const isFocused = mod && state.focusedId === mod.pack_id;
+          const isSelected = mod ? mod.selected : true;
+          const opacity = isSelected ? 1 : 0.34;
+          const box = compBodyBox(c);
+
+          const g = svgEl("g", {
+            transform: `translate(${c.x_mm.toFixed(3)}, ${(-c.y_mm).toFixed(3)}) rotate(${(-c.angle_deg).toFixed(2)})`,
+            opacity,
+            style: "cursor:pointer",
+          });
+
+          g.appendChild(svgEl("rect", {
+            x: box.x,
+            y: box.y,
+            width: box.w,
+            height: box.h,
+            rx: 0.16,
+            fill: isFocused ? color : "#1c2838",
+            "fill-opacity": isFocused ? 0.38 : 0.85,
+            stroke: isFocused ? "#ffffff" : color,
+            "stroke-width": isFocused ? 0.24 : 0.14,
+          }));
+
+          if (state.overlays.pads && Array.isArray(c.pads)) {
+            for (const p of c.pads) {
+              const pw = Math.max(0.18, p.width_mm || 0.35);
+              const ph = Math.max(0.18, p.height_mm || 0.35);
+              g.appendChild(svgEl("rect", {
+                x: p.rel_x_mm - pw / 2,
+                y: -p.rel_y_mm - ph / 2,
+                width: pw,
+                height: ph,
+                rx: p.shape === "ELLIPSE" || p.shape === "CIRCLE" ? Math.min(pw, ph) / 2 : 0.05,
+                fill: c.layer === "BOTTOM" ? "#38bdf8" : "#eab308",
+                "fill-opacity": 0.88,
+              }));
+            }
+          }
+
+          /* Upright designator label */
+          const lblG = svgEl("g", {
+            transform: `translate(${c.x_mm.toFixed(3)}, ${(-c.y_mm).toFixed(3)})`,
+            "pointer-events": "none",
+            opacity: isSelected ? 1 : 0.4,
+          });
+          const lbl = svgEl("text", {
+            x: 0,
+            y: 0.32,
+            fill: isFocused ? "#ffffff" : "#f1f5f9",
+            "font-size": Math.min(1.15, Math.max(0.72, Math.min(box.w, box.h) * 0.42)),
+            "font-family": "var(--font-mono)",
+            "font-weight": 700,
+            "text-anchor": "middle",
+            "paint-order": "stroke",
+            stroke: "#090e14",
+            "stroke-width": 0.24,
+          });
+          lbl.textContent = c.designator;
+          lblG.appendChild(lbl);
+
+          g.addEventListener("mouseenter", (e) => showTooltip(e, c, mod));
+          g.addEventListener("mousemove", (e) => moveTooltip(e));
+          g.addEventListener("mouseleave", hideTooltip);
+          g.addEventListener("click", (e) => {
+            e.stopPropagation();
+            if (mod) selectFocusModule(mod.pack_id);
+          });
+
+          compGroup.appendChild(g);
+          compGroup.appendChild(lblG);
+        }
+        frag.appendChild(compGroup);
+
+        /* Decoupling Distance Rulers */
+        if (state.overlays.decouple) {
+          const decGroup = svgEl("g", { "pointer-events": "none" });
+          for (const m of modules) {
+            if (!m.selected) continue;
+            const list = (m.constraints && m.constraints.decoupling) || [];
+            for (const d of list) {
+              const cap = compByRef.get(d.cap_ref);
+              const ic = compByRef.get(d.target_ic);
+              if (!cap || !ic) continue;
+              const dist = Math.hypot(cap.x_mm - ic.x_mm, cap.y_mm - ic.y_mm);
+              const ok = dist <= (d.max_dist_mm || 2.5) + 0.05;
+              const stroke = ok ? "#34d399" : "#fb7185";
+              decGroup.appendChild(svgEl("line", {
+                x1: cap.x_mm,
+                y1: -cap.y_mm,
+                x2: ic.x_mm,
+                y2: -ic.y_mm,
+                stroke,
+                "stroke-width": state.focusedId === m.pack_id ? 0.26 : 0.16,
+                "stroke-dasharray": "0.45 0.3",
+              }));
+              if (state.focusedId === m.pack_id) {
+                const mx = (cap.x_mm + ic.x_mm) / 2;
+                const my = -(cap.y_mm + ic.y_mm) / 2;
+                const t = svgEl("text", {
+                  x: mx,
+                  y: my - 0.25,
+                  fill: stroke,
+                  "font-size": 0.88,
+                  "font-family": "var(--font-mono)",
+                  "font-weight": 700,
+                  "text-anchor": "middle",
+                  "paint-order": "stroke",
+                  stroke: "#090e14",
+                  "stroke-width": 0.25,
+                });
+                t.textContent = `${dist.toFixed(1)}mm`;
+                decGroup.appendChild(t);
+              }
+            }
+          }
+          frag.appendChild(decGroup);
+        }
+
+        /* Diff Pair Flow Chains */
+        if (state.overlays.diff) {
+          const dpGroup = svgEl("g", { "pointer-events": "none" });
+          for (const m of modules) {
+            if (!m.selected) continue;
+            const pairs = (m.constraints && m.constraints.diff_pairs) || [];
+            for (const dp of pairs) {
+              const pts = (dp.flow_chain || []).map((ref) => compByRef.get(ref)).filter(Boolean);
+              if (pts.length < 2) continue;
+              for (let i = 0; i < pts.length - 1; i++) {
+                const a = pts[i], b = pts[i + 1];
+                dpGroup.appendChild(svgEl("line", {
+                  x1: a.x_mm,
+                  y1: -a.y_mm,
+                  x2: b.x_mm,
+                  y2: -b.y_mm,
+                  stroke: "#fbbf24",
+                  "stroke-width": state.focusedId === m.pack_id ? 0.42 : 0.28,
+                  "marker-end": "url(#cpco-arrow)",
+                }));
+              }
+              const mid = pts[Math.floor(pts.length / 2)];
+              const tag = svgEl("text", {
+                x: mid.x_mm + 0.8,
+                y: -mid.y_mm - 0.8,
+                fill: "#fbbf24",
+                "font-size": 1.0,
+                "font-family": "var(--font-mono)",
+                "font-weight": 700,
+                "paint-order": "stroke",
+                stroke: "#090e14",
+                "stroke-width": 0.28,
+              });
+              tag.textContent = `${dp.positive_net}/${dp.negative_net}`;
+              dpGroup.appendChild(tag);
+            }
+          }
+          frag.appendChild(dpGroup);
+        }
+
+        svg.replaceChildren(frag);
+      }
+
+      /* Tooltip */
+      const tooltipEl = document.getElementById("pcb-tooltip");
+      const stageEl = document.getElementById("svg-stage");
+
+      function showTooltip(e, c, mod) {
+        const nets = [...new Set((c.pads || []).map((p) => p.net).filter(Boolean))];
+        tooltipEl.replaceChildren(
+          h("div", { className: "tt-head" },
+            h("span", { textContent: `${c.designator} · ${c.value || c.device_title || "-"}` }),
+            h("span", { style: "color:var(--brand)", textContent: c.layer }),
+          ),
+          h("div", { className: "tt-meta" },
+            h("div", { textContent: `封装: ${c.package || "-"}` }),
+            h("div", { textContent: `位姿: (${c.x_mm.toFixed(2)}, ${c.y_mm.toFixed(2)}) mm · ${c.angle_deg}°` }),
+            h("div", { textContent: `模块: ${mod ? `${mod.pack_id} [${mod.mode}]` : "未分组"}` }),
+            h("div", { textContent: `网络: ${nets.slice(0, 6).join(", ")}${nets.length > 6 ? " …" : ""}` }),
+          ),
+        );
+        tooltipEl.classList.add("visible");
+        moveTooltip(e);
+      }
+
+      function moveTooltip(e) {
+        const rect = stageEl.getBoundingClientRect();
+        const x = Math.min(rect.width - 240, Math.max(10, e.clientX - rect.left + 14));
+        const y = Math.min(rect.height - 110, Math.max(10, e.clientY - rect.top + 14));
+        tooltipEl.style.left = `${x}px`;
+        tooltipEl.style.top = `${y}px`;
+      }
+
+      function hideTooltip() {
+        tooltipEl.classList.remove("visible");
+      }
+
+      function selectFocusModule(packId) {
+        state.focusedId = packId;
+        renderModuleList();
+        renderInspector();
+        renderPcbSvg();
+        const card = document.querySelector(`.module-card[data-pack-id="${CSS.escape(packId)}"]`);
+        if (card) card.scrollIntoView({ block: "nearest", behavior: "smooth" });
+      }
+
+      /* Render Right Inspector */
+      function renderInspector() {
+        const body = document.getElementById("inspector-body");
+        const m = modById.get(state.focusedId);
+        if (!m) {
+          body.replaceChildren(h("p", { style: "color:var(--text-muted)", textContent: "未发现候选硬件模块。" }));
+          return;
+        }
+
+        const c = m.constraints || {};
+        const groupConstraint = (c.module_groups || [])[0];
+        const fallbackTol = groupConstraint ? groupConstraint.edge_fallback_tolerance_mm : 2.0;
+
+        const nameInput = h("input", {
+          type: "text",
+          className: "text-field",
+          value: m.editedName,
+          "aria-label": "模块显示名称",
+          onInput: (e) => {
+            m.editedName = e.target.value;
+            renderModuleList();
+          },
+        });
+
+        const descInput = h("textarea", {
+          className: "textarea-field",
+          "aria-label": "模块功能描述",
+          onInput: (e) => {
+            m.editedDescription = e.target.value;
+          },
+        });
+        descInput.value = m.editedDescription;
+
+        const rigidRadio = h("input", {
+          type: "radio",
+          name: `mode-${m.pack_id}`,
+          value: "rigid",
+          checked: m.mode === "rigid",
+          onChange: () => {
+            m.mode = "rigid";
+            syncAll();
+          },
+        });
+        const elasticRadio = h("input", {
+          type: "radio",
+          name: `mode-${m.pack_id}`,
+          value: "elastic",
+          checked: m.mode === "elastic",
+          onChange: () => {
+            m.mode = "elastic";
+            syncAll();
+          },
+        });
+
+        const exportCheck = h("input", {
+          type: "checkbox",
+          checked: m.selected,
+          onChange: (e) => {
+            m.selected = e.target.checked;
+            syncAll();
+          },
+        });
+
+        /* Tabs content */
+        let tabPanel;
+        if (state.activeTab === "ports") {
+          const ports = m.ports || [];
+          tabPanel = h(
+            "div",
+            { className: "table-wrapper scroller", tabindex: "0", role: "region", "aria-labelledby": "tbl-ports-cap" },
+            h(
+              "table",
+              { className: "data-table" },
+              h("caption", { id: "tbl-ports-cap", textContent: `${m.editedName} 对外电气端口` }),
+              h("thead", {},
+                h("tr", {},
+                  h("th", { scope: "col", textContent: "网络名" }),
+                  h("th", { scope: "col", textContent: "角色" }),
+                  h("th", { scope: "col", textContent: "方向" }),
+                  h("th", { scope: "col", textContent: "连接器件" }),
+                )
+              ),
+              h("tbody", {},
+                ...(ports.length
+                  ? ports.map((p) =>
+                      h("tr", {},
+                        h("th", { scope: "row", textContent: p.net }),
+                        h("td", { "data-label": "角色", textContent: PORT_ROLE_LABEL[p.role] || p.role }),
+                        h("td", { "data-label": "方向", textContent: p.direction }),
+                        h("td", { "data-label": "连接器件", textContent: (p.connected_members || []).join(", ") }),
+                      )
+                    )
+                  : [h("tr", {}, h("td", { colspan: 4, textContent: "无对外端口" }))]
+                )
+              ),
+            )
+          );
+        } else if (state.activeTab === "bom") {
+          const bom = m.bom || [];
+          tabPanel = h(
+            "div",
+            { className: "table-wrapper scroller", tabindex: "0", role: "region", "aria-labelledby": "tbl-bom-cap" },
+            h(
+              "table",
+              { className: "data-table" },
+              h("caption", { id: "tbl-bom-cap", textContent: `${m.editedName} BOM 物料清单` }),
+              h("thead", {},
+                h("tr", {},
+                  h("th", { scope: "col", textContent: "位号" }),
+                  h("th", { scope: "col", textContent: "型号 / 参数" }),
+                  h("th", { scope: "col", textContent: "封装" }),
+                  h("th", { scope: "col", textContent: "角色" }),
+                )
+              ),
+              h("tbody", {},
+                ...bom.map((b) =>
+                  h("tr", {},
+                    h("th", { scope: "row", textContent: b.designator }),
+                    h("td", { "data-label": "型号 / 参数", textContent: b.value || b.device_title || "-" }),
+                    h("td", { "data-label": "封装", textContent: b.package || "-" }),
+                    h("td", { "data-label": "角色", textContent: b.role || "-" }),
+                  )
+                )
+              ),
+            )
+          );
+        } else {
+          const items = [];
+          items.push(
+            h("div", { className: "constraint-item" },
+              h("strong", { textContent: "模块分组约束 · " }),
+              h("code", { textContent: m.mode }),
+              `（包含 ${m.members.length} 个器件；刚性模式下若遇连续拥塞反馈，边缘阻容允许 ±${fallbackTol} mm 柔性微调）`
+            )
+          );
+          for (const dp of c.diff_pairs || []) {
+            items.push(
+              h("div", { className: "constraint-item" },
+                h("strong", { style: "color:var(--amber)", textContent: "差分对 · " }),
+                h("code", { textContent: `${dp.positive_net} / ${dp.negative_net}` }),
+                ` 顺序: ${(dp.flow_chain || []).join(" → ") || "自动"} · 线宽 ${dp.width_mm}mm / 线距 ${dp.gap_mm}mm · 最多 ${dp.max_vias} 过孔`
+              )
+            );
+          }
+          for (const dec of c.decoupling || []) {
+            items.push(
+              h("div", { className: "constraint-item" },
+                h("strong", { style: "color:var(--emerald)", textContent: "去耦贴近 · " }),
+                h("code", { textContent: dec.cap_ref }),
+                " → ",
+                h("code", { textContent: dec.target_pin ? `${dec.target_ic}.${dec.target_pin}` : dec.target_ic }),
+                ` (${dec.power_net || "PWR"}) ≤ ${dec.max_dist_mm} mm`
+              )
+            );
+          }
+          for (const lk of c.spatial_locks || []) {
+            items.push(
+              h("div", { className: "constraint-item" },
+                h("strong", { style: "color:var(--rose)", textContent: "空间锁定 · " }),
+                h("code", { textContent: lk.comp_ref }),
+                ` ${lk.lock_type}${lk.edge ? ` (${lk.edge})` : ""}`
+              )
+            );
+          }
+          for (const nc of c.net_classes || []) {
+            items.push(
+              h("div", { className: "constraint-item" },
+                h("strong", { textContent: `网络类 ${nc.name} · ` }),
+                h("code", { textContent: (nc.nets || []).join(", ") }),
+                ` 线宽 ${nc.width_mm}mm / 间距 ${nc.clearance_mm}mm`
+              )
+            );
+          }
+          if ((m.internal_nets || []).length > 0) {
+            items.push(
+              h("div", { className: "constraint-item" },
+                h("strong", { textContent: "包内私有网络（装包时自动隔离防短路）：" }),
+                h("code", { textContent: m.internal_nets.join(", ") }),
+              )
+            );
+          }
+          tabPanel = h("div", { className: "constraint-list" }, ...items);
+        }
+
+        body.replaceChildren(
+          h("div", { className: "inspector-head" },
+            h("div", {},
+              h("h2", { textContent: m.editedName }),
+              h("div", { className: "inspector-sub", textContent: `${m.pack_id} · ${CATEGORY_META[m.category].label} · ${m.members.length} 个器件` }),
+            ),
+            h("label", { className: "overlay-check", style: "white-space:nowrap" }, exportCheck, "导出此包"),
+          ),
+          h("fieldset", { className: "mode-fieldset" },
+            h("legend", { textContent: "默认装包摆放策略（ModuleGroupConstraint）" }),
+            h("label", { className: `mode-option${m.mode === "rigid" ? " checked" : ""}` },
+              rigidRadio,
+              h("span", {}, h("strong", { textContent: "rigid 刚性积木（默认）" }), h("small", { textContent: "保留原板验证过的紧凑内部相对坐标，整体平移/旋转" })),
+            ),
+            h("label", { className: `mode-option${m.mode === "elastic" ? " checked" : ""}` },
+              elasticRadio,
+              h("span", {}, h("strong", { textContent: "elastic 弹性约束组" }), h("small", { textContent: "保留聚类与去耦/差分约束，允许引擎按目标板重排" })),
+            ),
+          ),
+          h("div", { className: "field-group" },
+            h("label", { className: "field-label", textContent: "开源发布显示名称（写入 manifest.json 与 PACK_README.md）" }),
+            nameInput,
+          ),
+          h("div", { className: "field-group" },
+            h("label", { className: "field-label", textContent: "模块功能说明" }),
+            descInput,
+          ),
+          h("div", { className: "tab-bar", role: "tablist" },
+            h("button", {
+              type: "button",
+              className: "tab-btn",
+              role: "tab",
+              "aria-selected": state.activeTab === "ports" ? "true" : "false",
+              textContent: `对外端口 (${(m.ports || []).length})`,
+              onClick: () => { state.activeTab = "ports"; renderInspector(); },
+            }),
+            h("button", {
+              type: "button",
+              className: "tab-btn",
+              role: "tab",
+              "aria-selected": state.activeTab === "bom" ? "true" : "false",
+              textContent: `BOM 清单 (${(m.bom || []).length})`,
+              onClick: () => { state.activeTab = "bom"; renderInspector(); },
+            }),
+            h("button", {
+              type: "button",
+              className: "tab-btn",
+              role: "tab",
+              "aria-selected": state.activeTab === "constraints" ? "true" : "false",
+              textContent: "约束契约",
+              onClick: () => { state.activeTab = "constraints"; renderInspector(); },
+            }),
+          ),
+          tabPanel,
+        );
+      }
+
+      function syncAll() {
+        renderHeader();
+        renderModuleList();
+        renderInspector();
+        renderPcbSvg();
+      }
+
+      /* Pan & Zoom on SVG Stage */
+      const svgElNode = document.getElementById("pcb-svg");
+      function zoomAt(factor, clientX, clientY) {
+        const rect = svgElNode.getBoundingClientRect();
+        if (rect.width <= 0 || rect.height <= 0) return;
+        const vb = state.viewBox;
+        const rx = clientX !== undefined ? (clientX - rect.left) / rect.width : 0.5;
+        const ry = clientY !== undefined ? (clientY - rect.top) / rect.height : 0.5;
+        const newW = Math.min(state.baseViewBox.w * 2.5, Math.max(state.baseViewBox.w * 0.15, vb.w * factor));
+        const scale = newW / vb.w;
+        const newH = vb.h * scale;
+        vb.x += (vb.w - newW) * rx;
+        vb.y += (vb.h - newH) * ry;
+        vb.w = newW;
+        vb.h = newH;
+        applyViewBox();
+      }
+
+      stageEl.addEventListener("wheel", (e) => {
+        e.preventDefault();
+        const factor = e.deltaY > 0 ? 1.14 : 1 / 1.14;
+        zoomAt(factor, e.clientX, e.clientY);
+      }, { passive: false });
+
+      let panStart = null;
+      stageEl.addEventListener("pointerdown", (e) => {
+        if (e.button !== 0) return;
+        panStart = { x: e.clientX, y: e.clientY, vx: state.viewBox.x, vy: state.viewBox.y };
+        stageEl.classList.add("panning");
+      });
+
+      window.addEventListener("pointermove", (e) => {
+        if (!panStart) return;
+        const rect = svgElNode.getBoundingClientRect();
+        if (rect.width <= 0 || rect.height <= 0) return;
+        const dx = (e.clientX - panStart.x) * (state.viewBox.w / rect.width);
+        const dy = (e.clientY - panStart.y) * (state.viewBox.h / rect.height);
+        state.viewBox.x = panStart.vx - dx;
+        state.viewBox.y = panStart.vy - dy;
+        applyViewBox();
+      });
+
+      window.addEventListener("pointerup", () => {
+        panStart = null;
+        stageEl.classList.remove("panning");
+      });
+
+      stageEl.addEventListener("dblclick", () => {
+        state.viewBox = { ...state.baseViewBox };
+        applyViewBox();
+      });
+
+      /* Theme Toggle (system -> dark -> light) + system listener */
+      const THEME_ORDER = ["system", "dark", "light"];
+      const THEME_LABEL = { system: "主题：跟随系统", dark: "主题：深色", light: "主题：浅色" };
+      const themeBtn = document.getElementById("btn-theme");
+      function applyTheme() {
+        if (state.theme === "system") {
+          document.documentElement.removeAttribute("data-theme");
+        } else {
+          document.documentElement.setAttribute("data-theme", state.theme);
+        }
+        themeBtn.textContent = THEME_LABEL[state.theme];
+      }
+      themeBtn.addEventListener("click", () => {
+        state.theme = THEME_ORDER[(THEME_ORDER.indexOf(state.theme) + 1) % THEME_ORDER.length];
+        applyTheme();
+      });
+      const colorSchemeMq = window.matchMedia("(prefers-color-scheme: dark)");
+      if (colorSchemeMq.addEventListener) {
+        colorSchemeMq.addEventListener("change", () => {
+          if (state.theme === "system") renderPcbSvg();
+        });
+      }
+
+      /* Wire Toolbar & Dialog Events */
+      document.getElementById("module-search").addEventListener("input", (e) => {
+        state.search = e.target.value;
+        renderModuleList();
+      });
+
+      document.getElementById("btn-select-core").addEventListener("click", () => {
+        modules.forEach((m) => { m.selected = isCoreModule(m); });
+        syncAll();
+        showToast("已勾选核心功能模块");
+      });
+      document.getElementById("btn-select-all").addEventListener("click", () => {
+        modules.forEach((m) => { m.selected = true; });
+        syncAll();
+      });
+      document.getElementById("btn-select-none").addEventListener("click", () => {
+        modules.forEach((m) => { m.selected = false; });
+        syncAll();
+      });
+      document.getElementById("btn-all-rigid").addEventListener("click", () => {
+        modules.forEach((m) => { if (m.selected) m.mode = "rigid"; });
+        syncAll();
+        showToast("已将选中模块设为 rigid 刚性模式");
+      });
+      document.getElementById("btn-all-elastic").addEventListener("click", () => {
+        modules.forEach((m) => { if (m.selected) m.mode = "elastic"; });
+        syncAll();
+        showToast("已将选中模块设为 elastic 弹性模式");
+      });
+
+      for (const [id, key] of [
+        ["ov-hulls", "hulls"],
+        ["ov-diff", "diff"],
+        ["ov-decouple", "decouple"],
+        ["ov-keepout", "keepout"],
+        ["ov-pads", "pads"],
+      ]) {
+        document.getElementById(id).addEventListener("change", (e) => {
+          state.overlays[key] = e.target.checked;
+          renderPcbSvg();
+        });
+      }
+
+      document.getElementById("btn-zoom-in").addEventListener("click", () => zoomAt(0.8));
+      document.getElementById("btn-zoom-out").addEventListener("click", () => zoomAt(1.25));
+      document.getElementById("btn-zoom-fit").addEventListener("click", () => {
+        state.viewBox = { ...state.baseViewBox };
+        applyViewBox();
+      });
+
+      document.getElementById("btn-download-top").addEventListener("click", downloadSelectionJson);
+      document.getElementById("btn-download-json").addEventListener("click", downloadSelectionJson);
+      document.getElementById("btn-dialog-download").addEventListener("click", downloadSelectionJson);
+      document.getElementById("btn-copy-cli-top").addEventListener("click", () => copyText(buildExportCommand(), "导出命令"));
+      document.getElementById("btn-copy-cli").addEventListener("click", () => copyText(buildExportCommand(), "导出命令"));
+      document.getElementById("btn-copy-json").addEventListener("click", () => copyText(JSON.stringify(buildSelectionSpec(), null, 2), " selection.json"));
+
+      const jsonDialog = document.getElementById("json-dialog");
+      document.getElementById("btn-preview-json").addEventListener("click", () => {
+        document.getElementById("json-preview-code").textContent = JSON.stringify(buildSelectionSpec(), null, 2);
+        jsonDialog.showModal();
+      });
+      jsonDialog.addEventListener("close", () => {
+        jsonDialog.returnValue = "";
+      });
+
+      /* Light-dismiss fallback when <dialog closedby="any"> is unsupported */
+      if (!("closedBy" in HTMLDialogElement.prototype)) {
+        const outside = (e, dialog) => {
+          const r = dialog.getBoundingClientRect();
+          return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+        };
+        let pressedOutside = false;
+        jsonDialog.addEventListener("pointerdown", (e) => { pressedOutside = outside(e, jsonDialog); });
+        jsonDialog.addEventListener("pointerup", (e) => { if (pressedOutside && outside(e, jsonDialog)) jsonDialog.close(); });
+      }
+
+      /* Initial Render */
+      applyTheme();
+      renderFilters();
+      renderLegend();
+      syncAll();
+    })();
+  </script>
+</body>
+</html>

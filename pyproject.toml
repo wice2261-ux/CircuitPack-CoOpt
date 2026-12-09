@@ -20,5 +20,8 @@ cpco = "cpco.cli:main"
 [tool.setuptools.packages.find]
 where = ["src"]
 
+[tool.setuptools.package-data]
+cpco = ["viz/templates/*.html"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
