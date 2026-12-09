@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import math
 import sys
 from pathlib import Path
 
@@ -73,6 +74,146 @@ def _validation_text(report: dict) -> str:
     return "\n".join(lines)
 
 
+def _module_ids(value: str) -> list[str]:
+    modules = [item.strip() for item in value.split(",")]
+    if not all(modules):
+        raise argparse.ArgumentTypeError("expected comma-separated pack IDs")
+    return list(dict.fromkeys(modules))
+
+
+def _net_mapping(value: str) -> tuple[str, str]:
+    old, _, new = value.partition("=")
+    if not old.strip() or not new.strip():
+        raise argparse.ArgumentTypeError("expected OLD=NEW")
+    return old.strip(), new.strip()
+
+
+def _anchor_mm(value: str) -> tuple[float, float]:
+    try:
+        x, y = map(float, value.split(","))
+        if math.isfinite(x) and math.isfinite(y):
+            return x, y
+    except ValueError:
+        pass
+    raise argparse.ArgumentTypeError("expected two finite coordinates in millimeters (X,Y)")
+
+
+def _configured_llm():
+    from .llm import LLMConfig, OpenAICompatibleClient
+
+    config = LLMConfig.from_env()
+    client = OpenAICompatibleClient(config)
+    return client if config.provider != "rule" and client.is_configured() else None
+
+
+def _decompile_cli(args: argparse.Namespace) -> tuple[dict, str]:
+    from .pack.decompiler import build_selector_payload, decompile_project
+    from .viz import render_pack_selector_html
+
+    payload = build_selector_payload(args.project_path) if args.list_only or args.emit_selector else None
+    if args.list_only:
+        modules = payload["modules"]
+        if args.modules:
+            selected = set(args.modules)
+            unknown = selected - {module["pack_id"] for module in modules}
+            if unknown:
+                raise ValueError(f"Unknown pack IDs: {', '.join(sorted(unknown))}")
+            modules = [module for module in modules if module["pack_id"] in selected]
+        data = {"project_name": payload["project_name"], "modules": modules}
+        lines = [f"{module['pack_id']}  {module['display_name']}" for module in modules]
+    else:
+        packs = decompile_project(
+            args.project_path, args.out_dir, module_ids=args.modules, default_mode=args.mode,
+            llm_client=_configured_llm(),
+        )
+        lines = [str(pack) for pack in packs]
+        data = {"packs": lines.copy()}
+    if args.emit_selector:
+        render_pack_selector_html(payload, output_path=args.emit_selector)
+        data["selector_html"] = str(args.emit_selector)
+        lines.append(f"Selector: {args.emit_selector}")
+    return data, "\n".join(lines)
+
+
+def _install_cli(args: argparse.Namespace) -> tuple[dict, str]:
+    from .pack.installer import install_pack
+
+    report = install_pack(
+        args.project_path, args.pack_dir, mode=args.mode, net_map=dict(args.net_map),
+        constraints_path=args.constraints, sch_only=args.sch_only, anchor_mm=args.anchor,
+    )
+    lines = [
+        f"Installed {report.instance_id} ({report.mode})",
+        f"Schematic: {report.sch_file} ({report.inserted_sch_components} components)",
+    ]
+    if report.pcb_file:
+        lines.append(f"PCB: {report.pcb_file} ({report.inserted_pcb_components} components)")
+    lines.append(f"Constraints: {report.constraints_file}")
+    lines.extend(f"Warning: {warning}" for warning in report.warnings)
+    return report.model_dump(mode="json"), "\n".join(lines)
+
+
+def _export_cli(args: argparse.Namespace) -> tuple[dict, str]:
+    from .pack.exporter import export_open_source_bundle
+
+    report = export_open_source_bundle(
+        args.project_path, args.out_dir, selection=args.select_file, module_ids=args.modules,
+        default_mode=args.mode, include_project=not args.no_include_project, emit_selector=not args.no_selector,
+        llm_client=_configured_llm(),
+    )
+    return report.model_dump(mode="json"), "\n".join([
+        f"Exported {len(report.exported_packs)} packs to {report.output_dir}",
+        f"Index: {report.index_file}",
+        f"Catalog: {report.catalog_file}",
+    ])
+
+
+def _selector_cli(args: argparse.Namespace) -> tuple[dict, str]:
+    from .pack.decompiler import build_selector_payload
+    from .viz import render_pack_selector_html
+
+    payload = build_selector_payload(args.project_path)
+    render_pack_selector_html(payload, output_path=args.out)
+    return {"selector_html": str(args.out), "project_name": payload["project_name"]}, str(args.out)
+
+
+def _write_cli_output(path: Path, content: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content.rstrip("\n") + "\n", encoding="utf-8")
+
+
+def _compile_cli(args: argparse.Namespace) -> tuple[dict, str]:
+    from .ir.constraints import ConstraintContract
+    from .llm import apply_constraint_patch, build_harness_prompt, compile_constraints
+
+    if args.emit_prompt and args.apply_json:
+        raise ValueError("--emit-prompt requires --text or --text-file")
+    board = load_board(args.project_path)
+    base = (ConstraintContract.model_validate_json(args.base.read_text(encoding="utf-8-sig"))
+            if args.base else None)
+    if args.apply_json:
+        patch = json.loads(args.apply_json.read_text(encoding="utf-8-sig"))
+        if not isinstance(patch, dict):
+            raise ValueError("A constraint patch must be a JSON object")
+        contract, metadata = apply_constraint_patch(board, patch, base)
+    else:
+        text = args.text_file.read_text(encoding="utf-8-sig") if args.text_file else args.text
+        if args.emit_prompt:
+            prompt = build_harness_prompt(board, text, base)
+            if args.out:
+                _write_cli_output(args.out, prompt)
+            return {"prompt": prompt}, prompt
+        contract, metadata = compile_constraints(board, text, base_contract=base, mode=args.mode)
+
+    serialized = contract.model_dump_json(indent=2)
+    if args.out:
+        _write_cli_output(args.out, serialized)
+    if not args.json:
+        for warning in metadata.get("warnings", []):
+            print(f"Warning: {warning}", file=sys.stderr)
+    return metadata | {"contract": contract.model_dump(mode="json")}, serialized
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="cpco", description="Inspect EasyEDA Pro projects and PCB data.")
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
@@ -89,7 +230,49 @@ def _parser() -> argparse.ArgumentParser:
     mode.add_argument("--strict", action="store_true", help="Disable lenient validation")
     mode.add_argument("--lenient", dest="strict", action="store_false", help="Allow schema warnings (default)")
     validate.set_defaults(strict=False)
-    for command in (doctor, importer, inspect, validate):
+    decompile = commands.add_parser("decompile", help="Discover and extract reusable hardware packs")
+    decompile.add_argument("--list-only", action="store_true", help="List modules without writing packs")
+    decompile.add_argument("--emit-selector", type=Path, metavar="HTML", help="Write the module selector")
+    decompile.set_defaults(handler=_decompile_cli)
+    export = commands.add_parser("pack-export", help="Build an open-source hardware pack bundle")
+    export.add_argument("--select-file", type=Path, help="Module selection JSON")
+    export.add_argument("--no-include-project", action="store_true", help="Omit the source project copy")
+    export.add_argument("--no-selector", action="store_true", help="Omit the module selector")
+    export.set_defaults(handler=_export_cli)
+    for command in (decompile, export):
+        command.add_argument("project_path", type=Path, metavar="PROJECT")
+        command.add_argument("--out-dir", type=Path, required=True)
+        command.add_argument("--modules", type=_module_ids, metavar="ID1,ID2", help="Filter by pack ID")
+        command.add_argument("--mode", choices=("rigid", "elastic"), default="rigid", help="Default placement mode")
+
+    install = commands.add_parser("pack-install", help="Install a hardware pack into a folder project")
+    install.add_argument("project_path", type=Path, metavar="PROJECT")
+    install.add_argument("pack_dir", type=Path)
+    install.add_argument("--mode", choices=("rigid", "elastic"), help="Override the pack's default placement mode")
+    install.add_argument("--net-map", type=_net_mapping, action="append", default=[], metavar="OLD=NEW")
+    install.add_argument("--constraints", type=Path, help="Target constraint contract JSON")
+    install.add_argument("--sch-only", action="store_true", help="Install only to the schematic")
+    install.add_argument("--anchor", type=_anchor_mm, metavar="X,Y", help="Set the PCB anchor in millimeters")
+    install.set_defaults(handler=_install_cli)
+
+    selector = commands.add_parser("pack-selector", help="Write the module selector HTML")
+    selector.add_argument("project_path", type=Path, metavar="PROJECT")
+    selector.add_argument("--out", type=Path, required=True)
+    selector.set_defaults(handler=_selector_cli)
+
+    compiler = commands.add_parser("compile-constraints", help="Compile instructions or apply a JSON constraint patch")
+    compiler.add_argument("project_path", type=Path, metavar="PROJECT")
+    source = compiler.add_mutually_exclusive_group(required=True)
+    source.add_argument("--text", help="Constraint instructions")
+    source.add_argument("--text-file", type=Path, help="Read constraint instructions from a UTF-8 file")
+    source.add_argument("--apply-json", type=Path, help="Apply a constraint patch from JSON")
+    compiler.add_argument("--base", type=Path, help="Base constraint contract JSON")
+    compiler.add_argument("--out", type=Path, help="Write the result to this file")
+    compiler.add_argument("--mode", choices=("auto", "rule", "api"), default="auto")
+    compiler.add_argument("--emit-prompt", action="store_true", help="Output the harness prompt")
+    compiler.set_defaults(handler=_compile_cli)
+
+    for command in (doctor, importer, inspect, validate, decompile, install, export, selector, compiler):
         command.add_argument("--json", action="store_true", help="Print JSON")
     return parser
 
@@ -108,10 +291,12 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "import-epro2":
             data = LcedaCli().import_epro2(args.epro2_path, args.out_dir)
             message = "\n".join(data["project_paths"])
-        else:
+        elif args.command == "validate":
             data = LcedaCli().validate_file(args.file_path, lenient=not args.strict)
             status = int(data["summary"]["error"] > 0)
             message = _validation_text(data)
+        else:
+            data, message = args.handler(args)
     except (OSError, ValueError, LcedaCliError) as exc:
         detail = "\n".join([str(exc), *getattr(exc, "__notes__", [])])
         if args.json:
