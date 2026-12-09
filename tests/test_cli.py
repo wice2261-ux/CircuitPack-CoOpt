@@ -37,6 +37,38 @@ def test_validate_cli_reports_validation_errors(monkeypatch, tmp_path, capsys):
     assert json.loads(capsys.readouterr().out)["summary"]["error"] == 1
 
 
+def test_drc_cli_without_native(monkeypatch, tmp_path, capsys):
+    pcb = tmp_path / "PCB1.epcb2"
+    pcb.write_text('{"type":"DOCHEAD","ticket":1}||{"docType":"PCB"}|', encoding="utf-8")
+    monkeypatch.setattr(LcedaCli, "_find_executable", staticmethod(lambda: "lceda-pro"))
+
+    def validate(self, path, *, lenient):
+        assert path == pcb and lenient
+        return {"summary": {"error": 0, "warning": 0}, "problems": []}
+
+    monkeypatch.setattr(LcedaCli, "validate_file", validate)
+    monkeypatch.setattr(LcedaCli, "doctor", lambda self: pytest.fail("--no-native called doctor"))
+    assert main(["drc", str(pcb), "--no-native", "--json"]) == 0
+    data = json.loads(capsys.readouterr().out)
+    assert data["passed"] and data["format_validate_errors"] == 0
+    assert data["pre_drc_summary"]["hard_violations"] == 0
+
+
+def test_benchmark_cli_accepts_repeatable_candidates(tmp_path, capsys):
+    project = (Path(__file__).resolve().parents[1] / "benchmarks/boards/BoardA_USB_Power"
+               / "BoardA_USB_Power.eprj3")
+    assert main([
+        "benchmark", str(project), "--iterations", "1", "--out-dir", str(tmp_path), "--no-html",
+        "--candidate", "fixed|identity|builtin", "--candidate", "optimized|builtin|builtin", "--json",
+    ]) == 0
+    data = json.loads(capsys.readouterr().out)
+    assert [entry["label"] for entry in data["entries"]] == ["fixed", "optimized"]
+    assert data["winner_label"] in {"fixed", "optimized"}
+    assert (tmp_path / "runs" / "fixed" / "coopt_history.json").is_file()
+    assert (tmp_path / "benchmark_results.json").is_file()
+    assert not (tmp_path / "benchmark.html").exists()
+
+
 def test_import_closes_session_on_invoke_failure(monkeypatch, tmp_path):
     archive = tmp_path / "test.epro2"
     archive.write_bytes(b"dummy archive")

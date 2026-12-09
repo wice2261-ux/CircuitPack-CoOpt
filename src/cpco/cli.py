@@ -247,6 +247,44 @@ def _positive_iterations(value: str) -> int:
     return count
 
 
+def _benchmark_candidate(value: str):
+    from .benchmark import EngineCandidate
+
+    fields = [part.strip() for part in value.split("|", maxsplit=2)]
+    if len(fields) != 3 or not all(fields):
+        raise argparse.ArgumentTypeError("expected LABEL|PLACER_SPEC|ROUTER_SPEC")
+    label, placer, router = fields
+    return EngineCandidate(label=label, placement_engine=placer, routing_engine=router)
+
+
+def _benchmark_cli(args: argparse.Namespace) -> tuple[dict, str]:
+    from .benchmark import render_benchmark_markdown, run_benchmark
+
+    report = run_benchmark(
+        args.project_path, args.candidate, contract_path=args.constraints, max_iterations=args.iterations,
+        out_dir=args.out_dir, run_validate=args.validate, emit_html=not args.no_html,
+    )
+    return report.model_dump(mode="json"), render_benchmark_markdown(report).rstrip()
+
+
+def _drc_cli(args: argparse.Namespace) -> tuple[dict, str]:
+    from .eprj3 import run_pcb_drc
+
+    report = run_pcb_drc(args.path, contract_path=args.constraints, attempt_native=not args.no_native)
+    lines = [
+        f"PCB  {report.pcb_path}",
+        f"Native PCB_Drc  {report.native_drc_status} — {report.native_drc_note}",
+        f"Geometric pre-DRC  {report.pre_drc_summary['hard_violations']} hard violations",
+    ]
+    if report.format_validate_errors is not None:
+        lines.append(f"Format validation  {report.format_validate_errors} errors, "
+                     f"{report.format_validate_warnings} warnings")
+    for violation in report.violations:
+        refs = f" ({', '.join(violation.refs)})" if violation.refs else ""
+        lines.append(f"{violation.source} {violation.severity} [{violation.code}] {violation.message}{refs}")
+    return report.model_dump(mode="json"), "\n".join(lines)
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="cpco", description="Inspect EasyEDA Pro projects and PCB data.")
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
@@ -318,7 +356,25 @@ def _parser() -> argparse.ArgumentParser:
     coopt.add_argument("--validate", action="store_true")
     coopt.set_defaults(handler=_coopt_cli)
 
-    for command in (doctor, importer, inspect, validate, decompile, install, export, selector, compiler, coopt):
+    benchmark = commands.add_parser("benchmark", help="Compare placement and routing engine candidates")
+    benchmark.add_argument("project_path", type=Path, metavar="PROJECT")
+    benchmark.add_argument("--candidate", action="append", type=_benchmark_candidate,
+                           metavar="LABEL|PLACER_SPEC|ROUTER_SPEC")
+    benchmark.add_argument("--constraints", type=Path)
+    benchmark.add_argument("--iterations", type=_positive_iterations, default=3)
+    benchmark.add_argument("--out-dir", type=Path)
+    benchmark.add_argument("--validate", action="store_true")
+    benchmark.add_argument("--no-html", action="store_true")
+    benchmark.set_defaults(handler=_benchmark_cli)
+
+    drc = commands.add_parser("drc", help="Check PCB geometry, stream format, and native DRC when available")
+    drc.add_argument("path", type=Path, metavar="PROJECT_OR_PCB")
+    drc.add_argument("--constraints", type=Path)
+    drc.add_argument("--no-native", action="store_true")
+    drc.set_defaults(handler=_drc_cli)
+
+    for command in (doctor, importer, inspect, validate, decompile, install, export, selector, compiler, coopt,
+                    benchmark, drc):
         command.add_argument("--json", action="store_true", help="Print JSON")
     return parser
 
@@ -347,6 +403,10 @@ def main(argv: list[str] | None = None) -> int:
             data, message = args.handler(args)
             if args.command == "coopt":
                 status = int((data["validation_summary"] or {}).get("error", 0) > 0)
+            elif args.command == "benchmark":
+                status = int(any((entry["validation_errors"] or 0) > 0 for entry in data["entries"]))
+            elif args.command == "drc":
+                status = int(not data["passed"])
     except (OSError, ValueError, LcedaCliError, EngineError) as exc:
         detail = "\n".join([str(exc), *getattr(exc, "__notes__", [])])
         if args.json:

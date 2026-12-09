@@ -135,6 +135,14 @@ def decoupling_distance_mm(
     constraint: DecouplingConstraint, components: list[ComponentInstance], poses: dict[str, ComponentPose],
 ) -> float | None:
     """Return the closest Manhattan distance between the named power pads."""
+    offset = decoupling_pad_offset_mm(constraint, components, poses)
+    return abs(offset[0]) + abs(offset[1]) if offset is not None else None
+
+
+def decoupling_pad_offset_mm(
+    constraint: DecouplingConstraint, components: list[ComponentInstance], poses: dict[str, ComponentPose],
+) -> XY | None:
+    """Return the displacement from the closest matching capacitor pad to the target pad."""
     cap = next((part for part in components if constraint.cap_ref in (part.designator, part.id)), None)
     target = next((part for part in components if constraint.target_ic in (part.designator, part.id)), None)
     if cap is None or target is None or cap.id not in poses or target.id not in poses:
@@ -147,12 +155,12 @@ def decoupling_distance_mm(
         if target_nets.intersection(pad.net for pad in cap.pads):
             targets = [pad for pad in targets if pad.net]
         else:
-            return abs(cap_pose.x_mm - target_pose.x_mm) + abs(cap_pose.y_mm - target_pose.y_mm)
-    distances = []
+            return target_pose.x_mm - cap_pose.x_mm, target_pose.y_mm - cap_pose.y_mm
+    offsets = []
     for target_pad in targets:
         x, y = pad_world_xy(target_pad, target_pose)
         for cap_pad in cap.pads:
             if cap_pad.net and cap_pad.net == target_pad.net:
                 cap_x, cap_y = pad_world_xy(cap_pad, cap_pose)
-                distances.append(abs(x - cap_x) + abs(y - cap_y))
-    return min(distances, default=None)
+                offsets.append((x - cap_x, y - cap_y))
+    return min(offsets, key=lambda shift: abs(shift[0]) + abs(shift[1]), default=None)

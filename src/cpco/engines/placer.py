@@ -16,6 +16,7 @@ from .geometry import (
     component_forbidden_bboxes,
     component_world_bbox,
     decoupling_distance_mm,
+    decoupling_pad_offset_mm,
 )
 
 _BOARD_MARGIN = 0.5
@@ -41,8 +42,15 @@ def _bounded(delta: float, lower: float, upper: float) -> float:
 
 
 class _Placement:
-    def __init__(self, request: PlacementRequest, plan: PlacementPlan):
+    def __init__(
+        self, request: PlacementRequest, plan: PlacementPlan, *, congestion_push_scale: float,
+        overlap_padding_mm: float, pad_pull_fraction: float | None, allow_rigid_member_rotation: bool,
+    ):
         self.request = request
+        self.congestion_push_scale = congestion_push_scale
+        self.overlap_padding_mm = overlap_padding_mm
+        self.pad_pull_fraction = pad_pull_fraction
+        self.allow_rigid_member_rotation = allow_rigid_member_rotation
         self.outline = request.board.board_outline_bbox
         self.parts = {comp.id: comp for comp in request.board.components}
         self.poses = {pose.comp_id: pose for pose in plan.poses}
@@ -199,6 +207,22 @@ class _Placement:
         a, b = self.poses[ref], self.poses[dest]
         self._apply(self._translation(ref, (b.x_mm - a.x_mm) * scale, (b.y_mm - a.y_mm) * scale))
 
+    def _pull_decoupling_pads(self, detours: set[tuple[str | None, str | None]]) -> None:
+        assert self.pad_pull_fraction is not None
+        for rule in self.request.contract.decoupling:
+            ref, target = self.ids.get(rule.cap_ref), self.ids.get(rule.target_ic)
+            if ref is None or target is None or ref in self.core:
+                continue
+            group = self.groups.get(ref)
+            if group is not None and target in group.offsets and ref not in group.fallback:
+                continue
+            offset = decoupling_pad_offset_mm(rule, self.request.board.components, self.poses)
+            if offset is None:
+                continue
+            dx, dy = offset
+            if abs(dx) + abs(dy) > rule.max_dist_mm or (ref, target) in detours:
+                self._apply(self._translation(ref, dx * self.pad_pull_fraction, dy * self.pad_pull_fraction))
+
     def apply_feedback(self) -> None:
         feedback = self.request.feedback
         if feedback is not None:
@@ -213,16 +237,19 @@ class _Placement:
                         if group.anchor in moved_groups:
                             continue
                         moved_groups.add(group.anchor)
-                    self._apply(self._translation(ref, *hotspot.push_vectors_mm[name]))
+                    dx, dy = hotspot.push_vectors_mm[name]
+                    self._apply(self._translation(ref, dx * self.congestion_push_scale, dy * self.congestion_push_scale))
             for violation in feedback.diff_pair_violations:
                 if "rotate" in violation.suggested_action.lower():
                     ref = next((self.ids[r] for r in violation.components
-                                if r in self.ids and self.ids[r] not in self.fixed), None)
+                                if r in self.ids and self.ids[r] not in self.fixed
+                                and (self.allow_rigid_member_rotation or self.ids[r] not in self.groups)), None)
                     if ref is not None:
                         self.poses[ref].angle_deg = (self.poses[ref].angle_deg + 180) % 360
                         self.boxes[ref] = component_world_bbox(self.parts[ref], self.poses[ref])
-            for detour in feedback.decoupling_detours:
-                self._pull(detour.cap_ref, detour.target, 0.5)
+            if self.pad_pull_fraction is None:
+                for detour in feedback.decoupling_detours:
+                    self._pull(detour.cap_ref, detour.target, 0.5)
 
         for members in self.elastic:
             cx = sum(self.poses[ref].x_mm for ref in members) / len(members)
@@ -232,7 +259,11 @@ class _Placement:
                 dx, dy = cx - pose.x_mm, cy - pose.y_mm
                 if hypot(dx, dy) > 5:
                     self._apply(self._translation(ref, dx * 0.25, dy * 0.25))
-        if self.request.iteration >= 1:
+        if self.pad_pull_fraction is not None:
+            detours = {(self.ids.get(item.cap_ref), self.ids.get(item.target))
+                       for item in feedback.decoupling_detours} if feedback else set()
+            self._pull_decoupling_pads(detours)
+        elif self.request.iteration >= 1:
             for constraint in self.request.contract.decoupling:
                 if self.ids.get(constraint.cap_ref) in self.core:
                     continue
@@ -254,7 +285,8 @@ class _Placement:
         best = {}
         best_rank = (inf, inf, inf)
         current_issues = None
-        for dx, dy in bbox_escape_vectors(self.boxes[ref], obstacle, 0.15 if other else 0.4):
+        padding = self.overlap_padding_mm if other else 0.4
+        for dx, dy in bbox_escape_vectors(self.boxes[ref], obstacle, padding):
             moved = self._translation(ref, dx, dy)
             if not moved or other in moved or bbox_intersects(moved[ref], obstacle):
                 continue
@@ -302,10 +334,18 @@ class _Placement:
 
 class MinimalPlacementEngine(PlacementEngine):
     name = "minimal-placer"
+    _congestion_push_scale = 1.0
+    _overlap_padding_mm = 0.15
+    _pad_pull_fraction: float | None = None
+    _allow_rigid_member_rotation = True
 
     def place(self, request: PlacementRequest) -> PlacementPlan:
         plan = IdentityPlacementEngine().place(request)
-        placement = _Placement(request, plan)
+        placement = _Placement(
+            request, plan, congestion_push_scale=self._congestion_push_scale,
+            overlap_padding_mm=self._overlap_padding_mm, pad_pull_fraction=self._pad_pull_fraction,
+            allow_rigid_member_rotation=self._allow_rigid_member_rotation,
+        )
         placement.apply_feedback()
         plan.engine_name = self.name
         plan.score_breakdown = placement.legalize()

@@ -18,7 +18,9 @@ dev = ["pytest>=8.0"]
 cpco = "cpco.cli:main"
 
 [tool.setuptools.packages.find]
-where = ["src"]
+where = ["src", "."]
+include = ["cpco", "cpco.*", "plugins_examples"]
+namespaces = false
 
 [tool.setuptools.package-data]
 cpco = ["viz/templates/*.html"]
