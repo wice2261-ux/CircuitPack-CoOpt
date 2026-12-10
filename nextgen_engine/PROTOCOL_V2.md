@@ -1,0 +1,123 @@
+# CoOpt-v2 Engine Protocol & Architecture Specification (`PROTOCOL_V2`)
+
+> **Positioning**: Independent next-generation placement–routing co-optimization engine for JLCEDA Pro (`.eprj3` / `.epcb2`), developed in an isolated worktree (`feat/coopt-v2`, `nextgen_engine/`) without being constrained by the trunk M2/M3 MVP shortcuts. The main `cpco` repository can migrate cleanly to this protocol via the contract deltas documented at the end of this spec.
+
+---
+
+## 1. Core Design Philosophy
+
+`CoOpt-v2` fuses cross-disciplinary mechanisms into a **compiler-style, dual-core co-optimization pipeline**:
+
+- **Python Brain (`pydantic` + `shapely` + `numpy` + `ortools` CP-SAT)**: Protocol v2 extraction, exact polygon geometry, Pass 0 urban floorplanning, Pass 1 block-portal channel graph & port-inversion diagnostics + graph-coloring layer hints, Pass 2 routing-halo + `OR-Tools CP-SAT` discrete joint placement + TeX box-glue alignment, Pass 4 traffic-economics congestion pricing ($\lambda_e$) + Coase relocation quoting + counterfactual local trial/rollback + Benders feasibility cuts + two-tier low-token Agent advisor.
+- **Rust Geometry & Routing Muscle (`coopt-router-rs` + Python reference fallback)**: `rstar` 2D R-Tree exact copper clearance index, pad escape check, decoupling direct routing, robotic 6D state-space coupled differential-pair sweep, shared-bus Steiner tree & 4-layer inner-plane via fanout, 45° octilinear PathFinder congestion routing, rubber-band/45° smoothing, and verifiable conflict witness emission.
+
+---
+
+## 2. Protocol v2 Data Models (`coopt_v2.protocol`)
+
+All internal geometry and dimensions use **millimeters (`mm`)** and **degrees (`deg`)**. Conversion to/from JLCEDA `.epcb2` `mil` and `TRuleContext` `10 mil` units happens strictly at the `coopt_v2.adapters` boundary.
+
+### 2.1 `BoardIRv2` & Exact Polygon Regions
+Extends board representation with explicit polygon boundaries while keeping fast `bbox` indexes:
+
+```text
+GeometryRegion:
+  region_id: str                 # Stable ID across iterations
+  kind: "board_outline" | "cutout" | "keepout" | "copper_zone" | "route_keepin"
+  layer_ids: list[int]           # [] or [12] = all layers; explicit copper IDs otherwise
+  prohibit_types: list[str]      # e.g. ["COMPONENT", "TRACK", "VIA", "COPPER"]
+  outer_ring_mm: list[tuple[float, float]]   # Closed CCW ring, rounded corners/arcs discretized
+  holes_mm: list[list[tuple[float, float]]]  # Optional interior cutouts
+  bbox: BBox2D                   # Axis-aligned index
+  exact: bool                    # True if polyline/rect/circle exact; False if approximated
+  approximation_tol_mm: float    # Max chord error (default 0.02 mm)
+```
+
+`ComponentV2` carries:
+- `courtyard_polygon_mm: list[tuple[float, float]]` + `courtyard_bbox: BBox2D`
+- `courtyard_source: "footprint" | "pad_envelope"` (never `None`—missing layer-48 courtyards deterministically synthesize a padded pad-envelope polygon).
+- Each `PadV2` carries `pad_number`, `pad_id`, `net`, `rel_x_mm`, `rel_y_mm`, `width_mm`, `height_mm`, `layer_id`, `shape`, `is_through_hole: bool`, `hole_mm: float`.
+
+`BoardIRv2` also records:
+- `active_copper_layers: list[int]` (e.g. `[1, 2]` for 2L, `[1, 15, 16, 2]` for 4L)
+- `plane_layer_nets: dict[int, str]` (e.g. `{15: "GND", 16: "3V3"}` when inferred or configured on 4L boards)
+- `default_clearance_mm: float = 0.15`, `default_track_width_mm: float = 0.2`, `default_via_drill_mm: float = 0.3`, `default_via_diameter_mm: float = 0.6`.
+
+### 2.2 `Contractv2` & Typed Endpoint Identity
+- **Immutable Hard Invariant**: `preserve_schematic_pins: bool = True` (verified independently before and after every writeback).
+- **Typed Endpoint Reference (`TypedEndpointRef`)**:
+  ```text
+  TypedEndpointRef:
+    comp_id: str          # Stable PCB component ID
+    designator: str       # Human-readable ref (e.g. "D1")
+    pad_number: str       # Exact pad number (e.g. "1")
+    pad_id: str = ""
+    net: str              # Exact net name (e.g. "USB_DP")
+    role: "diff_pos_in" | "diff_pos_out" | "diff_neg_in" | "diff_neg_out"
+        | "decoupling_cap_pwr" | "decoupling_cap_gnd"
+        | "ic_power_pin" | "ic_gnd_pin" | "bus_master" | "bus_slave" | "generic"
+  ```
+  - Backwards-compatible resolution: when loading legacy `flow_chain: list[str]` or empty `target_pin`, the resolver deterministically maps unique matches into `endpoint_refs` and emits explicit ambiguity records (`ambiguities: list[str]`) whenever a multi-channel ESD or multi-pin power IC has >1 candidate pad.
+- **Pass 0 Urban Floorplanning Hints (`ZoneHint`)**:
+  - `hint_id`, `targets` (`pack_id` or `designator`), `preferred_zone` (`NORTH|SOUTH|EAST|WEST|CENTER|EDGE_*`), `zone_bbox`, `repel_from`, `min_separation_mm`, `flow_axis`, `rationale`.
+- **Pass 4 Level-2 Equity Waivers (`EquityWaiver`)**:
+  - `waiver_id`, `case_signature`, `target_refs`, `waived_rule` (`top_only_allow_bottom | rigid_to_elastic | relax_decoupling_mm | allow_extra_diff_via | layer_preference_override`), `parameters`, `rationale`, `issued_by`, `verified`.
+- **Jurisprudence Lexicographic Evaluation Tiers**:
+  - **Tier 0 (Constitution — non-negotiable)**: schematic pin-net invariance, zero courtyard overlap, inside board outline & outside cutouts, keepout compliance, fixed component & locked copper invariance, real copper-to-copper / pad / via clearance DRC = 0.
+  - **Tier 1 (Statute — strong constraints, waiver-auditable)**: 100% endpoint-level connectivity, `layer_policy`, `diff_pair` chain order & `max_vias`, `decoupling` distance limits (reporting geometric distance & routed length separately), `rigid` template fidelity (and 2-round same-witness `±2 mm` edge unlock), `board_edge` locks.
+  - **Tier 2 (Custom — soft quality)**: total copper length, via count, channel congestion slack, TeX optical alignment score, template displacement.
+
+### 2.3 `Feedbackv2` & Verifiable Conflict Witnesses
+```text
+ConflictWitness:
+  witness_id: str
+  signature: str          # Canonical hash(kind, sorted(object_refs), sorted(layer_ids), region_bucket)
+  kind: "channel_overflow" | "pad_escape_blocked" | "diff_pair_sweep_blocked"
+      | "diff_pair_polarity_cross" | "decoupling_detour" | "keepout_clearance"
+      | "copper_clearance" | "unconnected_endpoint" | "solver_timeout"
+  evidence_level: "HEURISTIC_CONGESTION" | "OBSERVED_GEOM_VIOLATION" | "CAPACITY_CUT_PROOF"
+  object_refs: list[str]  # Stable comp_ids / net names / pack_ids
+  layer_ids: list[int]
+  region_bbox: BBox2D
+  demand_mm: float
+  capacity_mm: float
+  overflow_mm: float
+  pose_digest: str        # Digest of involved component poses when observed
+  assumptions: list[str]  # Preconditions required for a CAPACITY_CUT_PROOF
+  blocking_comp_ids: list[str]
+  suggested_actions: list[str]
+```
+- Only `CAPACITY_CUT_PROOF` witnesses may generate permanent Benders hard exclusion cuts (`BendersCut`) in CP-SAT; `HEURISTIC_CONGESTION` or `solver_timeout` only lowers search priority or triggers local counterfactual trials.
+- Two consecutive iterations emitting the same `witness.signature` involving a `rigid` `module_group` unlocks eligible non-core edge passives within `±edge_fallback_tolerance_mm` (default `2.0 mm`) relative to the original template.
+- `Feedbackv2` also carries `channel_loads: list[ChannelEdgeLoad]`, `relocation_quotes: list[RelocationQuote]`, `connected_endpoints: int`, `total_endpoints: int`, `unconnected_endpoints: list[str]`, and dual decoupling stats (`geom_dist_mm` vs `routed_len_mm`).
+
+### 2.4 `SPIv2` Capability Negotiation (`describe()`)
+Both Python engines and subprocess/Rust engines expose `describe() -> EngineCapabilities`:
+- `engine_name`, `engine_version`, `protocol_version="2.0"`, `role`
+- Feature flags: `supports_polygon_regions`, `supports_typed_endpoints`, `supports_rigid_rotation`, `supports_benders_cuts`, `supports_coupled_diff_pair`, `supports_4layer_plane_fanout`, `supports_local_window`, `supports_witness_levels: list[str]`.
+- The orchestrator validates required board/contract capabilities against `describe()` BEFORE running so hard constraints can never be silently ignored by an older plugin.
+
+---
+
+## 3. Independent Geometry DRC & Endpoint Connectivity Auditor (`coopt_v2.eval`)
+
+Engine-independent verification using `Shapely` (`STRtree`):
+1. **Pin-Net Invariance**: verifies exact `(designator, pad_number) -> net` identity against input board.
+2. **Placement Geometry**: exact polygon containment inside `board_outline`, zero intersection with `cutout` / `COMPONENT` keepouts, zero same-side courtyard overlap, `fixed` pose invariance, `layer_policy` check, `rigid` template drift check.
+3. **Copper Geometry DRC**:
+   - Every track segment expanded by `width_mm / 2` and every via by `diameter_mm / 2` checked against `board_outline`, `cutout`, `TRACK`/`VIA`/`COPPER` keepouts, and all different-net pads/tracks/vias with clearance threshold (`net_class.clearance_mm` or board default).
+4. **Endpoint-Level Copper Connectivity**:
+   - Builds per-net physical connectivity graph (pads + tracks on same copper layer + vias connecting copper layers).
+   - Reports exact connected/unconnected endpoints (catching e.g. a shared SPI net missing 1 of 4 IMU chips!).
+5. **Dual Decoupling Report**:
+   - Reports both `pad_geom_dist_mm` and `routed_path_len_mm` per decoupling pair, without silently collapsing them.
+
+---
+
+## 4. Planned Trunk Migration Delta (Summary)
+
+When `CoOpt-v2` is validated across `BoardA/B/C`, the main `cpco` repository only needs 4 backwards-compatible protocol upgrades:
+1. Add `geometry_regions[]` + `courtyard_polygon_mm` + `active_copper_layers` to `cpco.ir.BoardIR`;
+2. Add `endpoint_refs` + `zone_hints` + `equity_waivers` to `cpco.ir.ConstraintContract`;
+3. Add `witnesses[]` + `channel_loads` + `relocation_quotes` + endpoint-level stats to `cpco.spi.RoutingFeedback` and `previous_placement`/`benders_cuts` to `PlacementRequest`;
+4. Add `describe()` capability negotiation to `PlacementEngine` / `RoutingEngine` SPI and wire `coopt-router-rs` + `CoOpt-v2` via existing Python & JSON CLI plugin hooks.

@@ -1,0 +1,137 @@
+"""Typed placement and routing constraints."""
+
+from enum import IntEnum
+from typing import Any, Literal
+
+from pydantic import Field
+
+from .board import BBox2D, ProtocolModel, Side
+
+EndpointRole = Literal[
+    "diff_pos_in", "diff_pos_out", "diff_neg_in", "diff_neg_out", "decoupling_cap_pwr",
+    "decoupling_cap_gnd", "ic_power_pin", "ic_gnd_pin", "bus_master", "bus_slave", "generic",
+]
+
+
+class TypedEndpointRef(ProtocolModel):
+    comp_id: str
+    designator: str
+    pad_number: str
+    pad_id: str = ""
+    net: str
+    role: EndpointRole = "generic"
+
+
+class DiffPairStageRef(ProtocolModel):
+    comp_id: str
+    designator: str
+    endpoint_refs: list[TypedEndpointRef] = Field(default_factory=list)
+
+
+class ModuleGroupV2(ProtocolModel):
+    pack_id: str
+    members: list[str]
+    mode: Literal["rigid", "elastic"] = "rigid"
+    template_offsets_mm: dict[str, tuple[float, float, float]] = Field(default_factory=dict)
+    anchor_ref: str = ""
+    allow_rotation: bool = True
+    allow_edge_fallback_elastic: bool = True
+    edge_fallback_tolerance_mm: float = Field(default=2.0, ge=0)
+    core_locked_members: list[str] = Field(default_factory=list)
+
+
+class DiffPairV2Constraint(ProtocolModel):
+    name: str
+    positive_net: str
+    negative_net: str
+    flow_chain: list[str] = Field(default_factory=list)
+    stages: list[DiffPairStageRef] = Field(default_factory=list)
+    endpoint_refs: list[TypedEndpointRef] = Field(default_factory=list)
+    width_mm: float = Field(default=0.15, gt=0)
+    gap_mm: float = Field(default=0.15, ge=0)
+    max_vias: int = Field(default=2, ge=0)
+
+
+class DecouplingV2Constraint(ProtocolModel):
+    cap_ref: str = ""
+    target_ic: str = ""
+    target_pin: str = ""
+    power_net: str = ""
+    max_dist_mm: float = Field(default=2.5, gt=0)
+    max_routed_len_mm: float | None = Field(default=None, gt=0)
+    cap_endpoint: TypedEndpointRef | None = None
+    target_endpoint: TypedEndpointRef | None = None
+
+
+class LayerPolicyV2(ProtocolModel):
+    policy: Literal["top_only", "prefer_top", "both"] = "prefer_top"
+    bottom_penalty: float = Field(default=50, ge=0)
+    locked_layers: dict[str, Side] = Field(default_factory=dict)
+
+
+class SpatialLockV2(ProtocolModel):
+    comp_ref: str
+    lock_type: Literal["fixed", "board_edge", "forbid_zone"]
+    edge: Literal["LEFT", "RIGHT", "TOP", "BOTTOM", "ANY"] | None = None
+    zone_bbox: BBox2D | None = None
+    edge_tolerance_mm: float = Field(default=0.02, ge=0)
+
+
+class NetClassV2(ProtocolModel):
+    name: str
+    nets: list[str]
+    width_mm: float = Field(gt=0)
+    clearance_mm: float = Field(ge=0)
+    via_drill_mm: float = Field(default=0.3, gt=0)
+    via_diameter_mm: float = Field(default=0.6, gt=0)
+
+
+class ZoneHint(ProtocolModel):
+    hint_id: str
+    targets: list[str]
+    preferred_zone: Literal[
+        "NORTH", "SOUTH", "EAST", "WEST", "CENTER", "EDGE_NORTH", "EDGE_SOUTH", "EDGE_EAST",
+        "EDGE_WEST", "EDGE_TOP", "EDGE_BOTTOM", "EDGE_LEFT", "EDGE_RIGHT",
+    ] | None = None
+    zone_bbox: BBox2D | None = None
+    repel_from: list[str] = Field(default_factory=list)
+    min_separation_mm: float = Field(default=0, ge=0)
+    flow_axis: str = ""
+    rationale: str = ""
+
+
+class EquityWaiver(ProtocolModel):
+    waiver_id: str
+    case_signature: str
+    target_refs: list[str]
+    waived_rule: Literal[
+        "top_only_allow_bottom", "rigid_to_elastic", "relax_decoupling_mm", "allow_extra_diff_via",
+        "layer_preference_override",
+    ]
+    parameters: dict[str, Any] = Field(default_factory=dict)
+    rationale: str = ""
+    issued_by: str = ""
+    verified: bool = False
+
+
+class ConstraintTier(IntEnum):
+    CONSTITUTION = 0
+    STATUTE = 1
+    CUSTOM = 2
+
+
+class Contractv2(ProtocolModel):
+    schema_version: Literal["2.0"] = "2.0"
+    name: str = "default"
+    preserve_schematic_pins: Literal[True] = Field(default=True, frozen=True)
+    module_groups: list[ModuleGroupV2] = Field(default_factory=list)
+    diff_pairs: list[DiffPairV2Constraint] = Field(default_factory=list)
+    decoupling: list[DecouplingV2Constraint] = Field(default_factory=list)
+    layer_policy: LayerPolicyV2 = Field(default_factory=LayerPolicyV2)
+    spatial_locks: list[SpatialLockV2] = Field(default_factory=list)
+    net_classes: list[NetClassV2] = Field(default_factory=list)
+    endpoint_refs: list[TypedEndpointRef] = Field(default_factory=list)
+    zone_hints: list[ZoneHint] = Field(default_factory=list)
+    equity_waivers: list[EquityWaiver] = Field(default_factory=list)
+    ambiguities: list[str] = Field(default_factory=list)
+    notes: list[str] = Field(default_factory=list)

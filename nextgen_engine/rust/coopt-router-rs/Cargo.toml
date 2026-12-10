@@ -1,0 +1,7 @@
+[package]
+name = "coopt-router-rs"
+version = "0.1.0"
+edition = "2021"
+description = "CoOpt-v2 routing engine capability endpoint"
+
+[dependencies]

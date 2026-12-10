@@ -1,0 +1,86 @@
+"""Inspect and audit an EasyEDA board from the command line."""
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+from .adapters import load_board_v2, resolve_contract_v2
+from .eval import audit_board_v2
+
+
+def _inspect(board, contract, ambiguities):
+    print(f"{board.project_name} | copper layers {', '.join(map(str, board.active_copper_layers))}")
+    print(f"{len(board.components)} components, {len(board.tracks)} tracks, {len(board.vias)} vias")
+    if board.plane_layer_nets:
+        print("Plane nets " + ", ".join(f"L{layer}={net}" for layer, net in sorted(board.plane_layer_nets.items())))
+    for region in board.geometry_regions:
+        precision = "exact" if region.exact else f"curve tolerance {region.approximation_tol_mm:g} mm"
+        layers = ",".join(map(str, region.layer_ids)) or "all"
+        print(f"  {region.kind} {region.region_id} | layers {layers} | {len(region.outer_ring_mm) - 1} vertices, "
+              f"{len(region.holes_mm)} holes | {precision}")
+    print(f"{len(contract.endpoint_refs)} resolved endpoints")
+    for endpoint in contract.endpoint_refs:
+        print(f"  {endpoint.designator}.{endpoint.pad_number} [{endpoint.pad_id}] {endpoint.net} {endpoint.role}")
+    print(f"{len(ambiguities)} endpoint resolution diagnostics")
+    for warning in ambiguities:
+        print(f"  {warning}")
+
+
+def _summary(report):
+    print(report.project_name)
+    print(f"Tier 0  pin-net invariant {'yes' if report.pin_net_invariant else 'no'} | "
+          f"overlap {len(report.overlap_pairs)} | components outside {len(report.out_of_board_comps)} | "
+          f"component keepout {len(report.component_keepout_violations)} | "
+          f"copper keepout {len(report.copper_keepout_violations)} | "
+          f"copper clearance {len(report.copper_clearance_violations)} | "
+          f"copper outside {len(report.copper_out_of_board_violations)} | inactive copper {len(report.invalid_copper_layers)} | "
+          f"fixed {len(report.fixed_comp_violations)} | locked copper {len(report.locked_copper_violations)}")
+    print(f"Tier 1  endpoints {report.connected_endpoints}/{report.total_endpoints} "
+          f"({report.endpoint_connectivity_ratio:.2%}) | nets fully routed {report.net_routed_ratio:.2%} | "
+          f"layer {len(report.layer_policy_violations)} | edge {len(report.board_edge_violations)} | "
+          f"rigid {len(report.rigid_drift_violations)} | "
+          f"decoupling geometry {sum(item.geom_pass for item in report.decoupling_reports)}/{len(report.decoupling_reports)} | "
+          f"decoupling routed {sum(item.routed_pass for item in report.decoupling_reports)}/{len(report.decoupling_reports)} | "
+          f"diff pairs {len(report.diff_pair_reports)} | endpoint diagnostics {len(report.ambiguities)}")
+    print(f"Tier 2  track length {report.total_track_length_mm:.3f} mm | vias {report.via_count} | "
+          f"bottom components {report.bottom_component_count} | template mean drift {report.template_mean_drift_mm:.6f} mm")
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(prog="coopt-v2", description="Inspect and audit EasyEDA Pro PCB geometry")
+    commands = parser.add_subparsers(dest="command", required=True)
+    for name, help_text in (("inspect-v2", "inspect the board and resolved constraints"),
+                            ("audit", "audit existing placement and routing")):
+        command = commands.add_parser(name, help=help_text)
+        command.add_argument("project", type=Path, help=".eprj3 project or .epcb2 PCB")
+        command.add_argument("--json", action="store_true", help="print the complete report as JSON")
+        if name == "audit":
+            command.add_argument("--contract", type=Path, help="use a legacy or v2 JSON constraint contract")
+    args = parser.parse_args(argv)
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
+    try:
+        board = load_board_v2(args.project)
+        path = getattr(args, "contract", None)
+        raw = json.loads(path.read_text(encoding="utf-8-sig")) if path else None
+        contract, ambiguities = resolve_contract_v2(board, raw)
+        if args.command == "inspect-v2":
+            if args.json:
+                print(json.dumps(dict(board=board.model_dump(mode="json"), contract=contract.model_dump(mode="json"),
+                                      ambiguities=ambiguities), ensure_ascii=False, indent=2))
+            else:
+                _inspect(board, contract, ambiguities)
+        else:
+            report = audit_board_v2(board, contract=contract)
+            if args.json:
+                print(report.model_dump_json(indent=2))
+            else:
+                _summary(report)
+    except (OSError, ValueError) as exc:
+        parser.error(str(exc))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
