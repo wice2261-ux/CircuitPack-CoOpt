@@ -1,5 +1,7 @@
 """Geometric transforms shared by the adapter and independent auditor."""
 
+import hashlib
+import json
 import math
 
 from shapely import affinity
@@ -61,3 +63,11 @@ def courtyard_world(comp: ComponentV2, pose: ComponentPoseV2):
 def pad_center_world(pad: PadV2, pose: ComponentPoseV2) -> Point:
     return footprint_to_world(Point(pad.rel_x_mm + pad.copper_offset_x_mm,
                                     pad.rel_y_mm + pad.copper_offset_y_mm), pose)
+
+
+def pose_digest(poses, refs=None) -> str:
+    values = poses.values() if isinstance(poses, dict) else poses
+    selected = None if refs is None else set(refs)
+    rows = sorted((p.comp_id, round(p.x_mm, 6), round(p.y_mm, 6), round(p.angle_deg % 360, 6), p.layer)
+                  for p in values if selected is None or p.comp_id in selected or p.designator in selected)
+    return hashlib.sha256(json.dumps(rows, ensure_ascii=False).encode("utf-8")).hexdigest()

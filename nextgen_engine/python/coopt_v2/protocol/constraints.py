@@ -75,6 +75,7 @@ class SpatialLockV2(ProtocolModel):
     edge: Literal["LEFT", "RIGHT", "TOP", "BOTTOM", "ANY"] | None = None
     zone_bbox: BBox2D | None = None
     edge_tolerance_mm: float = Field(default=0.02, ge=0)
+    allow_courtyard_overhang: bool = False
 
 
 class NetClassV2(ProtocolModel):

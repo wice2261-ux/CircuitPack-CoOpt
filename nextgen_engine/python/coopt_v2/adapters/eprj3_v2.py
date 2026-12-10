@@ -436,7 +436,8 @@ def _apply_routes(stream, index, records, board, routing, replace_unlocked, move
         ]
 
 
-def writeback_v2(pcb_path, placement: PlacementPlanV2, routing: RoutingResultV2, output_path, *, replace_unlocked=True):
+def writeback_v2(pcb_path, placement: PlacementPlanV2, routing: RoutingResultV2, output_path, *,
+                 replace_unlocked=True, clear_unlocked_fills=False):
     """Apply poses and copper atomically after checking the serialized pin-net identity."""
     pcb_path, output_path = Path(pcb_path), Path(output_path)
     if pcb_path.suffix.lower() != ".epcb2":
@@ -461,6 +462,22 @@ def writeback_v2(pcb_path, placement: PlacementPlanV2, routing: RoutingResultV2,
             moved_components.add(comp.id)
     apply_placement_to_epcb2(stream, PlacementPlan.model_validate(placement.model_dump()))
     _apply_routes(stream, index, records, board, routing, replace_unlocked, moved_components)
+    if clear_unlocked_fills:
+        unlocked_pours = {r.id for r in records if r.kind == "POUR" and not r.payload.get("locked")}
+        unlocked_fills = {region.region_id for region in board.geometry_regions
+                          if region.kind == "copper_zone" and region.is_filled and not region.locked}
+        remove = set()
+        for record in records:
+            if record.kind == "POURED":
+                key = record.keyed_id
+                target = record.payload.get("targetId") or (str(key[1]) if len(key) > 1 else "")
+                if target in unlocked_pours:
+                    remove.add(id(record))
+            elif record.kind in {"FILL", "REGION", "TEARDROP"} and (
+                record.id in unlocked_fills or f"{record.id}:1" in unlocked_fills
+            ):
+                remove.add(id(record))
+        stream.records[:] = [record for record in stream.records if id(record) not in remove]
     written = RecordStream.parse(stream.to_bytes().decode("utf-8"))
     _, actual = _pcb_records(written)
     if _pin_map(written, actual) != baseline:

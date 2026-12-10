@@ -121,3 +121,23 @@ When `CoOpt-v2` is validated across `BoardA/B/C`, the main `cpco` repository onl
 2. Add `endpoint_refs` + `zone_hints` + `equity_waivers` to `cpco.ir.ConstraintContract`;
 3. Add `witnesses[]` + `channel_loads` + `relocation_quotes` + endpoint-level stats to `cpco.spi.RoutingFeedback` and `previous_placement`/`benders_cuts` to `PlacementRequest`;
 4. Add `describe()` capability negotiation to `PlacementEngine` / `RoutingEngine` SPI and wire `coopt-router-rs` + `CoOpt-v2` via existing Python & JSON CLI plugin hooks.
+
+## 5. Phase 2 Vertical Slice
+
+`RoutingRequestV2.target_nets` limits routing to named nets. Each net represented in
+`target_endpoints` uses those exact pads as its targets. Other copper still participates in
+geometric clearance checks. With `previous_routing`, nets outside the target set retain
+their copper. `local_window` bounds a counterfactual reroute. Layer hints and priced
+channel regions guide the reference router.
+
+`coopt-v2 slice-benchmark PROJECT --perturbed --out-dir DIR --validate` compares
+the starting placement, the HPWL translation baseline, and the counterfactual loop on
+BoardC. All arms start from the same board with unlocked saved traces, vias, and filled
+copper cleared. The slice covers the USB chain, all three SPI nets, and nine exact power
+decoupling pairs. The USB connector retains its original fixed board-edge pose and its
+mechanical courtyard overhang. Copper remains subject to the board outline.
+
+The output includes `comparison.json`, the three independent audit reports,
+`winner.epcb2`, and the format validator report when requested. The independent
+auditor checks placement and copper across the board and reports connectivity in
+the declared endpoint scope.

@@ -11,8 +11,8 @@ from typing import Literal
 from pydantic import Field, ValidationError, field_validator
 
 from .board import BBox2D, BoardIRv2, ComponentV2, ProtocolModel, Side
-from .constraints import Contractv2
-from .feedback import BendersCut, EvidenceLevel, Feedbackv2, RoutingOutputV2, RoutingResultV2
+from .constraints import Contractv2, TypedEndpointRef
+from .feedback import BendersCut, ChannelEdgeLoad, EvidenceLevel, Feedbackv2, RoutingOutputV2, RoutingResultV2
 
 
 class EngineCapabilities(ProtocolModel):
@@ -72,6 +72,8 @@ class PlacementRequestV2(ProtocolModel):
     feedback: Feedbackv2 | None = None
     benders_cuts: list[BendersCut] = Field(default_factory=list)
     local_window: BBox2D | None = None
+    target_nets: list[str] | None = None
+    target_endpoints: list[TypedEndpointRef] = Field(default_factory=list)
 
 
 class RoutingRequestV2(ProtocolModel):
@@ -81,6 +83,13 @@ class RoutingRequestV2(ProtocolModel):
     iteration: int = 0
     previous_routing: RoutingResultV2 | None = None
     local_window: BBox2D | None = None
+    target_nets: list[str] | None = None
+    target_endpoints: list[TypedEndpointRef] = Field(default_factory=list)
+    layer_hints: dict[str, int] = Field(default_factory=dict)
+    channel_loads: list[ChannelEdgeLoad] = Field(default_factory=list)
+    channel_prices: dict[str, float] = Field(default_factory=dict)
+    channel_regions: dict[str, BBox2D] = Field(default_factory=dict)
+    time_budget_s: float | None = Field(default=None, gt=0)
 
 
 class PlacementEngineV2(ABC):

@@ -2,7 +2,7 @@
 
 from collections import Counter, defaultdict
 from itertools import pairwise
-from math import cos, dist, radians, sin
+from math import cos, dist, fsum, radians, sin
 from statistics import mean
 
 from pydantic import Field
@@ -112,7 +112,7 @@ def _outline(board):
     return (unary_union(outlines) if outlines else None), unary_union(cutouts)
 
 
-def _placement_checks(board, baseline, poses, contract, outline, cutouts, report):
+def _placement_checks(board, baseline, poses, contract, outline, cutouts, report, rigid_edge_unlocks=()):
     by_id = {c.id: c for c in board.components}
     refs = {c.designator: c.id for c in board.components} | {c.id: c.id for c in board.components}
     originals = {c.id: ComponentPoseV2.from_component(c) for c in baseline.components}
@@ -121,6 +121,7 @@ def _placement_checks(board, baseline, poses, contract, outline, cutouts, report
     keepouts = [(r, r.polygon) for r in board.geometry_regions if r.kind == "keepout"]
     buffered_outline = outline.buffer(GEOMETRY_EPS_MM) if outline is not None else None
     fixed = {c.id for c in baseline.components if c.locked} | {c.id for c in board.components if c.locked}
+    original_overhang = set()
     locked_layers = {refs.get(ref, ref): side for ref, side in contract.layer_policy.locked_layers.items()}
     for lock in contract.spatial_locks:
         ref = refs.get(lock.comp_ref)
@@ -131,6 +132,9 @@ def _placement_checks(board, baseline, poses, contract, outline, cutouts, report
                 report.board_edge_violations.append(lock.comp_ref)
                 continue
             initial = courtyard_world(by_id[ref], originals.get(ref, fallback[ref]))
+            if lock.allow_courtyard_overhang:
+                fixed.add(ref)
+                original_overhang.add(ref)
             old_distance = _edge_distances(initial.bounds, outline.bounds)
             edge = lock.edge if lock.edge in old_distance else min(old_distance, key=lambda e: abs(old_distance[e]))
             current = _edge_distances(courtyards[ref].bounds, outline.bounds)
@@ -150,7 +154,8 @@ def _placement_checks(board, baseline, poses, contract, outline, cutouts, report
             report.fixed_comp_violations.append(ref)
     for ref, shape in courtyards.items():
         side = poses[ref].layer
-        if (buffered_outline is not None and not buffered_outline.covers(shape)) or shape.intersects(cutouts):
+        if (ref not in original_overhang and buffered_outline is not None and not buffered_outline.covers(shape)
+                or shape.intersects(cutouts)):
             report.out_of_board_comps.append(ref)
         if (side == "BOTTOM" and contract.layer_policy.policy == "top_only") or (
             ref in locked_layers and locked_layers[ref] != side
@@ -172,7 +177,7 @@ def _placement_checks(board, baseline, poses, contract, outline, cutouts, report
                                     if i < j and shapes[i].intersection(shapes[j]).area >= _OVERLAP_AREA_MM2)
     report.overlap_pairs.sort()
     _check_templates(contract, refs, originals | {k: v for k, v in fallback.items() if k not in originals},
-                     poses, report)
+                     poses, report, set(rigid_edge_unlocks))
 
 
 def _edge_distances(bounds, outline):
@@ -180,7 +185,7 @@ def _edge_distances(bounds, outline):
                 RIGHT=outline[2] - bounds[2], TOP=outline[3] - bounds[3])
 
 
-def _check_templates(contract, refs, originals, poses, report):
+def _check_templates(contract, refs, originals, poses, report, rigid_edge_unlocks):
     drift_values = []
     for group in contract.module_groups:
         offsets = group.template_offsets_mm
@@ -197,6 +202,7 @@ def _check_templates(contract, refs, originals, poses, report):
         delta = _angle_delta(pose.angle_deg, reference.angle_deg)
         rotation = radians(delta if group.allow_rotation else 0)
         c, s = cos(rotation), sin(rotation)
+        protected = {ref_id, *(refs.get(ref, ref) for ref in group.core_locked_members)}
         for ref, (dx, dy, da) in offsets.items():
             if ref not in refs:
                 if group.mode == "rigid":
@@ -208,7 +214,11 @@ def _check_templates(contract, refs, originals, poses, report):
             drift_mm = dist(_pose_xy(member), expected_xy)
             drift_deg = abs(_angle_delta(member.angle_deg, expected_angle))
             drift_values.append(drift_mm)
-            if group.mode == "rigid" and (drift_mm > _RIGID_TRANSLATION_TOL_MM or drift_deg > _RIGID_ANGLE_TOL_DEG
+            tolerance = _RIGID_TRANSLATION_TOL_MM
+            if (group.allow_edge_fallback_elastic and member.comp_id in rigid_edge_unlocks
+                    and member.comp_id not in protected and member.designator.startswith(("C", "R", "L", "FB"))):
+                tolerance = group.edge_fallback_tolerance_mm + _RIGID_TRANSLATION_TOL_MM
+            if group.mode == "rigid" and (drift_mm > tolerance or drift_deg > _RIGID_ANGLE_TOL_DEG
                                           or member.layer != originals[refs[ref]].layer):
                 report.rigid_drift_violations.append(dict(pack_id=group.pack_id, comp_id=member.comp_id,
                                                          drift_mm=drift_mm, drift_deg=drift_deg))
@@ -270,9 +280,10 @@ def _copper_checks(board, contract, copper, outline, cutouts, report):
     return CopperGraph(copper, sorted(contacts))
 
 
-def _connectivity_checks(graph, routing, contract, report):
-    connected, unrouted_nets, multi_nets = graph.connectivity()
-    names = {key: graph.copper[indices[0]].ref for key, indices in graph.endpoints.items()}
+def _connectivity_checks(graph, routing, contract, report, target_nets, target_endpoints):
+    connected, unrouted_nets, multi_nets = graph.connectivity(target_nets, target_endpoints)
+    names = {key: graph.copper[graph.endpoints[key][0]].ref
+             for key in graph.selected_endpoints(target_nets, target_endpoints)}
     report.connected_endpoints = len(connected)
     report.total_endpoints = len(names)
     report.endpoint_connectivity_ratio = len(connected) / len(names) if names else 1.0
@@ -280,6 +291,8 @@ def _connectivity_checks(graph, routing, contract, report):
     report.unrouted_nets = unrouted_nets
     report.net_routed_ratio = (multi_nets - len(unrouted_nets)) / multi_nets if multi_nets else 1.0
     for pair in contract.decoupling:
+        if target_nets is not None and pair.power_net not in target_nets:
+            continue
         cap, target = pair.cap_endpoint, pair.target_endpoint
         a = graph.endpoint_indices(cap) if cap else []
         b = graph.endpoint_indices(target) if target else []
@@ -298,6 +311,8 @@ def _connectivity_checks(graph, routing, contract, report):
         ))
     for pair in contract.diff_pairs:
         nets = (pair.positive_net, pair.negative_net)
+        if target_nets is not None and not set(nets).intersection(target_nets):
+            continue
         counts = {net: sum(via.net == net for via in routing.vias) for net in nets}
         distribution = Counter(track.layer_id for track in routing.tracks if track.net in nets)
         relevant = {endpoint for endpoint in names if endpoint[-1] in nets}
@@ -321,6 +336,15 @@ def _diff_pair_chain(pair, graph):
         and all(ref in (stage.comp_id, stage.designator) for ref, stage in zip(pair.flow_chain, pair.stages))
     )
     crossings = []
+    for index, stage in enumerate(pair.stages[1:-1], start=1):
+        outside = [endpoint for j, other in enumerate(pair.stages) if j != index
+                   for endpoint in other.endpoint_refs]
+        for polarity in ("pos", "neg"):
+            incoming = [e for e in stage.endpoint_refs if e.role == f"diff_{polarity}_in"]
+            outgoing = [e for e in stage.endpoint_refs if e.role == f"diff_{polarity}_out"]
+            if (len(incoming) != 1 or len(outgoing) != 1
+                    or graph.routed_distance(incoming[0], outgoing[0], avoid=outside) is None):
+                passes = False
     for index, (stage, next_stage) in enumerate(pairwise(pair.stages)):
         other_endpoints = [endpoint for j, other in enumerate(pair.stages) if j not in (index, index + 1)
                            for endpoint in other.endpoint_refs]
@@ -346,6 +370,7 @@ def _diff_pair_chain(pair, graph):
 def audit_board_v2(
     board: BoardIRv2, placement: PlacementPlanV2 | None = None, routing: RoutingResultV2 | None = None,
     contract: Contractv2 | None = None, *, baseline_board: BoardIRv2 | None = None,
+    target_nets=None, target_endpoints=(), rigid_edge_unlocks=(),
 ) -> AuditReportV2:
     """Audit proposed or current geometry in millimeters against the baseline board."""
     baseline = baseline_board if baseline_board is not None else board
@@ -369,10 +394,10 @@ def audit_board_v2(
     report = AuditReportV2(project_name=board.project_name, pin_net_invariant=pin_net_invariant,
                            ambiguities=contract.ambiguities)
     outline, cutouts = _outline(board)
-    _placement_checks(board, baseline, poses, contract, outline, cutouts, report)
+    _placement_checks(board, baseline, poses, contract, outline, cutouts, report, rigid_edge_unlocks)
     copper = list(copper_primitives(board, poses, routing))
     graph = _copper_checks(board, contract, copper, outline, cutouts, report)
-    _connectivity_checks(graph, routing, contract, report)
+    _connectivity_checks(graph, routing, contract, report, target_nets, target_endpoints)
     locked = {item.id: item for item in (*baseline.tracks, *baseline.vias) if item.locked}
     routes = {item.id: item for item in (*routing.tracks, *routing.vias)}
     locked_regions = {r.region_id: r for r in baseline.geometry_regions if r.kind == "copper_zone" and r.locked}
@@ -381,7 +406,7 @@ def audit_board_v2(
         [ref for ref, item in locked.items() if routes.get(ref) != item]
         + [ref for ref, item in locked_regions.items() if regions.get(ref) != item]
     )
-    report.total_track_length_mm = sum(track_length_mm(track) for track in routing.tracks)
+    report.total_track_length_mm = fsum(track_length_mm(track) for track in routing.tracks)
     report.via_count = len(routing.vias)
     report.bottom_component_count = sum(pose.layer == "BOTTOM" for pose in poses.values())
     return report

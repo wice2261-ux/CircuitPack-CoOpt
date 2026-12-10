@@ -1,0 +1,361 @@
+"""Bounded counterfactual placement and routing trials."""
+
+from collections import Counter, defaultdict
+from dataclasses import dataclass, field
+from math import hypot
+from time import monotonic
+
+from shapely.ops import unary_union
+
+from .._geometry import courtyard_world, pose_digest
+from ..eval import AuditReportV2, audit_board_v2
+from ..planner.channel_graph import build_channel_graph, price_channel_congestion
+from ..planner.placement import (
+    PlacementScorer, PortChannelPlacerV2, component_refs, fixed_components, movable_blocks,
+    pose_map, rotate_component, translate,
+)
+from ..planner.topology import assign_layer_hints, rotate_rigid_group
+from ..protocol import (
+    BBox2D, BendersCut, ConflictWitness, PlacementPlanV2, PlacementRequestV2, RoutingOutputV2,
+    RoutingRequestV2, assert_capabilities_compatible,
+)
+from ..protocol.feedback import DecouplingFeedback
+
+
+@dataclass
+class Trial:
+    action: str
+    placement: PlacementPlanV2
+    nets: set[str] = field(default_factory=set)
+    unlocks: frozenset[str] = frozenset()
+
+
+@dataclass
+class CoOptResult:
+    placement: PlacementPlanV2
+    routing: RoutingOutputV2
+    audit: AuditReportV2
+    trials: list[dict] = field(default_factory=list)
+    benders_cuts: list[BendersCut] = field(default_factory=list)
+    rigid_edge_unlocks: frozenset[str] = frozenset()
+
+
+def accepts_trial(best: AuditReportV2, trial: AuditReportV2) -> bool:
+    if trial.lexicographic_key() >= best.lexicographic_key() or not trial.pin_net_invariant:
+        return False
+    if trial.lexicographic_key()[0] > best.lexicographic_key()[0]:
+        return False
+    for name in ("component_keepout_violations", "copper_keepout_violations", "copper_clearance_violations",
+                 "copper_out_of_board_violations", "locked_copper_violations", "fixed_comp_violations"):
+        if len(getattr(trial, name)) > len(getattr(best, name)):
+            return False
+    for old, new in zip(best.decoupling_reports, trial.decoupling_reports, strict=True):
+        if (old.geom_pass and not new.geom_pass) or (old.routed_pass and not new.routed_pass):
+            return False
+    for old, new in zip(best.diff_pair_reports, trial.diff_pair_reports, strict=True):
+        if (old.via_pass and not new.via_pass or old.flow_chain_pass and not new.flow_chain_pass
+                or len(new.polarity_crossings) > len(old.polarity_crossings)):
+            return False
+    return True
+
+
+def _witness_components(board, contract, witness):
+    components = component_refs(board)
+    refs = set(witness.object_refs) | set(witness.blocking_comp_ids)
+    affected = {components[ref] for ref in refs if ref in components}
+    if any(pair.name in refs for pair in contract.diff_pairs):
+        affected.update(stage.comp_id for pair in contract.diff_pairs if pair.name in refs for stage in pair.stages)
+    affected.update(c.id for c in board.components if any(p.net and p.net in refs for p in c.pads))
+    return affected
+
+
+def eligible_edge_passives(board, contract, witness, consecutive):
+    if consecutive < 2:
+        return set()
+    refs = component_refs(board)
+    components = {c.id: c for c in board.components}
+    fixed = fixed_components(board, contract)
+    implicated = _witness_components(board, contract, witness)
+    original_poses = pose_map(board, None)
+    candidates = set()
+    for group in contract.module_groups:
+        members = {refs[ref] for ref in group.members if ref in refs}
+        if (group.mode != "rigid" or not group.allow_edge_fallback_elastic
+                or not (group.pack_id in witness.object_refs or implicated & members)):
+            continue
+        anchor = group.anchor_ref or next((ref for ref, offset in sorted(group.template_offsets_mm.items())
+                                           if offset == (0, 0, 0)), "")
+        protected = fixed | {refs.get(ref) for ref in (anchor, *group.core_locked_members)}
+        shapes = {ref: courtyard_world(components[ref], original_poses[ref]) for ref in members}
+        border = unary_union(list(shapes.values())).convex_hull.boundary
+        candidates.update(ref for ref in members - protected
+                          if components[ref].designator.startswith(("C", "R", "L", "FB"))
+                          and (ref in group.template_offsets_mm
+                               or components[ref].designator in group.template_offsets_mm)
+                          and shapes[ref].distance(border) < 1e-7)
+    return candidates
+
+
+def _route_request(board, contract, placement, target_nets, target_endpoints, *,
+                   previous=None, window=None, branch=False, iteration=0, time_budget_s=None):
+    hints = assign_layer_hints(board, placement, contract, target_nets, target_endpoints=target_endpoints)
+    layers = [layer for layer in board.active_copper_layers if layer not in board.plane_layer_nets]
+    if branch and len(layers) > 1:
+        hints = {net: layers[(layers.index(layer) + 1) % len(layers)] if layer in layers else layers[0]
+                 for net, layer in hints.items()}
+    graph = build_channel_graph(board, placement, contract, target_nets, hints, target_endpoints=target_endpoints)
+    pricing = price_channel_congestion(graph, eta=2.0 if branch else 1.0)
+    prices = {edge_id: price for edge_id, price in pricing.prices.items() if price}
+    regions = {edge_id: BBox2D.from_bounds(graph.edges[edge_id].geometry.buffer(0.25).bounds) for edge_id in prices}
+    loads = [load.model_copy(update={"price": prices.get(load.edge_id, 0)}) for load in pricing.loads]
+    return RoutingRequestV2(
+        board=board, contract=contract, placement=placement, iteration=iteration, previous_routing=previous,
+        local_window=window, target_nets=target_nets, target_endpoints=target_endpoints, layer_hints=hints,
+        channel_loads=loads, channel_prices=prices, channel_regions=regions, time_budget_s=time_budget_s,
+    ), pricing.witnesses
+
+
+def route_and_audit(router, board, contract, placement, target_nets=None, target_endpoints=(),
+                    *, affected_nets=None, previous=None, window=None, branch=False, iteration=0,
+                    time_budget_s=None, unlocks=()):
+    started = monotonic()
+    request, witnesses = _route_request(
+        board, contract, placement, affected_nets if affected_nets is not None else target_nets, list(target_endpoints),
+        previous=previous, window=window, branch=branch, iteration=iteration, time_budget_s=time_budget_s,
+    )
+    if time_budget_s is not None:
+        request.time_budget_s = max(0.001, time_budget_s - (monotonic() - started))
+    output = router.route(request)
+    feedback = output.feedback
+    existing = {w.signature for w in feedback.witnesses}
+    feedback.witnesses.extend(w for w in witnesses if w.signature not in existing)
+    audit = audit_board_v2(board, placement, output.result, contract, target_nets=target_nets,
+                           target_endpoints=target_endpoints, rigid_edge_unlocks=unlocks)
+    feedback.connected_endpoints = audit.connected_endpoints
+    feedback.total_endpoints = audit.total_endpoints
+    feedback.unconnected_endpoints = audit.unconnected_endpoints
+    feedback.unrouted_nets = audit.unrouted_nets
+    feedback.routed_ratio = audit.net_routed_ratio
+    feedback.converged = audit.lexicographic_key()[:2] == (0, 0)
+    feedback.decoupling_stats = [DecouplingFeedback(
+        cap_ref=item.cap_ref, target=f"{item.target_ic}.{item.target_pin}", geom_dist_mm=item.pad_geom_dist_mm,
+        routed_len_mm=item.routed_path_len_mm,
+    ) for item in audit.decoupling_reports]
+    if affected_nets is not None and audit.unconnected_endpoints:
+        # A local router reports on its own request. Retain evidence for frozen nets too.
+        missing = set(audit.unconnected_endpoints)
+        frozen = defaultdict(set)
+        for comp in board.components:
+            counts = Counter(pad.pad_number for pad in comp.pads)
+            for pad in comp.pads:
+                label = f"{comp.designator}.{pad.pad_number}"
+                if counts[pad.pad_number] > 1:
+                    label += f"/{pad.pad_id}"
+                if label in missing and pad.net not in affected_nets:
+                    frozen[pad.net].add(comp.id)
+        poses = pose_map(board, placement)
+        for net, refs in sorted(frozen.items()):
+            xs, ys = zip(*((poses[ref].x_mm, poses[ref].y_mm) for ref in refs))
+            feedback.witnesses.append(ConflictWitness(
+                witness_id=f"frozen-endpoints:{net}", kind="unconnected_endpoint",
+                evidence_level="HEURISTIC_CONGESTION", object_refs=[net, *sorted(refs)],
+                region_bbox=BBox2D.from_bounds((min(xs), min(ys), max(xs), max(ys))),
+                pose_digest=pose_digest(poses, refs), suggested_actions=["reroute_branch"],
+            ))
+    return output, audit
+
+
+class CounterfactualOrchestratorV2:
+    def __init__(self, router, placer=None, *, rounds=3, candidate_limit=6):
+        self.router = router
+        self.placer = placer or PortChannelPlacerV2()
+        self.rounds = rounds
+        self.candidate_limit = min(max(1, candidate_limit), 6)
+
+    def run(self, board, contract, initial_placement=None, *, target_nets=None, target_endpoints=(),
+            time_budget_s=90.0, initial_routing=None, initial_audit=None):
+        for engine, role in ((self.placer, "placement"), (self.router, "routing")):
+            capabilities = engine.describe()
+            assert_capabilities_compatible(capabilities, board, contract)
+            if capabilities.role not in (role, "both"):
+                raise ValueError(f"{capabilities.engine_name} does not provide {role}")
+            if role == "routing" and not capabilities.supports_local_window:
+                raise ValueError(f"{capabilities.engine_name} lacks local routing windows")
+        started = monotonic()
+        initial = initial_placement or PlacementPlanV2.from_board(board)
+        if initial_routing is None or initial_audit is None:
+            initial_routing, initial_audit = route_and_audit(
+                self.router, board, contract, initial, target_nets, target_endpoints,
+                time_budget_s=time_budget_s / 3,
+            )
+        best = CoOptResult(initial, initial_routing, initial_audit)
+        previous_counts, tabu = {}, set()
+        observations = best.routing.feedback.witnesses
+        step = 1.0
+        active = set(target_nets) if target_nets is not None else {
+            pad.net for comp in board.components for pad in comp.pads if pad.net
+        }
+        for iteration in range(1, self.rounds + 1):
+            if monotonic() - started >= time_budget_s:
+                break
+            counts = {w.signature: previous_counts.get(w.signature, 0) + 1 for w in observations}
+            previous_counts = counts
+            for witness in observations:
+                if witness.evidence_level == "CAPACITY_CUT_PROOF" and not any(
+                    cut.witness.signature == witness.signature for cut in best.benders_cuts
+                ):
+                    best.benders_cuts.append(BendersCut(cut_id=witness.signature, witness=witness))
+            top = self._prioritize(observations, best.audit)
+            request = PlacementRequestV2(board=board, contract=contract, iteration=iteration,
+                                         previous_placement=best.placement, feedback=best.routing.feedback,
+                                         benders_cuts=best.benders_cuts, target_nets=target_nets,
+                                         target_endpoints=list(target_endpoints))
+            scorer = PlacementScorer(request)
+            actions = self._candidates(best, request, top, counts, step, active)
+            checked = []
+            for trial in actions:
+                token = (top.signature if top else "", pose_digest(trial.placement.poses), tuple(sorted(trial.nets)),
+                         trial.action == "reroute_branch")
+                subset, window = self._affected(board, contract, best, trial, active)
+                if subset and token not in tabu and scorer.legal(trial.placement, trial.unlocks, subset):
+                    checked.append((scorer.coarse(trial.placement), trial, token, subset, window))
+            checked.sort(key=lambda item: (item[0], item[1].action != "port_channel_preview"))
+            checked = checked[:self.candidate_limit]
+            routing_fault = top is not None and top.kind in {"unconnected_endpoint", "pad_escape_blocked"}
+            checked.sort(key=lambda item: (routing_fault and item[1].action != "reroute_branch",
+                                           *item[0][:2], item[0][2] + scorer.channel_score(item[1].placement),
+                                           item[1].action != "port_channel_preview"))
+            unchanged_feedback = None
+            improved = None
+            for _, trial, token, subset, window in checked:
+                remaining = time_budget_s - (monotonic() - started)
+                if remaining <= 0:
+                    break
+                tabu.add(token)
+                effort = time_budget_s / (12 if len(subset) <= 2 else 6)
+                routing, audit = route_and_audit(
+                    self.router, board, contract, trial.placement, target_nets, target_endpoints,
+                    affected_nets=sorted(subset), previous=best.routing.result, window=window,
+                    branch=trial.action == "reroute_branch", iteration=iteration,
+                    time_budget_s=min(remaining, effort), unlocks=trial.unlocks,
+                )
+                accept = accepts_trial(best.audit, audit)
+                best.trials.append(dict(round=iteration, action=trial.action, accepted=accept,
+                                        nets=sorted(subset), score=audit.lexicographic_key(),
+                                        witness=top.signature if top else None))
+                if accept:
+                    improved = trial, routing, audit
+                    break
+                if trial.placement == best.placement:
+                    unchanged_feedback = routing.feedback.witnesses
+            if improved:
+                trial, best.routing, best.audit = improved
+                best.placement, best.rigid_edge_unlocks = trial.placement, trial.unlocks
+                observations = best.routing.feedback.witnesses
+            elif monotonic() - started < time_budget_s:
+                step *= 0.5
+                graph = build_channel_graph(board, best.placement, contract, target_nets,
+                                            target_endpoints=target_endpoints)
+                current = price_channel_congestion(graph).witnesses
+                observations = [*(unchanged_feedback or ()), *current]
+        return best
+
+    @staticmethod
+    def _prioritize(witnesses, audit):
+        polarity = 1 if any(not pair.flow_chain_pass for pair in audit.diff_pair_reports) else 5
+        order = {"diff_pair_sweep_blocked": 0, "diff_pair_polarity_cross": polarity, "keepout_clearance": 1,
+                 "copper_clearance": 1, "unconnected_endpoint": 2, "decoupling_detour": 3,
+                 "pad_escape_blocked": 4, "channel_overflow": 6, "solver_timeout": 7}
+        return min(witnesses, key=lambda w: (order[w.kind], -w.overflow_mm, w.signature), default=None)
+
+    def _candidates(self, best, request, witness, counts, step, active):
+        board, contract, plan = request.board, request.contract, best.placement
+        unlocks = best.rigid_edge_unlocks
+        candidates = []
+        if request.iteration == 1:
+            candidates.append(Trial("port_channel_preview", self.placer.place(request), unlocks=unlocks))
+        if witness is None:
+            return candidates
+        nets = set(witness.object_refs) & active
+        for pair in contract.diff_pairs:
+            if pair.name in witness.object_refs:
+                nets.update({pair.positive_net, pair.negative_net} & active)
+        implicated = _witness_components(board, contract, witness)
+        if nets:
+            candidates.append(Trial("reroute_branch", plan, nets, unlocks))
+            close = self._competing_branches(board, contract, nets, active)
+            if close:
+                candidates.append(Trial("reroute_branch", plan, nets | close, unlocks))
+        poses = pose_map(board, plan)
+        refs = component_refs(board)
+        x0, y0, x1, y1 = witness.region_bbox.bounds
+        cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
+        cfg = [(group, members) for group, members in movable_blocks(board, contract)
+               if members & implicated or group and group.pack_id in witness.object_refs]
+        for ref in sorted(eligible_edge_passives(board, contract, witness, counts[witness.signature])):
+            pose = poses[ref]
+            dx, dy = pose.x_mm - cx, pose.y_mm - cy
+            scale = max(hypot(dx, dy), 0.001)
+            shifted = translate(plan, {ref}, step * dx / scale if dx or dy else step, step * dy / scale)
+            candidates.append(Trial("unlock_rigid_edge_passive", shifted, nets, unlocks | {ref}))
+            break
+        quote_by_id = {quote.comp_id: quote for quote in best.routing.feedback.relocation_quotes
+                       if quote.witness_signature == witness.signature}
+        for group, members in cfg:
+            if group is None or group.allow_rotation:
+                ref = next(iter(sorted(members)))
+                for angle in (90, 180, 270):
+                    rotated = (rotate_rigid_group(board, plan, group, angle) if group else
+                               rotate_component(plan, ref, angle))
+                    candidates.append(Trial("rotate_rigid_group" if group else "rotate_component",
+                                            rotated, unlocks=unlocks))
+            ref = refs.get(group.anchor_ref) if group else None
+            pose = poses[ref or min(members)]
+            quote = quote_by_id.get(pose.comp_id)
+            dx, dy = (quote.dx_mm, quote.dy_mm) if quote else (pose.x_mm - cx, pose.y_mm - cy)
+            norm = hypot(dx, dy)
+            if norm:
+                shifted = translate(plan, members, step * dx / norm, step * dy / norm)
+                candidates.append(Trial("translate_rigid_group" if group else "relocate_passive",
+                                        shifted, nets, unlocks))
+        return candidates
+
+    @staticmethod
+    def _competing_branches(board, contract, nets, active):
+        """Find other signal branches with common endpoint blocks."""
+        critical = {pair.power_net for pair in contract.decoupling} | {
+            net for pair in contract.diff_pairs for net in (pair.positive_net, pair.negative_net)
+        }
+        signal_nets = active - critical
+        if not nets.intersection(signal_nets):
+            return set()
+        stops = defaultdict(set)
+        for comp in board.components:
+            for net in {pad.net for pad in comp.pads} & signal_nets:
+                stops[net].add(comp.id)
+        affected = set().union(*(stops[net] for net in nets & signal_nets))
+        shared = [(len(affected & stops[net]), net) for net in signal_nets - nets if len(stops[net]) > 2]
+        return {net for count, net in sorted(shared, key=lambda item: (-item[0], item[1]))[:2] if count > 1}
+
+    @staticmethod
+    def _affected(board, contract, best, trial, active):
+        original = pose_map(board, best.placement)
+        moved = {p.comp_id for p in trial.placement.poses if p != original[p.comp_id]}
+        nets = trial.nets | {p.net for comp in board.components if comp.id in moved for p in comp.pads}
+        for pair in contract.diff_pairs:
+            linked = {pair.positive_net, pair.negative_net}
+            if linked & nets:
+                nets |= linked
+        nets &= active
+        points = [(pose.x_mm, pose.y_mm) for pose in (*original.values(), *trial.placement.poses)
+                  if pose.comp_id in moved]
+        points.extend((comp.x_mm, comp.y_mm) for comp in board.components if any(p.net in nets for p in comp.pads))
+        routing = best.routing.result
+        for track in routing.tracks:
+            if track.net in nets:
+                points.extend(((track.start_x_mm, track.start_y_mm), (track.end_x_mm, track.end_y_mm)))
+        points.extend((via.x_mm, via.y_mm) for via in routing.vias if via.net in nets)
+        if not points:
+            return nets, None
+        x, y = zip(*points)
+        return nets, BBox2D.from_bounds((min(x) - 3, min(y) - 3, max(x) + 3, max(y) + 3))

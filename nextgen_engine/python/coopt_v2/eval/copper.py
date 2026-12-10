@@ -141,10 +141,10 @@ class CopperGraph:
         matches = [indices for key, indices in self.endpoints.items() if key[:2] == exact[:2] and key[3] == exact[3]]
         return matches[0] if len(matches) == 1 else []
 
-    def connectivity(self):
+    def connectivity(self, target_nets=None, target_endpoints=()):
         """Score the largest copper island of each net with at least two endpoints."""
         by_net = defaultdict(list)
-        for endpoint in self.endpoints:
+        for endpoint in self.selected_endpoints(target_nets, target_endpoints):
             by_net[endpoint[-1]].append(endpoint)
         connected, unrouted_nets = set(), []
         multi_endpoint_nets = 0
@@ -163,6 +163,20 @@ class CopperGraph:
             if len(best) < len(endpoints):
                 unrouted_nets.append(net)
         return connected, unrouted_nets, multi_endpoint_nets
+
+    def selected_endpoints(self, target_nets=None, target_endpoints=()):
+        nets = None if target_nets is None else set(target_nets)
+        narrowed, exact = set(), set()
+        for ref in target_endpoints:
+            if nets is not None and ref.net not in nets:
+                continue
+            indices = self.endpoint_indices(ref)
+            if not indices:
+                raise ValueError(f"Unknown or ambiguous target pad {ref.designator}.{ref.pad_number} on {ref.net!r}")
+            narrowed.add(ref.net)
+            exact.update(self.copper[index].endpoint for index in indices)
+        return [key for key in self.endpoints if (nets is None or key[-1] in nets)
+                and (key[-1] not in narrowed or key in exact)]
 
     def routed_distance(self, source, dest, *, avoid=()):
         start = self.endpoint_indices(source)

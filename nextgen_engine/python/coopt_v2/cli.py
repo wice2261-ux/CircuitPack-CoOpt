@@ -51,16 +51,28 @@ def main(argv=None) -> int:
     parser = argparse.ArgumentParser(prog="coopt-v2", description="Inspect and audit EasyEDA Pro PCB geometry")
     commands = parser.add_subparsers(dest="command", required=True)
     for name, help_text in (("inspect-v2", "inspect the board and resolved constraints"),
-                            ("audit", "audit existing placement and routing")):
+                            ("audit", "audit existing placement and routing"),
+                            ("slice-benchmark", "compare three placement and routing arms on BoardC")):
         command = commands.add_parser(name, help=help_text)
         command.add_argument("project", type=Path, help=".eprj3 project or .epcb2 PCB")
         command.add_argument("--json", action="store_true", help="print the complete report as JSON")
         if name == "audit":
             command.add_argument("--contract", type=Path, help="use a legacy or v2 JSON constraint contract")
+        if name == "slice-benchmark":
+            command.add_argument("--out-dir", type=Path, help="write the winning PCB and comparison diagnostics")
+            command.add_argument("--perturbed", action="store_true", help="start each arm from the stressed placement")
+            command.add_argument("--validate", action="store_true", help="validate the winning PCB with lceda-pro")
     args = parser.parse_args(argv)
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
     try:
+        if args.command == "slice-benchmark":
+            from .eval.slice_benchmark import format_slice_benchmark, run_slice_benchmark
+
+            report = run_slice_benchmark(args.project, perturbed=args.perturbed, out_dir=args.out_dir,
+                                         validate=args.validate)
+            print(json.dumps(report, indent=2) if args.json else format_slice_benchmark(report))
+            return int(args.validate and ("validation" not in report or report["validation"]["error"] != 0))
         board = load_board_v2(args.project)
         path = getattr(args, "contract", None)
         raw = json.loads(path.read_text(encoding="utf-8-sig")) if path else None

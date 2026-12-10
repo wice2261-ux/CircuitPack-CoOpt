@@ -48,6 +48,7 @@ class ChannelEdgeLoad(ProtocolModel):
     capacity_mm: float = Field(default=0, ge=0)
     overflow_mm: float = Field(default=0, ge=0)
     net_refs: list[str] = Field(default_factory=list)
+    price: float = Field(default=0, ge=0)
 
 
 class RelocationQuote(ProtocolModel):
