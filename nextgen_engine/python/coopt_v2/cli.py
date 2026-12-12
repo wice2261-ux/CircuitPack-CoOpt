@@ -51,6 +51,10 @@ def _summary(report):
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(prog="coopt-v2", description="Inspect and audit EasyEDA Pro PCB geometry")
     commands = parser.add_subparsers(dest="command", required=True)
+    ablate = commands.add_parser("ablate-agent", help="compare advisor policies under equal trial budgets")
+    ablate.add_argument("--router", choices=("auto", "rust", "reference"), default="auto")
+    ablate.add_argument("--out-dir", type=Path)
+    ablate.add_argument("--json", action="store_true")
     for name, help_text in (("inspect-v2", "inspect the board and resolved constraints"),
                             ("audit", "audit existing placement and routing"),
                             ("place-benchmark", "solve and audit a CP-SAT placement"),
@@ -69,6 +73,9 @@ def main(argv=None) -> int:
         if name in ("place-benchmark", "run"):
             command.add_argument("--mode", choices=("optimize", "fresh"), default="optimize")
         if name == "run":
+            command.add_argument("--advisor", choices=("off", "rule", "api"), default="off")
+            command.add_argument("--intent", action="append", default=[], metavar="TEXT")
+            command.add_argument("--emit-html", action="store_true", help="save report HTML and JSON payload")
             command.add_argument("--placer", choices=("cpsat", "port_channel", "hpwl"), default="cpsat")
             command.add_argument("--rounds", type=int, default=3)
             command.add_argument("--time-budget", type=float, default=30.0, metavar="SECONDS")
@@ -81,11 +88,18 @@ def main(argv=None) -> int:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
     try:
+        if args.command == "ablate-agent":
+            from .eval.ablation import format_agent_ablation, run_agent_ablation
+
+            report = run_agent_ablation(router=args.router, out_dir=args.out_dir)
+            print(json.dumps(report, indent=2) if args.json else format_agent_ablation(report))
+            return 0
         if args.command == "run":
             from .eval.full_benchmark import format_full_benchmark, run_full_benchmark
 
             report = run_full_benchmark(args.project, placer=args.placer, router=args.router, mode=args.mode,
                                         rounds=args.rounds, time_budget_s=args.time_budget,
+                                        advisor=args.advisor, intents=args.intent, emit_html=args.emit_html,
                                         out_dir=args.out_dir, validate=args.validate)
             print(json.dumps(report, indent=2) if args.json else format_full_benchmark(report))
             return int(args.validate and report.get("validation", {}).get("error") != 0)

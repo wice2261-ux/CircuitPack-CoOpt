@@ -10,6 +10,7 @@ from shapely.geometry import Point, box
 from shapely.ops import unary_union
 
 from ..adapters import resolve_contract_v2
+from ..waivers import effective_contract
 from ..eval import audit_board_v2
 from ..eval.copper import _pad_copper, _track_points
 from ..protocol import (
@@ -53,6 +54,7 @@ class ReferenceRoutingEngineV2(RoutingEngineV2):
         board = request.board
         assert_capabilities_compatible(self.describe(), board, request.contract)
         contract, _ = resolve_contract_v2(board, request.contract)
+        contract = effective_contract(board, contract)
         request = request.model_copy(update={"contract": contract})
         started = monotonic()
         deadline = started + request.time_budget_s if request.time_budget_s is not None else inf

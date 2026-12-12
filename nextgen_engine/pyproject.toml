@@ -18,3 +18,7 @@ coopt-v2 = "coopt_v2.cli:main"
 [tool.setuptools.packages.find]
 where = ["python"]
 
+[tool.setuptools.package-data]
+coopt_v2 = ["viz/templates/*.html"]
+
+

@@ -2,8 +2,10 @@
 
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
+from hashlib import blake2s
 from math import hypot
 from time import monotonic
+from typing import TYPE_CHECKING
 
 from shapely.ops import unary_union
 
@@ -16,10 +18,13 @@ from ..planner.placement import (
 )
 from ..planner.topology import assign_layer_hints, rotate_rigid_group
 from ..protocol import (
-    BBox2D, BendersCut, ConflictWitness, PlacementPlanV2, PlacementRequestV2, RoutingOutputV2,
+    BBox2D, BendersCut, ConflictWitness, Contractv2, EquityWaiver, PlacementPlanV2, PlacementRequestV2, RoutingOutputV2,
     RoutingRequestV2, assert_capabilities_compatible,
 )
 from ..protocol.feedback import DecouplingFeedback
+
+if TYPE_CHECKING:
+    from ..advisor import AdvisorDecisionLog, TwoTierAdvisor
 
 
 @dataclass
@@ -38,6 +43,10 @@ class CoOptResult:
     trials: list[dict] = field(default_factory=list)
     benders_cuts: list[BendersCut] = field(default_factory=list)
     rigid_edge_unlocks: frozenset[str] = frozenset()
+    advisor_decisions: list["AdvisorDecisionLog"] = field(default_factory=list)
+    equity_waivers: list[EquityWaiver] = field(default_factory=list)
+    snapshots: list[dict] = field(default_factory=list)
+    contract: Contractv2 | None = None
 
 
 def accepts_trial(best: AuditReportV2, trial: AuditReportV2, *, allow_equal=False) -> bool:
@@ -195,6 +204,42 @@ def _joint_window(board, contract, plan, witness):
     return BBox2D.from_bounds((x0 - 2, y0 - 2, x1 + 2, y1 + 2))
 
 
+def _rank_trials(advisor, checked, scorer, best, witness, repeats, channel_scores):
+    """Move one legal proposal forward. Keep the deterministic order for all others."""
+    if len(checked) < 2 or (repeats < 2 and not advisor.config.design_intents):
+        return None
+    refs = component_refs(scorer.board)
+    rigid = {refs[ref] for group in scorer.contract.module_groups if group.mode == "rigid"
+             for ref in group.members if ref in refs}
+    original = pose_map(scorer.board, best.placement)
+    baseline = scorer.channel_score(best.placement)
+    choices = []
+    crossings = scorer.coarse(best.placement)[0] if "prioritize_diff_pair" in advisor.config.design_intents else 0
+    for coarse, trial, token, _, _ in checked:
+        changed = any(p.comp_id in rigid and p != original[p.comp_id] for p in trial.placement.poses)
+        # Cache identities follow the action, poses and affected nets, not the shortlist position.
+        identity = repr((trial.action, token)).encode()
+        action = trial.action + ("_diff_pair_uncross" if coarse[0] < crossings else "")
+        choices.append(dict(id=blake2s(identity, digest_size=3).hexdigest(), action=action,
+                            disturbs_verified_module=changed,
+                            delta_overflow_mm=round(channel_scores[token] - baseline, 3)))
+    selected = advisor.rank_stagnation_choices(witness, repeats, choices, advisor.config.design_intents)
+    for i, choice in enumerate(choices):
+        if choice["id"] == selected:
+            checked.insert(0, checked.pop(i))
+            return advisor.decisions[-1]
+    return None
+
+
+def _docket_board(board, plan):
+    """Locate nearby components at the incumbent, preserving the input audit baseline."""
+    poses = pose_map(board, plan)
+    return board.model_copy(update={"components": [
+        c.model_copy(update=poses[c.id].model_dump(include={"x_mm", "y_mm", "angle_deg", "layer"}))
+        for c in board.components
+    ]})
+
+
 class CounterfactualOrchestratorV2:
     def __init__(self, router, placer=None, *, rounds=3, candidate_limit=6, polish=False):
         self.router = router
@@ -204,7 +249,19 @@ class CounterfactualOrchestratorV2:
         self.candidate_limit = min(max(1, candidate_limit), 6)
 
     def run(self, board, contract, initial_placement=None, *, target_nets=None, target_endpoints=(),
-            time_budget_s=90.0, initial_routing=None, initial_audit=None):
+            time_budget_s=90.0, initial_routing=None, initial_audit=None,
+            advisor: "TwoTierAdvisor | None" = None, trial_budget: int | None = None,
+            capture_snapshots=False):
+        if advisor is not None and advisor.config.mode == "off":
+            advisor = None
+        if advisor is not None:
+            advisor.reset()
+            capture_snapshots = True
+            if advisor.config.enable_pass0_urban:
+                hints = advisor.advise_urban_zones(board, contract)
+                if hints:
+                    contract = contract.model_copy(update={"zone_hints": [*contract.zone_hints, *hints]})
+                    advisor.decisions[-1].applied = True
         for engine, role in ((self.placer, "placement"), (self.router, "routing")):
             capabilities = engine.describe()
             assert_capabilities_compatible(capabilities, board, contract)
@@ -220,7 +277,18 @@ class CounterfactualOrchestratorV2:
                 self.router, board, contract, initial, target_nets, target_endpoints,
                 time_budget_s=time_budget_s / 3,
             )
-        best = CoOptResult(initial, initial_routing, initial_audit)
+        best = CoOptResult(initial, initial_routing, initial_audit, contract=contract)
+        if advisor is not None:
+            best.advisor_decisions = advisor.decisions
+        if capture_snapshots:
+            from ..viz import build_snapshot
+
+            best.snapshots.append(build_snapshot(board, contract, initial, initial_routing, initial_audit,
+                                                 0, "initial", True, next(iter(best.advisor_decisions), None)))
+
+        def budget_left():
+            return trial_budget is None or len(best.trials) < trial_budget
+
         previous_counts, tabu = {}, set()
         observations = best.routing.feedback.witnesses
         step = 1.0
@@ -228,7 +296,7 @@ class CounterfactualOrchestratorV2:
             pad.net for comp in board.components for pad in comp.pads if pad.net
         }
         for iteration in range(1, self.rounds + 1):
-            if monotonic() - started >= time_budget_s:
+            if not budget_left() or monotonic() - started >= time_budget_s:
                 break
             counts = {w.signature: previous_counts.get(w.signature, 0) + 1 for w in observations}
             previous_counts = counts
@@ -272,15 +340,27 @@ class CounterfactualOrchestratorV2:
                                            item[0], item[1].action != "port_channel_preview"))
             checked = checked[:self.candidate_limit]
             routing_fault = top is not None and top.kind in {"unconnected_endpoint", "pad_escape_blocked"}
-            checked.sort(key=lambda item: (item[1].action != "joint_window_cpsat",
-                                           routing_fault and item[1].action != "reroute_branch",
-                                           *item[0][:2], item[0][2] + scorer.channel_score(item[1].placement),
-                                           item[1].action != "port_channel_preview"))
+            channel_scores = {} if advisor else None
+
+            def priority(item):
+                coarse, trial, token, _, _ = item
+                channel = scorer.channel_score(trial.placement)
+                if channel_scores is not None:
+                    channel_scores[token] = channel
+                return (trial.action != "joint_window_cpsat", routing_fault and trial.action != "reroute_branch",
+                        *coarse[:2], coarse[2] + channel, trial.action != "port_channel_preview")
+
+            checked.sort(key=priority)
+            log_start = len(best.advisor_decisions)
+            ranked = None
+            if advisor and top and advisor.config.max_l1_calls:
+                ranked = _rank_trials(advisor, checked, scorer, best, top, counts.get(top.signature, 0),
+                                      channel_scores)
             unchanged_feedback = None
             improved = None
             for _, trial, token, subset, window in checked:
                 remaining = time_budget_s - (monotonic() - started)
-                if remaining <= 0:
+                if remaining <= 0 or not budget_left():
                     break
                 tabu.add(token)
                 effort = time_budget_s / (12 if len(subset) <= 2 else 6)
@@ -291,6 +371,10 @@ class CounterfactualOrchestratorV2:
                     time_budget_s=min(remaining, effort), unlocks=trial.unlocks,
                 )
                 accept = accepts_trial(best.audit, audit)
+                if ranked is not None:
+                    ranked.applied = True
+                    ranked.verified_improved = accept
+                    ranked = None
                 best.trials.append(dict(round=iteration, action=trial.action, accepted=accept,
                                         nets=sorted(subset), score=audit.lexicographic_key(),
                                         witness=top.signature if top else None))
@@ -299,6 +383,16 @@ class CounterfactualOrchestratorV2:
                     break
                 if trial.placement == best.placement:
                     unchanged_feedback = routing.feedback.witnesses
+            if (not improved and advisor and advisor.config.max_l2_calls and top and budget_left()
+                    and best.audit.lexicographic_key()[1] and monotonic() - started < time_budget_s):
+                failed = [item["action"] for item in best.trials if item["round"] == iteration]
+                waiver = advisor.issue_equity_waiver(_docket_board(board, best.placement), contract, top,
+                                                     failed, advisor.config.design_intents)
+                if waiver and monotonic() - started < time_budget_s:
+                    improved = self._try_waiver(best, request, top, waiver, started + time_budget_s)
+                    if improved:
+                        contract = best.contract
+                        tabu.clear()
             if improved:
                 trial, best.routing, best.audit = improved
                 best.placement, best.rigid_edge_unlocks = trial.placement, trial.unlocks
@@ -309,7 +403,14 @@ class CounterfactualOrchestratorV2:
                                             target_endpoints=target_endpoints)
                 current = price_channel_congestion(graph).witnesses
                 observations = [*(unchanged_feedback or ()), *current]
-        if self.polish and monotonic() - started < time_budget_s:
+                if advisor and not unchanged_feedback:
+                    observations.extend(best.routing.feedback.witnesses)
+            if capture_snapshots:
+                event = best.advisor_decisions[-1] if len(best.advisor_decisions) > log_start else None
+                action = trial.action if improved else "rollback"
+                best.snapshots.append(build_snapshot(board, contract, best.placement, best.routing, best.audit,
+                                                     iteration, action, bool(improved), event))
+        if self.polish and budget_left() and monotonic() - started < time_budget_s:
             from ..placer.alignment import apply_tex_box_glue_alignment
 
             scorer = PlacementScorer(PlacementRequestV2(board=board, contract=contract, benders_cuts=best.benders_cuts))
@@ -324,7 +425,51 @@ class CounterfactualOrchestratorV2:
                 if accept:
                     best.placement, best.audit = aligned, audit
                     _refresh_feedback(best.routing, audit)
+                if capture_snapshots:
+                    best.snapshots.append(build_snapshot(board, contract, best.placement, best.routing, best.audit,
+                                                         self.rounds + 1, "tex_box_glue", accept))
         return best
+
+    def _try_waiver(self, best, request, witness, waiver, deadline):
+        from ..placer.cpsat_placer import CPSATPlacementEngineV2, NoLegalPlacement
+
+        # Activate only in a private trial. The advisor's proposal and input contract stay untouched.
+        active = waiver.model_copy(update={"verified": True})
+        contract = request.contract.model_copy(update={
+            "equity_waivers": [*request.contract.equity_waivers, active],
+        })
+        board = request.board
+        local = request.model_copy(update={
+            "contract": contract,
+            "local_window": _joint_window(board, contract, best.placement, witness),
+            "time_budget_s": max(0.001, min(3, (deadline - monotonic()) / 2)),
+        })
+        event = best.advisor_decisions[-1]
+        event.applied = True
+        action = f"equity:{waiver.waived_rule}"
+        entry = dict(round=request.iteration, action=action, accepted=False, nets=request.target_nets,
+                     score=None, witness=witness.signature)
+        best.trials.append(entry)
+        try:
+            plan = CPSATPlacementEngineV2().place(local)
+        except NoLegalPlacement:
+            entry["reason"] = "no_legal_placement"
+            return None
+        remaining = deadline - monotonic()
+        if remaining <= 0:
+            entry["reason"] = "timeout"
+            return None
+        routing, audit = route_and_audit(
+            self.router, board, contract, plan, request.target_nets, request.target_endpoints,
+            iteration=request.iteration, time_budget_s=remaining, unlocks=best.rigid_edge_unlocks,
+        )
+        score = entry["score"] = audit.lexicographic_key()
+        if score[0] or score[1] >= best.audit.lexicographic_key()[1] or not accepts_trial(best.audit, audit):
+            return None
+        entry["accepted"] = event.verified_improved = True
+        best.contract = contract
+        best.equity_waivers.append(active)
+        return Trial(action, plan, unlocks=best.rigid_edge_unlocks), routing, audit
 
     @staticmethod
     def _prioritize(witnesses, audit):

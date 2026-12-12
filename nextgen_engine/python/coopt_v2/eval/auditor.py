@@ -13,6 +13,7 @@ from shapely.ops import unary_union
 from .._geometry import courtyard_world
 from ..protocol import BoardIRv2, ComponentPoseV2, Contractv2, PlacementPlanV2, RoutingResultV2
 from ..protocol.board import ProtocolModel
+from ..waivers import bottom_exemptions, effective_contract
 from .copper import CONTACT_TOL_MM, GEOMETRY_EPS_MM, CopperGraph, copper_primitives, nearby_copper, track_length_mm
 
 _OVERLAP_AREA_MM2 = 1e-4
@@ -112,12 +113,6 @@ def _outline(board):
     return (unary_union(outlines) if outlines else None), unary_union(cutouts)
 
 
-def bottom_exemptions(contract, refs):
-    return {refs.get(ref, ref) for waiver in contract.equity_waivers
-            if waiver.verified and waiver.waived_rule == "top_only_allow_bottom"
-            for ref in waiver.target_refs}
-
-
 def _placement_checks(board, baseline, poses, contract, outline, cutouts, report, rigid_edge_unlocks=()):
     by_id = {c.id: c for c in board.components}
     refs = {c.designator: c.id for c in board.components} | {c.id: c.id for c in board.components}
@@ -128,7 +123,7 @@ def _placement_checks(board, baseline, poses, contract, outline, cutouts, report
     buffered_outline = outline.buffer(GEOMETRY_EPS_MM) if outline is not None else None
     fixed = {c.id for c in baseline.components if c.locked} | {c.id for c in board.components if c.locked}
     original_overhang = set()
-    exempt = bottom_exemptions(contract, refs)
+    exempt = bottom_exemptions(board, contract, refs)
     locked_layers = {refs.get(ref, ref): side for ref, side in contract.layer_policy.locked_layers.items()}
     for lock in contract.spatial_locks:
         ref = refs.get(lock.comp_ref)
@@ -387,6 +382,7 @@ def audit_board_v2(
     ):
         from ..adapters.resolve import resolve_contract_v2
         contract, _ = resolve_contract_v2(board, contract)
+    contract = effective_contract(board, contract)
     routing = routing if routing is not None else RoutingResultV2.from_board(board)
     poses = {c.id: ComponentPoseV2.from_component(c) for c in board.components}
     reported_pins = board.pin_net_identity()

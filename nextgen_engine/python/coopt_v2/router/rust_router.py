@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 
 from ..adapters import resolve_contract_v2
+from ..waivers import effective_contract
 from ..protocol import EngineCapabilities, RoutingEngineV2, RoutingOutputV2, RoutingRequestV2, SubprocessEngineV2
 from .reference_router import ReferenceRoutingEngineV2
 
@@ -35,6 +36,7 @@ class RustRoutingEngineV2(RoutingEngineV2):
     def route(self, request: RoutingRequestV2) -> RoutingOutputV2:
         # Share the reference engine's resolution of legacy chains and untyped power pins.
         contract, _ = resolve_contract_v2(request.board, request.contract)
+        contract = effective_contract(request.board, contract)
         return self.transport.route(request.model_copy(update={"contract": contract}))
 
 

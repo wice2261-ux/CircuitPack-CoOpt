@@ -11,7 +11,8 @@ from shapely.geometry import box
 from shapely.ops import unary_union
 
 from .._geometry import courtyard_world, footprint_to_world
-from ..eval.auditor import audit_board_v2, bottom_exemptions
+from ..eval.auditor import audit_board_v2
+from ..waivers import bottom_exemptions, effective_contract
 from ..planner.placement import PlacementScorer, component_refs, cut_boxes, fixed_components, pose_map, translate
 from ..protocol import EngineCapabilities, PlacementEngineV2, PlacementPlanV2
 from .objective import _pad_offsets, objective_terms
@@ -219,6 +220,9 @@ class CPSATPlacementEngineV2(PlacementEngineV2):
 
     def place(self, request):
         board, contract = request.board, request.contract
+        if contract.equity_waivers:
+            contract = effective_contract(board, contract)
+            request = request.model_copy(update={"contract": contract})
         scorer = PlacementScorer(request)
         refs = component_refs(board)
         components = {c.id: c for c in board.components}
@@ -242,11 +246,11 @@ class CPSATPlacementEngineV2(PlacementEngineV2):
                 for i in block.offsets:
                     base[i] = original[i]
         locked = {refs[k]: v for k,v in contract.layer_policy.locked_layers.items()}
-        exempt = bottom_exemptions(contract, refs)
+        exempt = bottom_exemptions(board, contract, refs)
         layers = {}
         for i, p in base.items():
             top = contract.layer_policy.policy == "top_only" and i not in exempt
-            layers[i] = locked.get(i, "TOP" if top else p.layer)
+            layers[i] = locked.get(i, "BOTTOM" if i in exempt else "TOP" if top else p.layer)
             if top and layers[i] != "TOP":
                 raise ValueError("Conflicting layer constraints")
         local = {}

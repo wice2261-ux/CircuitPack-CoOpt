@@ -8,6 +8,7 @@ from .._geometry import pad_center_world, pose_digest
 from ..eval.auditor import AuditReportV2, _outline, _placement_checks
 from ..eval.copper import _pad_copper, nearby_copper
 from ..protocol import ComponentPoseV2, EngineCapabilities, PlacementEngineV2, PlacementPlanV2
+from ..waivers import effective_contract
 from .channel_graph import build_channel_graph, price_channel_congestion
 from .topology import assign_layer_hints, evaluate_port_inversions, rotate_rigid_group
 
@@ -79,7 +80,7 @@ def cut_boxes(request):
 class PlacementScorer:
     def __init__(self, request):
         self.request = request
-        self.board, self.contract = request.board, request.contract
+        self.board, self.contract = request.board, effective_contract(request.board, request.contract)
         self.outline, self.cutouts = _outline(self.board)
         self.pads = {}
         narrowed = {e.net for e in request.target_endpoints}

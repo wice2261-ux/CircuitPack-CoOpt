@@ -30,7 +30,7 @@ def _placer(name):
 
 
 def run_full_benchmark(project, *, placer="cpsat", router="auto", mode="optimize", rounds=3,
-                       time_budget_s=30.0, out_dir=None, validate=False):
+                       time_budget_s=30.0, out_dir=None, validate=False, advisor="off", intents=(), emit_html=False):
     if rounds < 0 or not isfinite(time_budget_s) or time_budget_s <= 0:
         raise ValueError("Expected non-negative rounds and a positive finite time budget")
     project = Path(project)
@@ -69,7 +69,14 @@ def run_full_benchmark(project, *, placer="cpsat", router="auto", mode="optimize
         placed = placement_engine.place(request)
     aligned = apply_tex_box_glue_alignment(board, placed, contract, scorer=scorer)
     loop = CounterfactualOrchestratorV2(routing_engine, placement_engine, rounds=rounds, polish=True)
-    winner = loop.run(board, contract, aligned, time_budget_s=max(0.001, time_budget_s - (monotonic() - start)))
+    agent = None
+    if advisor != "off":
+        from ..advisor import AdvisorConfig, TwoTierAdvisor
+
+        agent = TwoTierAdvisor(AdvisorConfig(mode=advisor, design_intents=list(intents)))
+    winner = loop.run(board, contract, aligned, advisor=agent, capture_snapshots=emit_html,
+                      time_budget_s=max(0.001, time_budget_s - (monotonic() - start)))
+    contract = winner.contract
     elapsed = round((monotonic() - start) * 1000)
     if winner.audit.lexicographic_key()[0]:
         raise ValueError(f"Tier 0 failures prevent PCB writeback: {winner.audit.lexicographic_key()}")
@@ -100,6 +107,16 @@ def run_full_benchmark(project, *, placer="cpsat", router="auto", mode="optimize
         routing_metrics=winner.routing.result.metrics, feedback=winner.routing.feedback.model_dump(mode="json"),
         warnings=seed_warnings + winner.placement.warnings,
     )
+    if agent:
+        report.update(advisor=advisor, design_intents=list(intents),
+                      advisor_decisions=[item.model_dump(mode="json") for item in winner.advisor_decisions],
+                      equity_waivers=[item.model_dump(mode="json") for item in winner.equity_waivers])
+    if emit_html:
+        from ..viz import build_v2_report_payload, render_coopt_v2_report_html
+
+        payload = build_v2_report_payload(board, contract, winner)
+        (folder / "report_v2_payload.json").write_text(json.dumps(payload, allow_nan=False), encoding="utf-8")
+        render_coopt_v2_report_html(payload, folder / "report_v2.html")
     if validate:
         validate_output(output, report)
     (folder / "audit.json").write_text(audit.model_dump_json(indent=2), encoding="utf-8")
