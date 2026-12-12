@@ -5,13 +5,15 @@ from dataclasses import dataclass, field
 from hashlib import blake2s
 from math import hypot
 from time import monotonic
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
 
 from shapely.ops import unary_union
 
-from .._geometry import courtyard_world, pose_digest
+from .._geometry import courtyard_world, pad_center_world, pose_digest
 from .._timing import accumulate, measure
 from ..eval import AuditReportV2, audit_board_v2
+from ..eval._manufacturing import digest
+from .hotspots import FairScheduler, conflict_clusters, priority as witness_priority
 from ..planner.channel_graph import build_channel_graph, price_channel_congestion
 from ..planner.placement import (
     PlacementScorer, PortChannelPlacerV2, component_refs, fixed_components, movable_blocks,
@@ -20,7 +22,7 @@ from ..planner.placement import (
 from ..planner.topology import assign_layer_hints, rotate_rigid_group
 from ..protocol import (
     BBox2D, BendersCut, ConflictWitness, Contractv2, EquityWaiver, PlacementPlanV2, PlacementRequestV2, RoutingOutputV2,
-    RoutingRequestV2, assert_capabilities_compatible,
+    RoutingRequestV2, RoutingResultV2, assert_capabilities_compatible,
 )
 from ..protocol.feedback import DecouplingFeedback
 
@@ -36,6 +38,14 @@ class Trial:
     unlocks: frozenset[str] = frozenset()
 
 
+@dataclass(frozen=True)
+class Solution:
+    placement: PlacementPlanV2
+    routing: RoutingOutputV2
+    audit: AuditReportV2
+    unlocks: frozenset[str] = frozenset()
+
+
 @dataclass
 class CoOptResult:
     placement: PlacementPlanV2
@@ -48,25 +58,168 @@ class CoOptResult:
     equity_waivers: list[EquityWaiver] = field(default_factory=list)
     snapshots: list[dict] = field(default_factory=list)
     contract: Contractv2 | None = None
+    source_audit: AuditReportV2 | None = None
+    best_safe_partial: Solution | None = None
+    working_branch: Solution | None = None
+    best_complete: Solution | None = None
+    scheduling: list[dict] = field(default_factory=list)
+
+    def promote(self):
+        candidate = self.working_branch
+        self.working_branch = None
+        if candidate is None or _unsafe(candidate.audit, candidate.audit.compare_defects(self.source_audit)):
+            raise ValueError("Cannot promote unsafe routing branch")
+        self.best_safe_partial = candidate
+        if complete(candidate.audit):
+            self.best_complete = candidate
+        self.placement, self.routing, self.audit = candidate.placement, candidate.routing, candidate.audit
+        self.rigid_edge_unlocks = candidate.unlocks
+
+    def solution_states(self):
+        def summary(state):
+            return None if state is None else dict(score=global_score(state.audit),
+                                                    connected_endpoints=state.audit.connected_endpoints)
+        return dict(best_safe_partial=summary(self.best_safe_partial), best_complete=summary(self.best_complete),
+                    working_branch=summary(self.working_branch), branches_attempted=len(self.trials))
 
 
-def accepts_trial(best: AuditReportV2, trial: AuditReportV2, *, allow_equal=False) -> bool:
-    if not trial.pin_net_invariant or trial.lexicographic_key() > best.lexicographic_key():
-        return False
-    if not allow_equal and trial.lexicographic_key() == best.lexicographic_key():
-        return False
-    changes = trial.compare_defects(best)
-    if changes.new or changes.worsened:
-        return False
-    for old, new in zip(best.decoupling_reports, trial.decoupling_reports, strict=True):
-        if (old.geom_pass and not new.geom_pass) or (old.routed_pass and not new.routed_pass):
-            return False
-    for old, new in zip(best.diff_pair_reports, trial.diff_pair_reports, strict=True):
-        if (old.via_pass and not new.via_pass or old.flow_chain_pass and not new.flow_chain_pass
-                or set(new.polarity_crossings) - set(old.polarity_crossings)
-                or any(bypass not in old.bypass_violations for bypass in new.bypass_violations)):
-            return False
-    return True
+def complete(audit):
+    return (audit.lexicographic_key()[:2] == (0, 0)
+            and audit.certain_connected_endpoints == audit.total_endpoints
+            and not audit.unconnected_endpoints and not audit.unrouted_nets
+            and audit.manufacturing_status in {"resolved", "fallback_used"}
+            and not audit.unverified_manufacturing_checks
+            and not any(d.length_uncertain for d in audit.decoupling_reports))
+
+
+def global_score(audit):
+    """Independent of dynamic prices and solver timing. Missing measurements rank after finite excess."""
+    hard, statute, _, nets, *cost = audit.lexicographic_key()
+    missing = audit.total_endpoints - audit.connected_endpoints
+    excess = sorted((max(0, item.routed_path_len_mm - item.max_routed_len_mm)
+                     for item in audit.decoupling_reports if item.routed_path_len_mm is not None), reverse=True)
+    return (hard, missing, statute - missing, len(audit.decoupling_reports) - len(excess),
+            tuple(excess), nets, *cost)
+
+
+def _unsafe(audit, changes):
+    if not audit.pin_net_invariant:
+        return "pin_net_invariant"
+    if audit.preserved_feature_violations:
+        return "protected_feature_violation"
+    if audit.locked_copper_violations:
+        return "locked_copper_violation"
+    if changes.new:
+        return "new_defect"
+    if changes.worsened:
+        return "worsened_defect"
+    return ""
+
+
+class TrialDecision(NamedTuple):
+    accepted: bool
+    rejection_reason: str
+    deltas: dict
+
+    def __bool__(self):
+        return self.accepted
+
+
+def accepts_trial(best: AuditReportV2, trial: AuditReportV2, source_audit=None, *, allow_equal=False) -> TrialDecision:
+    changes = trial.compare_defects(source_audit if source_audit is not None else best)
+    before, after = global_score(best), global_score(trial)
+    deltas = dict(connected_endpoints=trial.connected_endpoints - best.connected_endpoints,
+                  tier0=after[0] - before[0], tier1=trial.lexicographic_key()[1] - best.lexicographic_key()[1],
+                  length_mm=trial.total_track_length_mm - best.total_track_length_mm,
+                  vias=trial.via_count - best.via_count, defects=changes.model_dump(mode="json"),
+                  global_before=before, global_after=after)
+
+    def reject(reason):
+        return TrialDecision(False, reason, deltas)
+
+    failure = _unsafe(trial, changes)
+    if failure:
+        return reject(failure)
+    if complete(best) and not complete(trial):
+        return reject("complete_regression")
+    # Match physical constraint identities even if reports were reordered.
+    def cap_key(d):
+        return d.constraint_id or (d.cap_ref, d.target_ic, d.target_pin, d.power_net)
+
+    def pair_key(p):
+        return p.constraint_id or p.pair_name
+
+    for originals, candidates, key in ((best.decoupling_reports, trial.decoupling_reports, cap_key),
+                                       (best.diff_pair_reports, trial.diff_pair_reports, pair_key)):
+        if Counter(map(key, originals)) != Counter(map(key, candidates)):
+            return reject("constraint_identity_changed")
+        for old, new in zip(sorted(originals, key=lambda d: str(key(d))),
+                            sorted(candidates, key=lambda d: str(key(d))), strict=True):
+            if key is cap_key:
+                if old.geom_pass and not new.geom_pass or old.routed_pass and not new.routed_pass:
+                    return reject("decoupling_regression")
+            elif (old.via_pass and not new.via_pass or old.flow_chain_pass and not new.flow_chain_pass
+                  or set(new.polarity_crossings) - set(old.polarity_crossings)
+                  or any(bypass not in old.bypass_violations for bypass in new.bypass_violations)
+                  or new.connected_endpoints < old.connected_endpoints):
+                return reject("diff_pair_regression")
+    if after > before:
+        return reject("global_regression")
+    if not allow_equal and after == before:
+        return reject("no_improvement")
+    return TrialDecision(True, "", deltas)
+
+
+def _observations(board, contract, plan, output, audit):
+    """Supplement local routing evidence with every independently failed length check."""
+    observations = [w for w in output.feedback.witnesses if w.kind != "decoupling_detour"]
+    poses = pose_map(board, plan)
+    refs = component_refs(board)
+    covered = {ref for w in observations if w.kind == "unconnected_endpoint" for ref in w.object_refs}
+    missing = set(audit.unconnected_endpoints)
+    for comp in board.components:
+        counts = Counter(pad.pad_number for pad in comp.pads)
+        for index, pad in enumerate(comp.pads):
+            label = f"{comp.designator}.{pad.pad_number}"
+            if counts[pad.pad_number] > 1:
+                label += f"/{pad.pad_id or index}"
+            if not pad.net or label not in missing or pad.net in covered:
+                continue
+            point = pad_center_world(pad, poses[comp.id])
+            observations.append(ConflictWitness(
+                witness_id=f"terminal:{label}", kind="unconnected_endpoint",
+                evidence_level="OBSERVED_GEOM_VIOLATION", object_refs=[pad.net, comp.id, label],
+                region_bbox=BBox2D.from_bounds(point.bounds), suggested_actions=["reroute_branch"],
+            ))
+    constraints = {digest(["decoupling", p.model_dump()]): p for p in contract.decoupling}
+    detours = [w for w in output.feedback.witnesses if w.kind == "decoupling_detour"]
+    for item in audit.decoupling_reports:
+        if item.routed_pass:
+            continue
+        pair = constraints.get(item.constraint_id)
+        ids = [e.comp_id for e in (pair.cap_endpoint, pair.target_endpoint) if e] if pair else []
+        ids = ids or [refs[k] for k in (item.cap_ref, item.target_ic) if k in refs]
+        points = [(poses[k].x_mm, poses[k].y_mm) for k in ids if k in poses] or [(0, 0)]
+        x, y = zip(*points)
+        bounds = BBox2D.from_bounds((min(x), min(y), max(x), max(y)))
+        length = item.routed_path_len_mm
+        excess = None if length is None else max(0., length - item.max_routed_len_mm)
+        previous = next((w for w in detours if item.constraint_id and w.constraint_id == item.constraint_id
+                         or pair and w.cap_endpoint and w.cap_endpoint == pair.cap_endpoint
+                         and w.target_endpoint == pair.target_endpoint), None)
+        observations.append(ConflictWitness(
+            witness_id=f"length:{item.constraint_id or item.cap_ref}", constraint_id=item.constraint_id,
+            kind="decoupling_detour", evidence_level="OBSERVED_GEOM_VIOLATION" if length is not None
+            else "HEURISTIC_CONGESTION", object_refs=[item.power_net, *ids],
+            blocking_comp_ids=previous.blocking_comp_ids if previous else [],
+            blocking_object_ids=previous.blocking_object_ids if previous else [],
+            cap_endpoint=pair.cap_endpoint if pair else None, target_endpoint=pair.target_endpoint if pair else None,
+            actual_len_mm=length, max_routed_len_mm=item.max_routed_len_mm, excess_mm=excess,
+            demand_mm=length or 0, capacity_mm=item.max_routed_len_mm, overflow_mm=excess or 0,
+            layer_ids=previous.layer_ids if previous else [], region_bbox=previous.region_bbox if previous else bounds,
+            suggested_actions=previous.suggested_actions if previous else ["reroute_branch", "relocate_passive"],
+        ))
+    return observations
 
 
 def _witness_components(board, contract, witness):
@@ -75,7 +228,8 @@ def _witness_components(board, contract, witness):
     affected = {components[ref] for ref in refs if ref in components}
     if any(pair.name in refs for pair in contract.diff_pairs):
         affected.update(stage.comp_id for pair in contract.diff_pairs if pair.name in refs for stage in pair.stages)
-    affected.update(c.id for c in board.components if any(p.net and p.net in refs for p in c.pads))
+    fanout = Counter(p.net for c in board.components for p in c.pads if p.net)
+    affected.update(c.id for c in board.components if any(p.net in refs and fanout[p.net] < 8 for p in c.pads))
     return affected
 
 
@@ -116,12 +270,14 @@ def _route_request(board, contract, placement, target_nets, target_endpoints, *,
     graph = build_channel_graph(board, placement, contract, target_nets, hints, target_endpoints=target_endpoints)
     pricing = price_channel_congestion(graph, eta=2.0 if branch else 1.0)
     prices = {edge_id: price for edge_id, price in pricing.prices.items() if price}
+    region_layers = {key: graph.edges[key].layer_id for key in prices if graph.edges[key].layer_id is not None}
     regions = {edge_id: BBox2D.from_bounds(graph.edges[edge_id].geometry.buffer(0.25).bounds) for edge_id in prices}
     loads = [load.model_copy(update={"price": prices.get(load.edge_id, 0)}) for load in pricing.loads]
     return RoutingRequestV2(
         board=board, contract=contract, placement=placement, iteration=iteration, previous_routing=previous,
         local_window=window, target_nets=target_nets, target_endpoints=target_endpoints, layer_hints=hints,
-        channel_loads=loads, channel_prices=prices, channel_regions=regions, time_budget_s=time_budget_s,
+        channel_loads=loads, channel_prices=prices, channel_regions=regions, channel_region_layers=region_layers,
+        time_budget_s=time_budget_s,
     ), pricing.witnesses
 
 
@@ -165,6 +321,7 @@ def route_and_audit(router, board, contract, placement, target_nets=None, target
                 region_bbox=BBox2D.from_bounds((min(xs), min(ys), max(xs), max(ys))),
                 pose_digest=pose_digest(poses, refs), suggested_actions=["reroute_branch"],
             ))
+    feedback.witnesses = _observations(board, contract, placement, output, audit)
     return output, audit
 
 
@@ -175,7 +332,7 @@ def _refresh_feedback(output, audit):
     feedback.unconnected_endpoints = audit.unconnected_endpoints
     feedback.unrouted_nets = audit.unrouted_nets
     feedback.routed_ratio = audit.net_routed_ratio
-    feedback.converged = audit.lexicographic_key()[:2] == (0, 0)
+    feedback.converged = complete(audit)
     feedback.decoupling_stats = [DecouplingFeedback(
         cap_ref=item.cap_ref, target=f"{item.target_ic}.{item.target_pin}", geom_dist_mm=item.pad_geom_dist_mm,
         routed_len_mm=item.routed_path_len_mm,
@@ -254,7 +411,7 @@ class CounterfactualOrchestratorV2:
     def run(self, board, contract, initial_placement=None, *, target_nets=None, target_endpoints=(),
             time_budget_s=90.0, initial_routing=None, initial_audit=None,
             advisor: "TwoTierAdvisor | None" = None, trial_budget: int | None = None,
-            capture_snapshots=False):
+            capture_snapshots=False, source_audit=None):
         if advisor is not None and advisor.config.mode == "off":
             advisor = None
         if advisor is not None:
@@ -275,15 +432,35 @@ class CounterfactualOrchestratorV2:
                 raise ValueError(f"{capabilities.engine_name} does not provide {role}")
             if role == "routing" and not capabilities.supports_local_window:
                 raise ValueError(f"{capabilities.engine_name} lacks local routing windows")
-        joint = self.placer.describe().supports_local_window
         started = monotonic()
+        deadline = started + time_budget_s - min(2., .10 * time_budget_s)
+        if source_audit is None:
+            source_audit = audit_board_v2(board, contract=contract, target_nets=target_nets,
+                                          target_endpoints=target_endpoints)
         initial = initial_placement or PlacementPlanV2.from_board(board)
         if initial_routing is None or initial_audit is None:
             initial_routing, initial_audit = route_and_audit(
                 self.router, board, contract, initial, target_nets, target_endpoints,
                 time_budget_s=time_budget_s / 3,
             )
-        best = CoOptResult(initial, initial_routing, initial_audit, contract=contract)
+        # Never seed the incumbent from a branch with new physical defects.
+        initial_changes = initial_audit.compare_defects(source_audit)
+        rejection = _unsafe(initial_audit, initial_changes)
+        if rejection:
+            rejected_score = initial_audit.lexicographic_key()
+            initial = PlacementPlanV2.from_board(board)
+            initial_routing = RoutingOutputV2(result=RoutingResultV2.from_board(board))
+            initial_audit = audit_board_v2(board, initial, initial_routing.result, contract,
+                                           target_nets=target_nets, target_endpoints=target_endpoints)
+            _refresh_feedback(initial_routing, initial_audit)
+        initial_routing.feedback.witnesses = _observations(board, contract, initial, initial_routing, initial_audit)
+        best = CoOptResult(initial, initial_routing, initial_audit, contract=contract, source_audit=source_audit)
+        if rejection:
+            best.trials.append(dict(round=0, action="initial_route", accepted=False, rejection_reason=rejection,
+                                    deltas=dict(defects=initial_changes.model_dump(mode="json")),
+                                    score=rejected_score, witness=None, nets=target_nets))
+        best.working_branch = Solution(initial, initial_routing, initial_audit)
+        best.promote()
         if advisor is not None:
             best.advisor_decisions = advisor.decisions
         if capture_snapshots:
@@ -297,15 +474,14 @@ class CounterfactualOrchestratorV2:
 
         previous_counts, tabu = {}, set()
         observations = best.routing.feedback.witnesses
-        step = 1.0
+        scheduler = FairScheduler()
         active = set(target_nets) if target_nets is not None else {
             pad.net for comp in board.components for pad in comp.pads if pad.net
         }
         for iteration in range(1, self.rounds + 1):
-            if not budget_left() or monotonic() - started >= time_budget_s:
+            if not budget_left() or monotonic() >= deadline:
                 break
             counts = {w.signature: previous_counts.get(w.signature, 0) + 1 for w in observations}
-            previous_counts = counts
             for witness in observations:
                 if witness.evidence_level == "CAPACITY_CUT_PROOF":
                     poses = pose_map(board, best.placement)
@@ -319,104 +495,103 @@ class CounterfactualOrchestratorV2:
                             blocking_poses={ref: (poses[ref].x_mm, poses[ref].y_mm, poses[ref].angle_deg)
                                             for ref in sorted(ids)},
                         ))
-            top = self._prioritize(observations, best.audit)
-            if joint:
-                persistent = [w for w in observations if counts[w.signature] >= 2
-                              or w.evidence_level == "CAPACITY_CUT_PROOF"]
-                if persistent:
-                    top = self._prioritize(persistent, best.audit)
-                elif best.benders_cuts:
-                    top = best.benders_cuts[-1].witness
-            request = PlacementRequestV2(board=board, contract=contract, iteration=iteration,
-                                         previous_placement=best.placement, feedback=best.routing.feedback,
-                                         time_budget_s=max(0.001, min(3, time_budget_s - (monotonic() - started))),
-                                         rigid_edge_unlocks=sorted(best.rigid_edge_unlocks),
-                                         benders_cuts=best.benders_cuts, target_nets=target_nets,
-                                         target_endpoints=list(target_endpoints))
-            scorer = PlacementScorer(request)
-            actions = self._candidates(best, request, top, counts, step, active)
-            checked = []
-            for trial in actions:
-                token = (top.signature if top else "", pose_digest(trial.placement.poses), tuple(sorted(trial.nets)),
-                         trial.action == "reroute_branch")
-                subset, window = self._affected(board, contract, best, trial, active)
-                if subset and token not in tabu and scorer.legal(trial.placement, trial.unlocks):
-                    checked.append((scorer.coarse(trial.placement), trial, token, subset, window))
-            checked.sort(key=lambda item: (item[1].action != "joint_window_cpsat",
-                                           item[0], item[1].action != "port_channel_preview"))
-            checked = checked[:self.candidate_limit]
-            routing_fault = top is not None and top.kind in {"unconnected_endpoint", "pad_escape_blocked"}
-            channel_scores = {} if advisor else None
-
-            def priority(item):
-                coarse, trial, token, _, _ = item
-                channel = scorer.channel_score(trial.placement)
-                if channel_scores is not None:
-                    channel_scores[token] = channel
-                return (trial.action != "joint_window_cpsat", routing_fault and trial.action != "reroute_branch",
-                        *coarse[:2], coarse[2] + channel, trial.action != "port_channel_preview")
-
-            checked.sort(key=priority)
-            log_start = len(best.advisor_decisions)
-            ranked = None
-            if advisor and top and advisor.config.max_l1_calls:
-                ranked = _rank_trials(advisor, checked, scorer, best, top, counts.get(top.signature, 0),
-                                      channel_scores)
-            unchanged_feedback = None
-            improved = None
-            for _, trial, token, subset, window in checked:
-                remaining = time_budget_s - (monotonic() - started)
-                if remaining <= 0 or not budget_left():
+            clusters = conflict_clusters(board, best.placement, observations, best.audit, best.routing.result)
+            selected = scheduler.select(clusters, best.audit, iteration)
+            if not clusters and iteration == 1:
+                selected = [None]  # Keep the initial placement preview even on a clean board.
+            served = set()
+            while selected:
+                cluster = selected.pop(0)
+                begin = monotonic()
+                if not budget_left() or begin >= deadline:
                     break
-                tabu.add(token)
-                effort = time_budget_s / (12 if len(subset) <= 2 else 6)
-                routing, audit = route_and_audit(
-                    self.router, board, contract, trial.placement, target_nets, target_endpoints,
-                    affected_nets=sorted(subset), previous=best.routing.result, window=window,
-                    branch=trial.action == "reroute_branch", iteration=iteration,
-                    time_budget_s=min(remaining, effort), unlocks=trial.unlocks,
-                )
-                accept = accepts_trial(best.audit, audit)
-                if ranked is not None:
-                    ranked.applied = True
-                    ranked.verified_improved = accept
-                    ranked = None
-                best.trials.append(dict(round=iteration, action=trial.action, accepted=accept,
-                                        nets=sorted(subset), score=audit.lexicographic_key(),
-                                        witness=top.signature if top else None))
-                if accept:
-                    improved = trial, routing, audit
-                    break
-                if trial.placement == best.placement:
-                    unchanged_feedback = routing.feedback.witnesses
-            if (not improved and advisor and advisor.config.max_l2_calls and top and budget_left()
-                    and best.audit.lexicographic_key()[1] and monotonic() - started < time_budget_s):
-                failed = [item["action"] for item in best.trials if item["round"] == iteration]
-                waiver = advisor.issue_equity_waiver(_docket_board(board, best.placement), contract, top,
-                                                     failed, advisor.config.design_intents)
-                if waiver and monotonic() - started < time_budget_s:
-                    improved = self._try_waiver(best, request, top, waiver, started + time_budget_s)
-                    if improved:
-                        contract = best.contract
-                        tabu.clear()
-            if improved:
-                trial, best.routing, best.audit = improved
-                best.placement, best.rigid_edge_unlocks = trial.placement, trial.unlocks
-                observations = best.routing.feedback.witnesses
-            elif monotonic() - started < time_budget_s:
-                step *= 0.5
-                graph = build_channel_graph(board, best.placement, contract, target_nets,
-                                            target_endpoints=target_endpoints)
-                current = price_channel_congestion(graph).witnesses
-                observations = [*(unchanged_feedback or ()), *current]
-                if advisor and not unchanged_feedback:
-                    observations.extend(best.routing.feedback.witnesses)
-            if capture_snapshots:
-                event = best.advisor_decisions[-1] if len(best.advisor_decisions) > log_start else None
-                action = trial.action if improved else "rollback"
-                best.snapshots.append(build_snapshot(board, contract, best.placement, best.routing, best.audit,
-                                                     iteration, action, bool(improved), event))
-        if self.polish and budget_left() and monotonic() - started < time_budget_s:
+                # Split the remaining wall budget. Auditing and dispatch are non-preemptive.
+                remaining_trials = None if trial_budget is None else max(1, trial_budget - len(best.trials))
+                slots = len(selected) + 1 if remaining_trials is None else min(len(selected) + 1, remaining_trials)
+                initial_preview = iteration == 1 and not best.scheduling
+                slice_cap = 15. if (slots == 1 or initial_preview) else 8.
+                slice_s = min(slice_cap, (deadline - begin) / slots)
+                stop = begin + slice_s
+                key = cluster.signature if cluster else "preview"
+                served.add(key)
+                top = self._prioritize(cluster.witnesses, best.audit) if cluster else None
+                if top:
+                    counts.setdefault(top.signature, previous_counts.get(top.signature, 0) + 1)
+                placement_s = min(8., .55 * slice_s) if initial_preview else min(2., .30 * slice_s)
+                request = PlacementRequestV2(
+                    board=board, contract=contract, iteration=iteration, previous_placement=best.placement,
+                    feedback=best.routing.feedback, time_budget_s=placement_s,
+                    rigid_edge_unlocks=sorted(best.rigid_edge_unlocks), benders_cuts=best.benders_cuts,
+                    target_nets=target_nets, target_endpoints=list(target_endpoints))
+                log_start = len(best.advisor_decisions)
+                checked, ranked = self._shortlist(best, request, top, counts, active, advisor, tabu,
+                                                   key, begin + slice_s * .6, stop)
+                first_trial = len(best.trials)
+                improved = None
+                for _, trial, token, subset, window in checked:
+                    remaining = stop - monotonic()
+                    if remaining < .002 or not budget_left() or token in tabu:
+                        break
+                    tabu.add(token)
+                    effort = min(2., remaining * .8)
+                    routing, audit = route_and_audit(
+                        self.router, board, contract, trial.placement, target_nets, target_endpoints,
+                        affected_nets=sorted(subset), previous=best.routing.result, window=window,
+                        branch=trial.action == "reroute_branch", iteration=iteration,
+                        time_budget_s=effort, unlocks=trial.unlocks,
+                    )
+                    best.working_branch = Solution(trial.placement, routing, audit, trial.unlocks)
+                    accept, reason, deltas = accepts_trial(best.audit, audit, source_audit)
+                    if ranked is not None:
+                        ranked.applied = True
+                        ranked.verified_improved = accept
+                        ranked = None
+                    best.trials.append(dict(round=iteration, action=trial.action, accepted=accept,
+                                            rejection_reason=reason, deltas=deltas, cluster=key,
+                                            nets=sorted(subset), score=audit.lexicographic_key(),
+                                            witness=top.signature if top else None))
+                    if accept:
+                        improved = trial
+                        break
+                    best.working_branch = None
+                if (not improved and advisor and advisor.config.max_l2_calls and top and budget_left()
+                        and best.audit.lexicographic_key()[1] and monotonic() < stop):
+                    failed = [item["action"] for item in best.trials[first_trial:]]
+                    waiver = advisor.issue_equity_waiver(_docket_board(board, best.placement), contract, top,
+                                                         failed, advisor.config.design_intents)
+                    if waiver and monotonic() < stop:
+                        accepted = self._try_waiver(best, request, top, waiver, stop)
+                        # The equity trial has a different explicit permission set. Keep the
+                        # original resource's cooldown and bill all time to its service slot.
+                        best.trials[-1]["cluster"] = f"{key}/{waiver.waiver_id}"
+                        if accepted:
+                            improved, routing, audit = accepted
+                            best.working_branch = Solution(improved.placement, routing, audit, improved.unlocks)
+                            contract = best.contract
+                            tabu.clear()
+                if improved:
+                    best.promote()
+                    observations = _observations(board, contract, best.placement, best.routing, best.audit)
+                    best.routing.feedback.witnesses = observations
+                if capture_snapshots:
+                    event = best.advisor_decisions[-1] if len(best.advisor_decisions) > log_start else None
+                    action = improved.action if improved else "rollback"
+                    best.snapshots.append(build_snapshot(board, contract, best.placement, best.routing, best.audit,
+                                                         iteration, action, bool(improved), event))
+                now = monotonic()
+                scheduler.charge(key, iteration, 1000 * (now - begin), bool(improved))
+                service = scheduler.history[key]
+                best.scheduling.append(dict(round=iteration, cluster=key, slice_ms=slice_s * 1000,
+                                            elapsed_ms=(now - begin) * 1000, total_ms=service.elapsed_ms,
+                                            attempts=len(best.trials) - first_trial, improved=bool(improved),
+                                            cooldown_until=service.cooldown_until))
+                if improved and selected:
+                    # Discard stale placement evidence before dispatching another cluster.
+                    fresh = conflict_clusters(board, best.placement, observations, best.audit, best.routing.result)
+                    selected = scheduler.select([c for c in fresh if c.signature not in served],
+                                                best.audit, iteration, limit=len(selected))
+            previous_counts = counts
+        if self.polish and budget_left() and monotonic() < deadline:
             from ..placer.alignment import apply_tex_box_glue_alignment
 
             scorer = PlacementScorer(PlacementRequestV2(board=board, contract=contract, benders_cuts=best.benders_cuts))
@@ -425,16 +600,63 @@ class CounterfactualOrchestratorV2:
             if aligned != best.placement:
                 audit = audit_board_v2(board, aligned, best.routing.result, contract, target_nets=target_nets,
                                        target_endpoints=target_endpoints, rigid_edge_unlocks=best.rigid_edge_unlocks)
-                accept = audit.lexicographic_key()[0] == 0 and accepts_trial(best.audit, audit, allow_equal=True)
+                best.working_branch = Solution(aligned, best.routing, audit, best.rigid_edge_unlocks)
+                accept, reason, deltas = accepts_trial(best.audit, audit, source_audit, allow_equal=True)
                 best.trials.append(dict(round=self.rounds + 1, action="tex_box_glue", accepted=accept,
+                                        rejection_reason=reason, deltas=deltas,
                                         nets=[], score=audit.lexicographic_key(), witness=None))
                 if accept:
-                    best.placement, best.audit = aligned, audit
+                    best.promote()
                     _refresh_feedback(best.routing, audit)
+                    best.routing.feedback.witnesses = _observations(board, contract, aligned, best.routing, audit)
+                else:
+                    best.working_branch = None
                 if capture_snapshots:
                     best.snapshots.append(build_snapshot(board, contract, best.placement, best.routing, best.audit,
                                                          self.rounds + 1, "tex_box_glue", accept))
         return best
+
+    def _shortlist(self, best, request, top, counts, active, advisor, tabu, key, cutoff, stop):
+        board, contract = request.board, request.contract
+        step = .5 ** min(3, request.iteration - 1)
+        scorer = PlacementScorer(request)
+        actions = self._candidates(best, request, top, counts, step, active)
+        checked, seen = [], set()
+        for trial in actions:
+            if monotonic() >= cutoff and checked:
+                break
+            subset, window = self._affected(board, contract, best, trial, active, top)
+            token = (key, pose_digest(trial.placement.poses), tuple(sorted(subset)),
+                     trial.action == "reroute_branch", tuple(sorted(trial.unlocks)))
+            if token in seen or token in tabu or not subset:
+                continue
+            seen.add(token)
+            if (trial.placement == best.placement and not request.benders_cuts
+                    or scorer.legal(trial.placement, trial.unlocks, source_audit=best.source_audit)):
+                checked.append((scorer.coarse(trial.placement), trial, token, subset, window))
+        checked.sort(key=lambda item: (item[1].action != "joint_window_cpsat",
+                                       item[0], item[1].action != "port_channel_preview"))
+        checked = checked[:self.candidate_limit]
+        routing_fault = top is not None and top.kind in {"unconnected_endpoint", "pad_escape_blocked"}
+        # Score either every shortlisted item or none, so a mid-sort clock tick never inverts order.
+        score_channels = monotonic() < cutoff
+        channel_scores = {
+            token: (scorer.channel_score(trial.placement) if score_channels else 0.)
+            for _, trial, token, _, _ in checked
+        }
+
+        def priority(item):
+            coarse, trial, token, _, _ = item
+            return (trial.action != "joint_window_cpsat", coarse[0],
+                    routing_fault and trial.action != "reroute_branch",
+                    coarse[1], coarse[2] + channel_scores[token], trial.action != "port_channel_preview")
+
+        checked.sort(key=priority)
+        ranked = None
+        if advisor and top and advisor.config.max_l1_calls and monotonic() < stop:
+            ranked = _rank_trials(advisor, checked, scorer, best, top, counts.get(top.signature, 0),
+                                  channel_scores)
+        return checked, ranked
 
     def _try_waiver(self, best, request, witness, waiver, deadline):
         from ..placer.cpsat_placer import CPSATPlacementEngineV2, NoLegalPlacement
@@ -454,24 +676,26 @@ class CounterfactualOrchestratorV2:
         event.applied = True
         action = f"equity:{waiver.waived_rule}"
         entry = dict(round=request.iteration, action=action, accepted=False, nets=request.target_nets,
-                     score=None, witness=witness.signature)
+                     score=None, witness=witness.signature, deltas={}, rejection_reason="")
         best.trials.append(entry)
         try:
             with measure("placement_ms"):
                 plan = CPSATPlacementEngineV2().place(local)
         except NoLegalPlacement:
-            entry["reason"] = "no_legal_placement"
+            entry["rejection_reason"] = "no_legal_placement"
             return None
         remaining = deadline - monotonic()
         if remaining <= 0:
-            entry["reason"] = "timeout"
+            entry["rejection_reason"] = "timeout"
             return None
         routing, audit = route_and_audit(
             self.router, board, contract, plan, request.target_nets, request.target_endpoints,
-            iteration=request.iteration, time_budget_s=remaining, unlocks=best.rigid_edge_unlocks,
+            iteration=request.iteration, time_budget_s=min(2., .8 * remaining), unlocks=best.rigid_edge_unlocks,
         )
         score = entry["score"] = audit.lexicographic_key()
-        if score[0] or score[1] >= best.audit.lexicographic_key()[1] or not accepts_trial(best.audit, audit):
+        accept, reason, entry["deltas"] = accepts_trial(best.audit, audit, best.source_audit)
+        if not accept or score[1] >= best.audit.lexicographic_key()[1]:
+            entry["rejection_reason"] = reason or "waiver_no_tier1_gain"
             return None
         entry["accepted"] = event.verified_improved = True
         best.contract = contract
@@ -480,25 +704,32 @@ class CounterfactualOrchestratorV2:
 
     @staticmethod
     def _prioritize(witnesses, audit):
-        polarity = 1 if any(not pair.flow_chain_pass for pair in audit.diff_pair_reports) else 5
-        order = {"diff_pair_sweep_blocked": 0, "diff_pair_polarity_cross": polarity, "keepout_clearance": 1,
-                 "copper_clearance": 1, "unconnected_endpoint": 2, "decoupling_detour": 3,
-                 "pad_escape_blocked": 4, "channel_overflow": 6, "solver_timeout": 7}
-        return min(witnesses, key=lambda w: (order[w.kind], -w.overflow_mm, w.signature), default=None)
+        return min(witnesses, key=lambda w: (witness_priority(w, audit), -w.overflow_mm, w.signature), default=None)
 
     def _candidates(self, best, request, witness, counts, step, active):
         board, contract, plan = request.board, request.contract, best.placement
         unlocks = best.rigid_edge_unlocks
         candidates = []
         joint = self.placer.describe().supports_local_window
-        if request.iteration == 1 and not (joint and request.benders_cuts):
+        if request.iteration == 1 and not best.scheduling and not (joint and request.benders_cuts):
             action = "cpsat_preview" if joint else "port_channel_preview"
+            both = bool(joint and best.audit.unconnected_endpoints and request.target_nets)
+            preview_req = (request.model_copy(update={"time_budget_s": request.time_budget_s * 0.5})
+                           if both and request.time_budget_s else request)
             with measure("placement_ms"):
-                candidates.append(Trial(action, self.placer.place(request), unlocks=unlocks))
+                try:
+                    proposal = self.placer.place(preview_req)
+                except ValueError as exc:
+                    from ..placer.cpsat_placer import NoLegalPlacement
+
+                    if not isinstance(exc, NoLegalPlacement):
+                        raise
+                else:
+                    candidates.append(Trial(action, proposal, unlocks=unlocks))
                 # A global legal placement can still strand a pad when protected
                 # layers leave fewer escape directions. Compare a channel-aware seed.
-                if joint and best.audit.unconnected_endpoints and request.target_nets:
-                    proposal = PortChannelPlacerV2().place(request)
+                if both:
+                    proposal = PortChannelPlacerV2().place(preview_req)
                     candidates.append(Trial("port_channel_preview", proposal, unlocks=unlocks))
         if witness is None:
             return candidates
@@ -582,7 +813,7 @@ class CounterfactualOrchestratorV2:
         return {net for count, net in sorted(shared, key=lambda item: (-item[0], item[1]))[:2] if count > 1}
 
     @staticmethod
-    def _affected(board, contract, best, trial, active):
+    def _affected(board, contract, best, trial, active, witness=None):
         original = pose_map(board, best.placement)
         moved = {p.comp_id for p in trial.placement.poses if p != original[p.comp_id]}
         nets = trial.nets | {p.net for comp in board.components if comp.id in moved for p in comp.pads}
@@ -591,6 +822,15 @@ class CounterfactualOrchestratorV2:
             if linked & nets:
                 nets |= linked
         nets &= active
+        # Distinct hotspots on a global net must not schedule identical
+        # board-wide ripups. Keep placement changes and paired chains whole.
+        if witness and not moved and trial.action == "reroute_branch":
+            fanout = Counter(p.net for c in board.components for p in c.pads if p.net in nets)
+            paired = {n for pair in contract.diff_pairs for n in (pair.positive_net, pair.negative_net)}
+            if not nets.intersection(paired) and any(count >= 8 for count in fanout.values()):
+                x, y, u, v = witness.region_bbox.bounds
+                cx, cy = (x + u) / 2, (y + v) / 2
+                return nets, BBox2D.from_bounds((cx - 6, cy - 6, cx + 6, cy + 6))
         points = [(pose.x_mm, pose.y_mm) for pose in (*original.values(), *trial.placement.poses)
                   if pose.comp_id in moved]
         points.extend((comp.x_mm, comp.y_mm) for comp in board.components if any(p.net in nets for p in comp.pads))

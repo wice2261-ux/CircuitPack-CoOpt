@@ -98,6 +98,7 @@ class RoutingRequestV2(ProtocolModel):
     channel_loads: list[ChannelEdgeLoad] = Field(default_factory=list)
     channel_prices: dict[str, float] = Field(default_factory=dict)
     channel_regions: dict[str, BBox2D] = Field(default_factory=dict)
+    channel_region_layers: dict[str, int] = Field(default_factory=dict)
     time_budget_s: float | None = Field(default=None, gt=0)
 
 

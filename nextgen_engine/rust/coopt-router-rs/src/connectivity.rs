@@ -1,12 +1,13 @@
 //! Score and repair only certified islands of the visible routing.
 use crate::{
-    geometry::{segment_distance, Pad, Pt, Shape},
+    geometry::{Pad, Pt},
     protocol::*,
     transaction::ImmutableBase,
     views::{pad_key, ElectricalConnectivityView},
     Session,
 };
 use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
 pub(crate) fn disconnected<'a>(
     run: &mut Session,
     repair: bool,
@@ -17,6 +18,12 @@ pub(crate) fn disconnected<'a>(
     let terminals = view.terminals();
     let mut errors = BTreeMap::new();
     let mut changed = false;
+    let pairs = arr(&run.req["contract"]["diff_pairs"]);
+    let paired = |net: &str| {
+        pairs
+            .iter()
+            .any(|p| p["positive_net"] == net || p["negative_net"] == net)
+    };
     for (&n, pads) in nets {
         if pads.len() < 2 {
             continue;
@@ -30,20 +37,12 @@ pub(crate) fn disconnected<'a>(
         if size < pads.len() {
             // One final search between actual copper islands can recover a
             // trapped centre by approaching another edge of the same land.
-            if repair
-                && !arr(&run.req["contract"]["diff_pairs"])
-                    .iter()
-                    .any(|v| v["positive_net"] == n || v["negative_net"] == n)
-            {
+            if repair && !paired(n) {
                 let rule = rule(run.req, n);
                 let mut taps = view.taps(n);
                 for (i, p) in pads.iter().enumerate() {
                     let g = taps.entry(roots[i]).or_default();
-                    if roots[i] == best && size > 1 {
-                        g.extend(crate::terminal(p));
-                    } else {
-                        g.extend(land_contacts(run, p, rule))
-                    }
+                    g.extend(crate::terminal(p, &run.world, rule));
                 }
                 if let Some(mut tree) = taps.remove(&best) {
                     for (other, g) in taps {
@@ -67,45 +66,73 @@ pub(crate) fn disconnected<'a>(
             );
         }
     }
+    // Retry the complete pair atomically against the final certified islands.
+    // A lane may only be patched inside this paired transaction.
+    if repair && errors.keys().any(|n| paired(n)) && Instant::now() < run.deadline {
+        let lands: Vec<_> = nets
+            .iter()
+            .filter(|(n, _)| paired(n))
+            .flat_map(|(_, pads)| pads.iter().copied().cloned())
+            .collect();
+        let (tracks, vias) = crate::diff_pair::route(
+            run.req,
+            &run.world,
+            &lands,
+            &run.tracks,
+            &run.vias,
+            run.deadline
+                .min(Instant::now() + Duration::from_millis(400)),
+        );
+        changed |= !tracks.is_empty() || !vias.is_empty();
+        for track in tracks {
+            run.add(track, false);
+        }
+        for via in vias {
+            run.add(via, true);
+        }
+    }
     if changed {
         disconnected(run, false, nets)
     } else {
-        let failed = view
-            .constraints
+        // Only report lengths measured on the final certain partition.
+        run.failures.retain(|f| f["code"] != "LengthBudgetExceeded");
+        let caps = arr(&run.req["contract"]["decoupling"]);
+        let in_scope = |cap: &serde_json::Value| {
+            ["cap_endpoint", "target_endpoint"]
+                .iter()
+                .all(|&key| nets.contains_key(s(&cap[key]["net"])))
+        };
+        for (i, d, limit) in view.over_length {
+            let cap = &caps[i];
+            if !in_scope(cap) {
+                continue;
+            }
+            run.failure(
+                s(&cap["cap_endpoint"]["net"]),
+                crate::FailureCode::LengthBudgetExceeded,
+            );
+            let f = run.failures.last_mut().unwrap();
+            f["constraint_id"] = format!("decoupling:{i}").into();
+            f["length_mm"] = d.into();
+            f["limit_mm"] = limit.into();
+        }
+        let failed = caps
             .iter()
-            .filter(|(id, state)| {
-                (id.starts_with("diff_pair:") || id.starts_with("decoupling:"))
-                    && state.as_str() != "ok"
-            })
+            .enumerate()
+            .filter(|(_, cap)| in_scope(cap))
+            .map(|(i, _)| format!("decoupling:{i}"))
+            .chain(
+                pairs
+                    .iter()
+                    .filter(|pair| {
+                        ["positive_net", "negative_net"]
+                            .iter()
+                            .all(|&key| nets.contains_key(s(&pair[key])))
+                    })
+                    .map(|pair| format!("diff_pair:{}", s(&pair["name"]))),
+            )
+            .filter(|id| view.constraints.get(id).is_some_and(|state| state != "ok"))
             .count();
         (errors, failed)
     }
-}
-
-fn land_contacts(run: &Session, p: &Pad, rule: Rule) -> crate::Group {
-    let mut contacts = crate::terminal(p);
-    let net = run.world.bind(&p.net);
-    for d in 0..16 {
-        let angle = d as f64 * std::f64::consts::PI / 8.;
-        for i in (1..=24).rev() {
-            let a = (
-                p.p.0 + i as f64 * 0.05 * angle.cos(),
-                p.p.1 + i as f64 * 0.05 * angle.sin(),
-            );
-            let r = rule.width * 0.4;
-            let hits = match &p.shape {
-                Shape::Segment(c, b) => segment_distance(*c, *b, a, a) < p.radius + r,
-                Shape::Area(poly) => poly.touches(a, a, r),
-            };
-            if hits {
-                for &l in &p.layers {
-                    if run.world.validate_track(net, l, a, a, rule.width) {
-                        contacts.push((a, l))
-                    }
-                }
-                break;
-            }
-        }
-    }
-    contacts
 }

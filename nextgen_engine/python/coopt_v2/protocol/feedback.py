@@ -8,6 +8,7 @@ from typing import Literal
 from pydantic import Field, model_validator
 
 from .consistency import SolveStatus
+from .constraints import TypedEndpointRef
 from .board import BBox2D, BoardIRv2, ProtocolModel, TrackV2, ViaV2
 
 EvidenceLevel = Literal["HEURISTIC_CONGESTION", "OBSERVED_GEOM_VIOLATION", "CAPACITY_CUT_PROOF"]
@@ -31,6 +32,13 @@ class ConflictWitness(ProtocolModel):
     pose_digest: str = ""
     assumptions: list[str] = Field(default_factory=list)
     blocking_comp_ids: list[str] = Field(default_factory=list)
+    blocking_object_ids: list[str] = Field(default_factory=list)
+    constraint_id: str = ""
+    cap_endpoint: TypedEndpointRef | None = None
+    target_endpoint: TypedEndpointRef | None = None
+    actual_len_mm: float | None = None
+    max_routed_len_mm: float | None = None
+    excess_mm: float | None = None
     suggested_actions: list[str] = Field(default_factory=list)
 
     @model_validator(mode="after")
@@ -38,6 +46,8 @@ class ConflictWitness(ProtocolModel):
         if not self.signature:
             bucket = [floor(value) for value in self.region_bbox.bounds]
             values = [self.kind, sorted(set(self.object_refs)), sorted(set(self.layer_ids)), bucket]
+            if self.constraint_id or self.blocking_object_ids:
+                values.extend([self.constraint_id, sorted(set(self.blocking_object_ids))])
             self.signature = hashlib.sha256(json.dumps(values, ensure_ascii=False).encode("utf-8")).hexdigest()
         return self
 
@@ -81,6 +91,10 @@ class DecouplingFeedback(ProtocolModel):
 
 class Feedbackv2(ProtocolModel):
     solve_status: SolveStatus = "unverified"
+    # Diagnostics from individual attempts may survive a successful retry.
+    # Keep extension fields (including nested blocker data) intact on relay.
+    route_failures: list[dict] = Field(default_factory=list)
+    search_metrics: dict[str, int] = Field(default_factory=dict)
     iteration: int = 0
     converged: bool = False
     routed_ratio: float = Field(default=0, ge=0, le=1)
@@ -93,6 +107,15 @@ class Feedbackv2(ProtocolModel):
     unconnected_endpoints: list[str] = Field(default_factory=list)
     decoupling_stats: list[DecouplingFeedback] = Field(default_factory=list)
     notes: list[str] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def check_search_evidence(self):
+        for failure in self.route_failures:
+            if failure.get("solve_status") not in (
+                "budget_exhausted", "candidate_truncated", "search_exhausted", "unverified",
+            ) or failure.get("evidence_level") == "CAPACITY_CUT_PROOF":
+                raise ValueError("A failed search attempt cannot certify feasibility or a capacity cut")
+        return self
 
 
 class RoutingResultV2(ProtocolModel):

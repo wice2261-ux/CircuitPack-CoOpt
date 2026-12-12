@@ -10,6 +10,8 @@ use std::collections::HashMap;
 // Leave room for writeback rounding while allowing exact class-pitch lanes.
 // After subtracting this tolerance we must still reject physical contact.
 const EPS: f64 = 1e-8;
+// An unauthorized bore must *clear* the pad after millimetre quantization.
+const BORE_PAD_MARGIN: f64 = 1e-3;
 
 use crate::geometry::{segment_distance, DrillShape};
 use crate::protocol::{via_land, LayerOperationPolicy, Permission, ResolvedRule, Vip};
@@ -171,18 +173,25 @@ impl Copper {
             }
             _ => Mask::Unknown,
         };
+        let authorization =
+            rules.vip != Vip::Forbidden && smd.authorized.unwrap_or(rules.vip == Vip::Allow);
         ViaPadInteraction {
             copper_relation: relation(r),
-            drill_relation: relation(d),
+            drill_relation: if !authorization && gap > d && gap - d <= BORE_PAD_MARGIN + EPS {
+                Relation::Intersect
+            } else {
+                relation(d)
+            },
             mask_relation,
-            authorization: rules.vip != Vip::Forbidden
-                && smd.authorized.unwrap_or(rules.vip == Vip::Allow),
+            authorization,
         }
     }
 }
 
 #[derive(Clone)]
 struct Copper {
+    object_id: String,
+    routed: bool,
     envelope: AABB<[f64; 2]>,
     shape: Shape,
     radius: f64,
@@ -309,7 +318,7 @@ impl Layer {
         let area = envelope(Bounds::around(
             a,
             b,
-            (r + own).max(drill_reach).max(mask_reach) + EPS,
+            (r + own).max(drill_reach + BORE_PAD_MARGIN).max(mask_reach) + EPS,
         ));
         self.copper
             .locate_in_envelope_intersecting(&area)
@@ -413,6 +422,7 @@ impl World {
             }
         }
         for pad in transform_pads(request, false) {
+            let pad_id = crate::views::pad_key(&pad);
             if let Some(shape) = pad.drill {
                 world.drills.0.insert(DrillItem {
                     shape,
@@ -424,6 +434,7 @@ impl World {
                 });
             }
             world.insert(
+                (&pad_id, false),
                 &pad.net,
                 &pad.layers,
                 pad.shape,
@@ -460,6 +471,7 @@ impl World {
                             || matches!(label(&region["fill_validity"]), "valid" | "rebuilt")) =>
                 {
                     world.insert(
+                        (label(&region["region_id"]), false),
                         label(&region["net"]),
                         &layers,
                         Shape::Area(shape),
@@ -534,8 +546,32 @@ impl World {
     pub fn zone(&self, net: &str, layer: i64, p: Pt) -> Option<usize> {
         self.zones(net, layer, p, p, 0.).into_iter().next()
     }
+    pub(crate) fn local_copper(
+        &self,
+        layer: i64,
+        area: Bounds,
+    ) -> Vec<(&str, &str, &Shape, f64, f64, bool)> {
+        let Some((_, plane)) = self.layers.iter().find(|(l, _)| *l == layer) else {
+            return Vec::new();
+        };
+        plane
+            .copper
+            .locate_in_envelope_intersecting(&envelope(area))
+            .map(|c| {
+                (
+                    c.object_id.as_str(),
+                    c.net.as_str(),
+                    &c.shape,
+                    c.radius,
+                    c.clearance,
+                    c.routed,
+                )
+            })
+            .collect()
+    }
     fn insert(
         &mut self,
+        (object_id, routed): (&str, bool),
         net: &str,
         layers: &[i64],
         shape: Shape,
@@ -550,6 +586,8 @@ impl World {
             Shape::Area(poly) => Bounds::around(poly.bounds.0, poly.bounds.1, radius + margin),
         };
         let item = Copper {
+            object_id: object_id.to_owned(),
+            routed,
             envelope: envelope(bounds),
             shape,
             radius,
@@ -567,6 +605,7 @@ impl World {
     pub fn add_track(&mut self, t: &Value) {
         for edge in track_points(t).windows(2) {
             self.insert(
+                (label(&t["id"]), true),
                 label(&t["net"]),
                 &[t["layer_id"].as_i64().unwrap_or(1)],
                 Shape::Segment(edge[0], edge[1]),
@@ -604,6 +643,7 @@ impl World {
             })
         }
         self.insert(
+            (label(&v["id"]), true),
             if unknown { "" } else { label(&v["net"]) },
             &layers,
             Shape::Segment(p, p),
@@ -841,6 +881,16 @@ mod tests {
         assert_eq!(probe("stack"), None);
         assert_eq!(probe("other"), Some("base"));
         assert!(!w.via("power", (0., 0.), 0.6));
+    }
+
+    #[test]
+    fn unauthorized_bore_needs_positive_margin_even_for_same_net() {
+        let w = World::new(&json!({"board":{"components":[{"x_mm":1.,"pads":[
+            {"net":"n","layer_id":1,"width_mm":0.4,"height_mm":0.4}]}]}}));
+        for x in [0.65, 0.649, 1.35, 1.351] {
+            assert!(!w.validate_via(w.bind("n"), (x, 0.), 0.6, 0.3));
+        }
+        assert!(w.validate_via(w.bind("n"), (0.648, 0.), 0.6, 0.3));
     }
 
     #[test]

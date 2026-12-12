@@ -100,6 +100,7 @@ class Search:
         self.hints = request.layer_hints
         self.price_areas = []
         load_layers = {load.edge_id: frozenset(load.layer_ids) for load in request.channel_loads}
+        load_layers.update({key: frozenset([layer]) for key, layer in request.channel_region_layers.items()})
         for edge_id, price in request.channel_prices.items():
             bounds = request.channel_regions.get(edge_id)
             if price > 0 and bounds:

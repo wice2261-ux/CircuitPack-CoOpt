@@ -40,7 +40,8 @@ def build_v2_report_payload(board, contract, coopt_result, *, comparison=None, a
                 witnesses=_dump(result.routing.feedback.witnesses),
                 channel_loads=_dump(result.routing.feedback.channel_loads),
                 advisor_decisions=_dump(result.advisor_decisions), equity_waivers=_dump(result.equity_waivers),
-                trials=result.trials, comparison=comparison, ablation=ablation)
+                trials=result.trials, solution_states=result.solution_states(), hotspot_schedule=result.scheduling,
+                comparison=comparison, ablation=ablation)
 
 
 def render_coopt_v2_report_html(payload: dict, output_path: Path | None = None) -> str:

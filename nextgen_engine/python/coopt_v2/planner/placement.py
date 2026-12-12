@@ -3,9 +3,10 @@
 from collections import defaultdict
 from itertools import product
 from math import hypot
+from time import monotonic
 
-from .._geometry import pad_center_world, pose_digest
-from ..eval.auditor import AuditReportV2, _outline, _placement_checks
+from .._geometry import courtyard_world, pad_center_world, pose_digest
+from ..eval.auditor import AuditReportV2, _outline, _placement_checks, _record_defect_geometry
 from ..eval.copper import _pad_copper, nearby_copper
 from ..protocol import ComponentPoseV2, EngineCapabilities, PlacementEngineV2, PlacementPlanV2
 from ..waivers import effective_contract
@@ -82,6 +83,10 @@ class PlacementScorer:
         self.request = request
         self.board, self.contract = request.board, effective_contract(request.board, request.contract)
         self.outline, self.cutouts = _outline(self.board)
+        self._pose_keys = {}
+        self._courtyards = {}
+        self._copper = {}
+        self._channel_cache = {}
         self.pads = {}
         narrowed = {e.net for e in request.target_endpoints}
         explicit = {(e.comp_id, e.pad_number, e.pad_id, e.net) for e in request.target_endpoints}
@@ -93,13 +98,36 @@ class PlacementScorer:
                 if pad.net and (request.target_nets is None or pad.net in request.target_nets):
                     self.pads[key] = pad
 
-    def legal(self, plan, unlocks=(), affected_nets=None):
+    def legal(self, plan, unlocks=(), affected_nets=None, *, source_audit=None):
         poses = pose_map(self.board, plan)
+        # Keep only the last pose per component. Recheck all spatial pairs with
+        # the auditor's and nearby_copper's STRtrees, including unchanged defects.
+        for comp in self.board.components:
+            pose = poses[comp.id]
+            key = pose.x_mm, pose.y_mm, pose.angle_deg, pose.layer
+            if self._pose_keys.get(comp.id) != key:
+                self._courtyards[comp.id] = courtyard_world(comp, pose)
+                self._copper.pop(comp.id, None)
+                self._pose_keys[comp.id] = key
         report = AuditReportV2()
-        _placement_checks(self.board, self.board, poses, self.contract, self.outline, self.cutouts, report, unlocks)
+        _placement_checks(self.board, self.board, poses, self.contract, self.outline, self.cutouts, report, unlocks,
+                          courtyards=self._courtyards)
         if report.lexicographic_key()[:2] != (0, 0):
-            return False
-        pads = list(_pad_copper(self.board, poses))
+            if source_audit is None:
+                return False
+            _record_defect_geometry(report, poses, ())
+            changes = report.compare_defects(source_audit)
+            if changes.new or changes.worsened:
+                return False
+        # Defer pad construction until after courtyard/lock rejection.
+        missing = [c for c in self.board.components if c.id not in self._copper]
+        if missing:
+            changed = self.board.model_copy(update={"components": missing})
+            by_component = {c.id: [] for c in missing}
+            for pad in _pad_copper(changed, poses):
+                by_component[pad.endpoint[0]].append(pad)
+            self._copper.update(by_component)
+        pads = [pad for c in self.board.components for pad in self._copper[c.id]]
         if any(pads[a].net != pads[b].net and (pads[a].net or pads[b].net)
                and pads[a].geometry.intersects(pads[b].geometry) for a, b, _ in nearby_copper(pads, 0)):
             return False
@@ -158,13 +186,18 @@ class PlacementScorer:
         )
 
     def channel_score(self, plan):
+        key = pose_digest(plan.poses)
+        if key in self._channel_cache:
+            return self._channel_cache[key]
         hints = assign_layer_hints(self.board, plan, self.contract, self.request.target_nets,
                                    target_endpoints=self.request.target_endpoints)
         graph = build_channel_graph(self.board, plan, self.contract, self.request.target_nets, hints,
                                     target_endpoints=self.request.target_endpoints)
         pricing = price_channel_congestion(graph)
         disconnected = sum(w.demand_mm for w in pricing.witnesses if w.witness_id.startswith("corridor:"))
-        return sum(load.overflow_mm for load in pricing.loads) + disconnected + len(graph.unavailable_ports) * 0.2
+        value = sum(load.overflow_mm for load in pricing.loads) + disconnected + len(graph.unavailable_ports) * 0.2
+        self._channel_cache[key] = value
+        return value
 
 
 class HPWLOnlyPlacerV2(PlacementEngineV2):
@@ -176,10 +209,13 @@ class HPWLOnlyPlacerV2(PlacementEngineV2):
                                   supports_rigid_rotation=True, supports_benders_cuts=True)
 
     def place(self, request):
+        deadline = monotonic() + request.time_budget_s if request.time_budget_s else float("inf")
         scorer = PlacementScorer(request)
         plan = request.previous_placement or PlacementPlanV2.from_board(request.board)
         score = scorer.hpwl(scorer.positions(plan))
         for _, members in movable_blocks(request.board, request.contract, request.target_nets):
+            if monotonic() >= deadline:
+                break
             for step in (0.75, 0.35):
                 best, best_score = plan, score
                 for x, y in product((-step, 0.0, step), repeat=2):
@@ -201,10 +237,13 @@ class PortChannelPlacerV2(HPWLOnlyPlacerV2):
         return super().describe().model_copy(update={"engine_name": "port_channel_placer"})
 
     def place(self, request):
+        deadline = monotonic() + request.time_budget_s if request.time_budget_s else float("inf")
         scorer = PlacementScorer(request)
         plan = request.previous_placement or PlacementPlanV2.from_board(request.board)
         score = scorer.coarse(plan)
         for group, members in movable_blocks(request.board, request.contract, request.target_nets):
+            if monotonic() >= deadline:
+                break
             candidates = []
             if group is None or group.allow_rotation:
                 candidates.extend(rotate_rigid_group(request.board, plan, group, angle) if group else
@@ -225,9 +264,12 @@ class PortChannelPlacerV2(HPWLOnlyPlacerV2):
                      if (value := scorer.coarse(candidate)) < score and scorer.legal(candidate)]
             if legal:
                 value, best = min(legal, key=lambda item: item[0])
-                # Reserve exact channel scoring for the two best coarse placements.
-                old_overflow, new_overflow = scorer.channel_score(plan), scorer.channel_score(best)
-                if (*value[:2], value[2] + new_overflow) < (*score[:2], score[2] + old_overflow):
+                if value[:2] < score[:2]:
                     plan, score = best, value
+                else:
+                    # Reserve exact channel scoring for the two best coarse placements.
+                    old_overflow, new_overflow = scorer.channel_score(plan), scorer.channel_score(best)
+                    if (*value[:2], value[2] + new_overflow) < (*score[:2], score[2] + old_overflow):
+                        plan, score = best, value
         return plan.model_copy(update={"engine_name": self.describe().engine_name,
                                        "iteration": request.iteration, "score": score[2]})

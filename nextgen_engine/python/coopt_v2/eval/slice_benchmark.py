@@ -176,7 +176,8 @@ def run_slice_benchmark(project, *, perturbed=False, out_dir=None, validate=Fals
         arms={name: _metrics(result, duration, evaluate_port_inversions(
             board, result.placement, contract, nets, target_endpoints=endpoints,
         )) for name, result, duration in zip(ARM_NAMES, results, elapsed)},
-        counterfactual_trials=results[-1].trials,
+        counterfactual_trials=results[-1].trials, solution_states=results[-1].solution_states(),
+        hotspot_schedule=results[-1].scheduling,
     )
     if out_dir is not None or validate:
         out_dir = Path(out_dir or "work_temp/coopt-v2/p2_slice_out")

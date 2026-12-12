@@ -17,8 +17,8 @@ use std::{
 };
 
 const CONTACT_TOL_MM: f64 = 0.002;
-const WRITEBACK_ERROR_MM: f64 = 0.0005;
-fn uncertainty(r: f64, arc: bool) -> f64 {
+pub(crate) const WRITEBACK_ERROR_MM: f64 = 0.0005;
+pub(crate) fn uncertainty(r: f64, arc: bool) -> f64 {
     WRITEBACK_ERROR_MM
         + r * (1. - (std::f64::consts::PI / 128.).cos())
         + if arc { 0.0005 } else { 0. }
@@ -362,7 +362,7 @@ impl WorldView<'_> {
     }
 }
 
-fn classify(gap: f64, bound: f64) -> PhysicalState {
+pub(crate) fn classify(gap: f64, bound: f64) -> PhysicalState {
     if gap < -bound {
         PhysicalState::CertainContact
     } else if gap <= bound.max(CONTACT_TOL_MM) + 1e-12 {
@@ -441,6 +441,8 @@ pub struct ElectricalConnectivityView {
     pub compat_partition: Partition,
     pub islands: Partition,
     pub constraints: BTreeMap<String, String>,
+    pub(crate) over_length: Vec<(usize, f64, f64)>,
+    pub(crate) measured: BTreeMap<usize, f64>,
     pub dependencies: ResourceDependencyView,
     pub evidence: Vec<ContactEvidence>,
     pub g_certain: Graph,
@@ -451,6 +453,13 @@ pub struct ElectricalConnectivityView {
 }
 impl ElectricalConnectivityView {
     pub fn new(world: &WorldView) -> Self {
+        Self::build(world, None)
+    }
+    /// Candidate scoring only. Commit still checks the entire visible world.
+    pub(crate) fn on_net(world: &WorldView, net: &str) -> Self {
+        Self::build(world, Some(net))
+    }
+    fn build(world: &WorldView, only_net: Option<&str>) -> Self {
         let version = world.version();
         let req = world.request();
         let board = &req["board"];
@@ -491,6 +500,9 @@ impl ElectricalConnectivityView {
                 .is_some_and(|v| **v == o.data)
         };
         for o in objects {
+            if only_net.is_some_and(|n| o.data["net"] != n) {
+                continue;
+            }
             let baseline = match o.kind {
                 ObjectKind::Pad => !moved.contains(o.pad.as_ref().unwrap().comp.as_str()),
                 ObjectKind::Zone => true,
@@ -614,6 +626,8 @@ impl ElectricalConnectivityView {
             compat_partition: partition(&nodes, &components(&g_compat), true),
             islands: partition(&nodes, &roots, false),
             constraints: BTreeMap::new(),
+            over_length: Vec::new(),
+            measured: BTreeMap::new(),
             dependencies,
             evidence,
             g_certain,
@@ -622,7 +636,7 @@ impl ElectricalConnectivityView {
             nodes,
             roots,
         };
-        result.constraints = result.evaluate(&req["contract"]);
+        result.constraints = result.evaluate(&req["contract"], only_net);
         result
     }
 
@@ -1014,6 +1028,22 @@ impl RoutedLengthView {
         }
     }
     /// None includes paths that require historical ambiguity or plane travel.
+    /// All reachable contacts for a residual budget, in one Dijkstra pass.
+    pub(crate) fn distances_from(&self, from: &str) -> BTreeMap<&str, f64> {
+        let Some(ids) = self.names.get(from) else {
+            return BTreeMap::new();
+        };
+        let best = self.search(ids);
+        self.names
+            .iter()
+            .filter_map(|(name, ids)| {
+                ids.iter()
+                    .filter_map(|&id| best.get(&(id, 0)))
+                    .min()
+                    .map(|&ticks| (name.as_str(), ticks as f64 / UNITS))
+            })
+            .collect()
+    }
     pub fn routed_distance(&self, from: &str, to: &str) -> Option<f64> {
         let best = self.search(self.names.get(from)?);
         self.names
@@ -1170,7 +1200,7 @@ impl ElectricalConnectivityView {
         let name = names.next()?;
         names.all(|other| other == name).then(|| name.clone())
     }
-    fn evaluate(&self, contract: &Value) -> BTreeMap<String, String> {
+    fn evaluate(&mut self, contract: &Value, only_net: Option<&str>) -> BTreeMap<String, String> {
         let mut results = BTreeMap::new();
         let status = |pass: bool| String::from(if pass { "ok" } else { "failed" });
         for (net, p) in &self.partition {
@@ -1189,28 +1219,39 @@ impl ElectricalConnectivityView {
         if !list(&contract["decoupling"]).is_empty() {
             let length = RoutedLengthView::new(self);
             for (i, cap) in list(&contract["decoupling"]).iter().enumerate() {
+                if only_net.is_some_and(|n| cap["cap_endpoint"]["net"] != n) {
+                    continue;
+                }
                 let value = if let (Some(a), Some(b)) = (
                     self.endpoint(&cap["cap_endpoint"]),
                     self.endpoint(&cap["target_endpoint"]),
                 ) {
                     let center =
                         |id: &str| self.nodes.iter().find(|o| o.name == id).unwrap().center;
+                    let limit = cap["max_routed_len_mm"]
+                        .as_f64()
+                        .or(cap["max_dist_mm"].as_f64())
+                        .unwrap_or(2.5);
+                    let measured = length.routed_distance(&a, &b);
+                    if let Some(d) = measured {
+                        self.measured.insert(i, d);
+                    }
+                    if let Some(d) = measured.filter(|&d| d > limit + 1e-9) {
+                        self.over_length.push((i, d, limit));
+                    }
                     status(
                         dist(center(&a), center(&b))
                             <= cap["max_dist_mm"].as_f64().unwrap_or(2.5) + 1e-9
-                            && length.routed_distance(&a, &b).is_some_and(|d| {
-                                d <= cap["max_routed_len_mm"]
-                                    .as_f64()
-                                    .or(cap["max_dist_mm"].as_f64())
-                                    .unwrap_or(2.5)
-                                    + 1e-9
-                            }),
+                            && measured.is_some_and(|d| d <= limit + 1e-9),
                     )
                 } else {
                     "unverified".into()
                 };
                 results.insert(format!("decoupling:{i}"), value);
             }
+        }
+        if only_net.is_some() {
+            return results;
         }
         for pair in list(&contract["diff_pairs"]) {
             let t = IntendedTopologyView::check(self, pair);

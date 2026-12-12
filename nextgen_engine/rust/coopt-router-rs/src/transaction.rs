@@ -3,6 +3,7 @@
 pub use crate::geometry::Bounds;
 use crate::{
     clearance::World,
+    escape::{ExitLeases, Ledger},
     geometry::{active, ids, track_points, transform_pads, Pad, Polygon, Shape},
     protocol::{arr, f, preserved, s, via_land, xy, ResolvedRule},
     views::{ElectricalConnectivityView, IntendedTopologyView},
@@ -162,6 +163,7 @@ pub struct ImmutableBase<'a> {
     drills: DrillIndex,
     resource_users: ResourceUsers,
     reservations: Reservations,
+    exit_leases: ExitLeases,
     preserved_fingerprints: BTreeMap<ObjectId, String>,
     world_revision: WorldRevision,
     next_object: u64,
@@ -177,22 +179,65 @@ impl<'a> ImmutableBase<'a> {
         )
     }
     pub fn from_routing(req: &'a Value, tracks: &[Value], vias: &[Value]) -> Self {
+        let mut base = Self::empty(req);
         let board = &req["board"];
-        let mut base = Self {
+        base.load(board, tracks, vias);
+        base
+    }
+    fn empty(req: &'a Value) -> Self {
+        Self {
             request: req,
             static_rules: OnceLock::new(),
-            layers: active(board),
+            layers: active(&req["board"]),
             objects: vec![],
             derived: BTreeMap::new(),
             copper: BTreeMap::new(),
             drills: DrillIndex::new(),
             resource_users: BTreeMap::new(),
             reservations: Reservations::new(),
+            exit_leases: ExitLeases::default(),
             preserved_fingerprints: BTreeMap::new(),
             world_revision: WorldRevision(0),
             next_object: 1,
             next_txn: 1,
-        };
+        }
+    }
+    // Path admission can transact solely on leases. Routing transactions
+    // restore explicit users by external ID, never by transient storage index.
+    pub(crate) fn resume(
+        req: &'a Value,
+        ledger: &Ledger,
+        routing: Option<(&[Value], &[Value])>,
+    ) -> Self {
+        let mut base = Self::empty(req);
+        base.exit_leases = ledger.exits.clone();
+        base.world_revision = WorldRevision(ledger.revision);
+        if let Some((tracks, vias)) = routing {
+            base.load(&req["board"], tracks, vias);
+            for o in &base.objects {
+                if let Some(r) = base.resource_users.get_mut(&o.id) {
+                    if let Some(users) = ledger.users.get(s(&o.data["id"])) {
+                        r.explicit_users.extend(users.iter().cloned());
+                    }
+                }
+            }
+        }
+        base
+    }
+    pub(crate) fn publish_ledger(&self, ledger: &mut Ledger) {
+        ledger.exits = self.exit_leases.clone();
+        ledger.revision = self.world_revision.0;
+        for o in &self.objects {
+            if let Some(r) = self.resource_users.get(&o.id) {
+                ledger
+                    .users
+                    .insert(s(&o.data["id"]).into(), r.explicit_users.clone());
+            }
+        }
+    }
+    fn load(&mut self, board: &Value, tracks: &[Value], vias: &[Value]) {
+        let req = self.request;
+        let base = self;
         for pad in transform_pads(req, false) {
             let (a, b) = match &pad.shape {
                 Shape::Segment(a, b) => (*a, *b),
@@ -290,7 +335,6 @@ impl<'a> ImmutableBase<'a> {
             }
         }
         base.reindex();
-        base
     }
     fn alloc(&mut self) -> ObjectId {
         let id = ObjectId(self.next_object);
@@ -344,6 +388,7 @@ impl<'a> ImmutableBase<'a> {
             tombstones: HashSet::new(),
             resource_changes: vec![],
             reservation_changes: vec![],
+            exit_leases: None,
             dirty_nets: BTreeSet::new(),
             dirty_constraints: BTreeSet::new(),
             generation: 0,
@@ -364,6 +409,7 @@ pub struct TransactionDelta {
     pub tombstones: HashSet<ObjectId>,
     pub resource_changes: Vec<ResourceChange>,
     pub reservation_changes: Vec<ReservationChange>,
+    exit_leases: Option<ExitLeases>,
     pub dirty_nets: BTreeSet<String>,
     pub dirty_constraints: BTreeSet<String>,
     generation: u64,
@@ -384,7 +430,7 @@ impl<'a> WorldView<'a> {
     // Restrict the dynamic exact-rule projection to an over-approximation
     // of the changed neighbourhood. Include every manufacturing layer,
     // even where the proposed through drill omits an inner annulus.
-    fn validation_world(&self) -> World {
+    fn validation_world(&self, candidates: &[PhysicalObject]) -> World {
         let req = self.request();
         let mut w = self.static_rules().clone();
         let rules = ResolvedRule::new(req, &self.base.layers);
@@ -404,8 +450,8 @@ impl<'a> WorldView<'a> {
             .max(rules.plated)
             + 1e-8;
         // The prefix validator inserts staged objects in sequence below.
-        let mut seen: HashSet<_> = self.added().iter().map(|o| o.id).collect();
-        for obj in self.added().iter().filter(|o| self.visible(o.id)) {
+        let mut seen: HashSet<_> = candidates.iter().map(|o| o.id).collect();
+        for obj in candidates.iter().filter(|o| self.visible(o.id)) {
             let area = Bounds::around(obj.bounds.0, obj.bounds.1, radius);
             for other in self
                 .base
@@ -420,6 +466,24 @@ impl<'a> WorldView<'a> {
             }
         }
         w
+    }
+    /// Recheck a retained via without colliding with its own land/drill.
+    /// A staged via is already certified by the ordered prefix validator at commit.
+    pub(crate) fn reusable_via(&self, via: &PhysicalObject) -> bool {
+        if via.kind != ObjectKind::Via || !self.visible(via.id) {
+            return false;
+        }
+        if self.added().iter().any(|o| o.id == via.id) {
+            return true;
+        }
+        let data = &via.data;
+        let w = self.validation_world(std::slice::from_ref(via));
+        w.validate_via(
+            w.bind(s(&data["net"])),
+            xy(data),
+            f(&data["diameter_mm"]),
+            f(&data["drill_mm"]),
+        )
     }
     pub fn version(&self) -> (WorldRevision, Option<TxnId>, u64) {
         (
@@ -525,6 +589,11 @@ impl<'a> WorldView<'a> {
             }
         }
         out
+    }
+    pub(crate) fn exits(&self) -> &'a ExitLeases {
+        self.delta
+            .and_then(|d| d.exit_leases.as_ref())
+            .unwrap_or(&self.base.exit_leases)
     }
     pub fn constraint_ids(&self, net: &str) -> BTreeSet<String> {
         let contract = &self.request()["contract"];
@@ -733,6 +802,11 @@ impl Transaction<'_, '_> {
             return Err(Rejection::InvalidObject);
         }
         self.dirty(s(&o.data["net"]).to_string());
+        if !bind && self.view().exits().contains_key(user) {
+            let mut remaining = self.view().exits().clone();
+            remaining.remove(user);
+            self.stage_exits(remaining);
+        }
         self.delta.resource_changes.push(change);
         // An empty set is never a reason to GC a committed via.
         if !bind
@@ -762,15 +836,15 @@ impl Transaction<'_, '_> {
         self.delta.generation += 1;
         Ok(())
     }
-    pub fn validate(&self) -> Result<(), Rejection> {
+    pub(crate) fn stage_exits(&mut self, leases: ExitLeases) {
+        self.delta.exit_leases = Some(leases);
+        self.delta.generation += 1;
+    }
+    pub(crate) fn replay_additions(&self, mut w: World) -> Result<(), Rejection> {
         let view = self.view();
-        if self.delta.added.is_empty() && self.delta.tombstones.is_empty() {
-            return Ok(());
-        }
         // Replay the visible prefix through the production exact-rule checker.
         // Each accepted candidate becomes an obstacle for every subsequent
         // candidate, including siblings of the same proposed escape bundle.
-        let mut w = view.validation_world();
         for o in self.delta.added.iter().filter(|o| view.visible(o.id)) {
             let v = &o.data;
             let net = w.bind(s(&v["net"]));
@@ -788,6 +862,27 @@ impl Transaction<'_, '_> {
             }
             o.insert(&mut w);
         }
+        for class in arr(&view.request()["contract"]["net_classes"]) {
+            if view.added().iter().any(|o| {
+                view.visible(o.id)
+                    && o.kind == ObjectKind::Track
+                    && arr(&class["nets"]).contains(&o.data["net"])
+                    && f(&o.data["width_mm"]) + 1e-9 < f(&class["width_mm"])
+            }) {
+                return Err(Rejection::Constraint(format!(
+                    "net_class:{}",
+                    s(&class["name"])
+                )));
+            }
+        }
+        Ok(())
+    }
+    pub fn validate(&self) -> Result<(), Rejection> {
+        let view = self.view();
+        if self.delta.added.is_empty() && self.delta.tombstones.is_empty() {
+            return Ok(());
+        }
+        self.replay_additions(view.validation_world(view.added()))?;
         let before = ElectricalConnectivityView::new(&self.base.view());
         let after = ElectricalConnectivityView::new(&view);
         for obj in self.base.objects.iter().filter(|o| !view.visible(o.id)) {
@@ -806,6 +901,9 @@ impl Transaction<'_, '_> {
             if status == "ok" && after.constraints.get(key) != Some(status) {
                 return Err(Rejection::Constraint(key.clone()));
             }
+        }
+        if let Some(i) = crate::length_budget::regression(&before.measured, &after.measured) {
+            return Err(Rejection::Constraint(format!("decoupling:{i}")));
         }
         // An incomplete net can still lose a previously connected group.
         for (net, groups) in &before.partition {
@@ -830,19 +928,6 @@ impl Transaction<'_, '_> {
             }
         }
         let contract = &view.request()["contract"];
-        for class in arr(&contract["net_classes"]) {
-            if view.added().iter().any(|o| {
-                view.visible(o.id)
-                    && o.kind == ObjectKind::Track
-                    && arr(&class["nets"]).contains(&o.data["net"])
-                    && f(&o.data["width_mm"]) + 1e-9 < f(&class["width_mm"])
-            }) {
-                return Err(Rejection::Constraint(format!(
-                    "net_class:{}",
-                    s(&class["name"])
-                )));
-            }
-        }
         for pair in arr(&contract["diff_pairs"]) {
             let key = format!("diff_pair:{}", s(&pair["name"]));
             if after
@@ -879,6 +964,19 @@ impl Transaction<'_, '_> {
         self.validate()?;
         self.base.resource_users = self.view().resource_users();
         self.base.reservations = self.view().reservations();
+        if let Some(exits) = self.delta.exit_leases {
+            self.base.exit_leases = exits;
+        } else if !self.delta.added.is_empty() || !self.delta.tombstones.is_empty() {
+            // A writer that did not revalidate leases invalidates them.
+            self.base.exit_leases.clear();
+        }
+        let previous = self.base.world_revision;
+        self.base
+            .exit_leases
+            .retain(|_, l| l.world_revision == previous);
+        for lease in self.base.exit_leases.values_mut() {
+            lease.world_revision.0 += 1;
+        }
         self.base.objects.extend(self.delta.added);
         self.base
             .objects
@@ -917,6 +1015,7 @@ pub struct ObservableState {
     pub constraint_results: BTreeMap<String, String>,
     pub resource_users: ResourceUsers,
     pub reservations: Reservations,
+    pub exit_leases: BTreeMap<String, String>,
     pub preserved_fingerprints: BTreeMap<ObjectId, String>,
 }
 
@@ -950,6 +1049,11 @@ pub fn obs_snapshot(view: &WorldView) -> ObservableState {
         constraint_results: graph.constraints,
         resource_users: view.resource_users(),
         reservations: view.reservations(),
+        exit_leases: view
+            .exits()
+            .iter()
+            .map(|(id, l)| (id.clone(), format!("{l:?}")))
+            .collect(),
         preserved_fingerprints: view.base.preserved_fingerprints.clone(),
     }
 }

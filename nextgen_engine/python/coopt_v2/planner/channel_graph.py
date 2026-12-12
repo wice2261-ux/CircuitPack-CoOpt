@@ -45,6 +45,11 @@ class ChannelEdge:
         return tuple(dict.fromkeys((self.a[2], self.b[2])))
 
     @property
+    def layer_id(self) -> int | None:
+        """A transition occupies a via resource, not one planar track layer."""
+        return self.a[2] if self.a[2] == self.b[2] else None
+
+    @property
     def geometry(self):
         path = self.path or (self.a[:2], self.b[:2])
         return LineString(path) if self.length_mm else Point(self.a[:2])

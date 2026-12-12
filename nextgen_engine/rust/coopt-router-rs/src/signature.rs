@@ -56,11 +56,31 @@ pub(crate) fn sha256(data: &[u8]) -> String {
     state.iter().map(|v| format!("{v:08x}")).collect()
 }
 pub fn signature(kind: &str, net: &str, layers: &[i64], bounds: [f64; 4]) -> String {
+    with_resources(kind, net, layers, bounds, "", &Default::default())
+}
+pub fn with_resources(
+    kind: &str,
+    net: &str,
+    layers: &[i64],
+    bounds: [f64; 4],
+    constraint: &str,
+    blockers: &std::collections::BTreeSet<String>,
+) -> String {
     let mut ids = layers.to_vec();
     ids.sort_unstable();
     ids.dedup();
+    let extra = if !constraint.is_empty() || !blockers.is_empty() {
+        let ids = blockers
+            .iter()
+            .map(|id| serde_json::json!(id).to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(", {}, [{ids}]", serde_json::json!(constraint))
+    } else {
+        String::new()
+    };
     let json = format!(
-        "[{}, [{}], {:?}, {:?}]",
+        "[{}, [{}], {:?}, {:?}{extra}]",
         serde_json::json!(kind),
         serde_json::json!(net),
         ids,

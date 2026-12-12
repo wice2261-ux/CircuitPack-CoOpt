@@ -252,12 +252,14 @@ def _outline(board):
     return (unary_union(outlines) if outlines else None), unary_union(cutouts)
 
 
-def _placement_checks(board, baseline, poses, contract, outline, cutouts, report, rigid_edge_unlocks=()):
+def _placement_checks(board, baseline, poses, contract, outline, cutouts, report, rigid_edge_unlocks=(),
+                      *, courtyards=None):
     by_id = {c.id: c for c in board.components}
     refs = {c.designator: c.id for c in board.components} | {c.id: c.id for c in board.components}
     originals = {c.id: ComponentPoseV2.from_component(c) for c in baseline.components}
     fallback = {c.id: ComponentPoseV2.from_component(c) for c in board.components}
-    courtyards = {ref: courtyard_world(comp, poses[ref]) for ref, comp in by_id.items()}
+    if courtyards is None:
+        courtyards = {ref: courtyard_world(comp, poses[ref]) for ref, comp in by_id.items()}
     keepouts = [(r, r.polygon) for r in board.geometry_regions if r.kind == "keepout"]
     buffered_outline = outline.buffer(GEOMETRY_EPS_MM) if outline is not None else None
     fixed = {c.id for c in baseline.components if c.locked} | {c.id for c in board.components if c.locked}

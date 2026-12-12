@@ -281,3 +281,61 @@ checks defect keys against the source and verifies the serialized candidate
 against the in-memory solution. Only a reloaded, strictly connected solution
 with verified manufacturing and passing constraints receives `BestComplete`.
 A safe partial solution reports its inherited and resolved defects.
+
+## P0-C search and escape
+
+`NetClassV2.independent_branches` defaults to false. When true, escape
+allocation excludes shared via candidates and joint pad launches for that
+class. Explicit endpoint intent can further restrict sharing. A planar
+channel price applies to `channel_region_layers[edge_id]`. Older requests
+can supply the layers in matching `channel_loads[].layer_ids`. With no
+layer evidence the price applies across the stack.
+
+Both new feedback fields are optional for older producers.
+
+- `route_failures` defaults to an empty list. Each record identifies the
+  net, failure code, attempt-level `solve_status`, expanded nodes, closest
+  distance and minimum observed margin in mm. Unmeasured distances are
+  null. Each sampled copper blocker has an object ID, net, layer ID and
+  positive clearance deficit in `gap_mm`. A negative `min_margin_mm`
+  represents a shortfall. Attempts in the selected pass can fail even
+  when subsequent repair connects the net. Use the certified partition
+  to evaluate final connectivity.
+- `search_metrics` defaults to an empty dictionary. `expanded_nodes` and
+  `anchor_count` accumulate across passes and retries. `peak_labels` is
+  the maximum arena size in one search. `escape_commits` and
+  `escape_rollbacks` include work in discarded negotiation passes.
+
+Resource and time limits report `budget_exhausted` or
+`candidate_truncated`. Reservation conflicts report `search_exhausted`
+and unknown rules report `unverified`. Search failures never authorize
+permanent cuts. The router only issues a geometric seal witness after
+an independent keepout check and evidence screening.
+
+## P0-D routing and solution selection
+
+`Contractv2.with_length_budget(source, target, max_routed_len_mm, max_dist_mm=...)`
+returns a contract with a typed same-net point pair in `decoupling`. The
+geometric limit defaults to the routed limit. The supported length metric
+is `trace_centerline_2d`. A physical-length retry can use two legal through
+vias. Before commit the router measures all affected pairs on the transaction
+view, including intermediate taps. It rejects increases to existing measured
+lengths. If the best legal connection still exceeds its budget, the final
+`decoupling_detour` witness carries both endpoint references, constraint ID,
+actual and allowed lengths, excess in mm, and observed blocker IDs. An
+unmeasurable audit result has null length and excess.
+
+Differential stages and explicitly declared extra pads share the per-lane
+via allowance across the whole chain. The dedicated transaction checks
+polarity, stage order, bypasses and strict connectivity. A request selecting
+only one polarity preserves both lanes.
+
+Reports expose `solution_states`, `counterfactual_trials` and
+`hotspot_schedule`. A trial records its decision, rejection reason and
+score and defect deltas. The scheduler charges actual wall time in ms.
+Each round serves up to four local clusters. Two unsuccessful trials
+trigger a one-round cooldown. Frozen source defects are matched by identity
+and severity. A working branch is private. A safe partial solution can
+inherit defects. Complete publication also requires strict connectivity,
+zero Tier 0 and Tier 1 violations, verified manufacturing checks and matching
+semantic digests after serialization and reload.

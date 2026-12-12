@@ -1,8 +1,12 @@
 mod clearance;
 mod connectivity;
+mod contact;
 mod diff_pair;
+mod escape;
 mod feedback;
 mod geometry;
+mod length_budget;
+mod overlay;
 mod pathfinder;
 pub mod protocol;
 mod signature;
@@ -11,7 +15,7 @@ pub mod transaction;
 pub mod views;
 use clearance::World;
 use geometry::{Pad, Pt};
-use pathfinder::Search;
+use pathfinder::{FailureCode, Search};
 use protocol::*;
 pub use protocol::{describe, Request};
 use serde_json::{json, Value};
@@ -22,64 +26,17 @@ use std::{
 };
 
 type Group = Vec<Vertex>;
-fn terminal(p: &Pad) -> Group {
-    p.layers.iter().map(|&l| (p.p, l)).collect()
-}
-// A wide power trace may not fit between adjacent lands at the pad centre.
-// Move its contact along the land, keeping positive copper overlap and full width.
-fn contact(p: &Pad, w: &World, rule: Rule, plane: bool) -> Pad {
-    let mut result = p.clone();
-    let net = w.bind(&p.net);
-    if p.layers
-        .iter()
-        .any(|&l| w.validate_track(net, l, p.p, p.p, rule.width))
-    {
-        return result;
-    }
-    for i in 1..=40 {
-        for d in 0..16 {
-            let theta = d as f64 * std::f64::consts::PI / 8.;
-            let a = (
-                p.p.0 + i as f64 * 0.05 * theta.cos(),
-                p.p.1 + i as f64 * 0.05 * theta.sin(),
-            );
-            let reach = rule.width * 0.44;
-            let hits = match &p.shape {
-                geometry::Shape::Segment(c, b) => {
-                    geometry::segment_distance(*c, *b, a, a) < p.radius + reach
-                }
-                geometry::Shape::Area(poly) => poly.touches(a, a, reach),
-            };
-            if hits
-                && p.layers
-                    .iter()
-                    .any(|&l| w.validate_track(net, l, a, a, rule.width))
-            {
-                if !plane {
-                    result.p = a;
-                    return result;
-                }
-                // Check both ends of a fine-pitch land before committing
-                // to an escape direction that may have no space for a via.
-                if result.p == p.p {
-                    result.p = a
-                }
-                for step in 1..=10 {
-                    let dist = step as f64 * 0.15;
-                    let b = (a.0 + dist * theta.cos(), a.1 + dist * theta.sin());
-                    if w.validate_via(net, b, rule.diameter, rule.drill)
-                        && p.layers
-                            .iter()
-                            .any(|&l| w.validate_track(net, l, a, b, rule.width))
-                    {
-                        result.p = a;
-                        return result;
-                    }
-                }
+fn terminal(p: &Pad, world: &World, rule: Rule) -> Group {
+    let net = world.bind(&p.net);
+    let mut group = Vec::new();
+    for q in contact::contacts(p, world, rule) {
+        for &layer in &p.layers {
+            if world.validate_track(net, layer, q, q, rule.width) {
+                group.push((q, layer));
             }
         }
     }
-    result
+    group
 }
 fn sample(group: &mut Group, a: Pt, b: Pt, l: i64) {
     let n = (distance(a, b) / 0.32).ceil().max(1.) as usize;
@@ -107,7 +64,10 @@ struct Session<'a> {
     layers: Vec<i64>,
     pitch: f64,
     deadline: Instant,
-    prices: Vec<([f64; 4], f64)>,
+    prices: Vec<pathfinder::Price>,
+    escapes: escape::Ledger,
+    failures: Vec<Value>,
+    metrics: feedback::Metrics,
     ids: BTreeSet<String>,
 }
 impl Session<'_> {
@@ -125,19 +85,39 @@ impl Session<'_> {
             self.tracks.push(v)
         }
     }
-    fn generated(&mut self, mut item: Value, via: bool) {
-        self.world.generated(&mut item, via);
-        self.add(item, via)
-    }
     fn emit(&mut self, n: &str, path: &[Vertex], rule: Rule) {
-        for edge in path.windows(2) {
-            let ((a, l), (b, k)) = (edge[0], edge[1]);
-            let id = format!("c0{:014x}", self.ids.len());
-            if l != k {
-                self.generated(json!({"id":id,"net":n,"x_mm":a.0,"y_mm":a.1,"drill_mm":rule.drill,"diameter_mm":rule.diameter}),true)
-            } else if distance(a, b) > 1e-8 {
-                self.generated(json!({"id":id,"net":n,"layer_id":l,"start_x_mm":a.0,"start_y_mm":a.1,"end_x_mm":b.0,"end_y_mm":b.1,"width_mm":rule.width}),false)
-            }
+        for (mut v, via) in self.path_objects(n, path, rule) {
+            self.world.generated(&mut v, via);
+            self.add(v, via);
+        }
+    }
+    fn path_objects(&self, n: &str, path: &[Vertex], rule: Rule) -> Vec<(Value, bool)> {
+        let mut index = self.ids.len();
+        path.windows(2).filter_map(|edge| {
+            let ((a,l),(b,k))=(edge[0],edge[1]);
+            let id=loop {
+                let id=format!("c0{index:014x}");
+                index+=1;
+                if !self.ids.contains(&id){break id;}
+            };
+            if l!=k {
+                Some((json!({"id":id,"net":n,"x_mm":a.0,"y_mm":a.1,"drill_mm":rule.drill,"diameter_mm":rule.diameter}),true))
+            } else if distance(a,b)>1e-8 {
+                Some((json!({"id":id,"net":n,"layer_id":l,"start_x_mm":a.0,"start_y_mm":a.1,"end_x_mm":b.0,"end_y_mm":b.1,"width_mm":rule.width}),false))
+            } else { None }
+        }).collect()
+    }
+    fn search<'s>(&'s self, n: &'s str, rule: Rule, layers: &'s [i64], limit: usize) -> Search<'s> {
+        Search {
+            world: &self.world,
+            net: n,
+            rule,
+            layers,
+            pitch: self.pitch,
+            deadline: self.deadline,
+            prices: &self.prices,
+            hint: self.req["layer_hints"][n].as_i64(),
+            via_limit: limit,
         }
     }
     fn wire(
@@ -149,6 +129,7 @@ impl Session<'_> {
         limit: usize,
     ) -> Option<Vec<Vertex>> {
         if Instant::now() >= self.deadline {
+            self.failure(n, FailureCode::Deadline);
             return None;
         }
         let layers: Vec<_> = self
@@ -157,98 +138,54 @@ impl Session<'_> {
             .copied()
             .filter(|&l| self.world.route_layer(n, l))
             .collect();
-        let search = Search {
-            world: &self.world,
-            net: n,
-            rule,
-            layers: &layers,
-            pitch: self.pitch,
-            deadline: self.deadline,
-            prices: &self.prices,
-            hint: self.req["layer_hints"][n].as_i64(),
-            via_limit: limit,
-        };
+        let search = self.search(n, rule, &layers, limit);
         let allowed = |v: &&Vertex| layers.contains(&v.1);
         let a: Group = a.iter().filter(allowed).copied().collect();
         let b: Group = b.iter().filter(allowed).copied().collect();
-        if a.is_empty() || b.is_empty() {
-            return None;
-        }
-        let path = if a.len() >= b.len() {
+        let result = if a.len() >= b.len() {
             search.wire(&a, &b)
         } else {
             search.wire(&b, &a)
-        }?;
+        };
+        let path = match result {
+            Ok(route) => {
+                self.metrics.observe(route.metrics);
+                if length_budget::constrained(self.req, n) {
+                    return length_budget::branch(self, n, rule, route);
+                }
+                route.vertices
+            }
+            Err(err) => {
+                self.metrics.observe(err.metrics);
+                self.failures.push(json!(err));
+                return None;
+            }
+        };
+        if !escape::permit_path(self, n, &path, rule) {
+            self.failure(n, FailureCode::ReservationConflict);
+            return None;
+        }
         self.emit(n, &path, rule);
         Some(path)
     }
-    // Reserve access to tight lands before broad plane trunks take the
-    // escape corridor. A legal straight stub ends on a possible via site.
-    fn escape(&mut self, p: &Pad, rule: Rule) {
-        let n = &p.net;
-        let net = self.world.bind(n);
-        if self.world.validate_via(net, p.p, rule.diameter, rule.drill) {
+    fn failure(&mut self, n: &str, code: FailureCode) {
+        self.failures
+            .push(json!({"net":n,"code":code,"solve_status":code.status(),
+            "expanded_nodes":0,"closest_dist_mm":null,"min_margin_mm":null,"top_blockers":[]}));
+    }
+    fn allocate(&mut self, pads: &[&Pad], plane: Option<i64>) {
+        if pads.is_empty() || Instant::now() >= self.deadline {
             return;
         }
-        for i in 1..=10 {
-            for d in 0..8 {
-                let theta = d as f64 * std::f64::consts::FRAC_PI_4;
-                let a = (
-                    p.p.0 + theta.cos() * 0.15 * i as f64,
-                    p.p.1 + theta.sin() * 0.15 * i as f64,
-                );
-                if !self.world.validate_via(net, a, rule.diameter, rule.drill) {
-                    continue;
-                }
-                for &l in &p.layers {
-                    if self.world.validate_track(net, l, p.p, a, rule.width) {
-                        self.emit(n, &[(p.p, l), (a, l)], rule);
-                        return;
-                    }
-                }
-            }
+        let stats = escape::allocate(self, pads, plane);
+        self.metrics.escape_commits += stats.commits;
+        self.metrics.escape_rollbacks += stats.rollbacks;
+        for net in stats.conflicts {
+            self.failure(&net, FailureCode::ReservationConflict)
         }
     }
-    fn fanout(&mut self, n: &str, pads: &[&Pad], plane: i64, rule: Rule) {
-        let net = self.world.bind(n);
-        for p in pads {
-            if p.layers
-                .iter()
-                .any(|&l| self.world.zone(n, l, p.p).is_some())
-                || p.layers.contains(&plane)
-                || self
-                    .vias
-                    .iter()
-                    .any(|v| v["net"] == n && distance(xy(v), p.p) < 0.01)
-            {
-                continue;
-            }
-            'near: for radius in 0..=10 {
-                for d in 0..16 {
-                    let angle = d as f64 * std::f64::consts::PI / 8.;
-                    let r = radius as f64 * 0.15;
-                    let b = (p.p.0 + r * angle.cos(), p.p.1 + r * angle.sin());
-                    if !self.world.validate_via(net, b, rule.diameter, rule.drill) {
-                        continue;
-                    }
-                    for &l in &p.layers {
-                        if self.world.validate_track(net, l, p.p, b, rule.width) {
-                            self.emit(n, &[(p.p, l), (b, l), (b, plane)], rule);
-                            break 'near;
-                        }
-                    }
-                }
-            }
-        }
-    }
-    fn branch(&mut self, n: &str, pads: &[&Pad]) -> Vec<Pt> {
-        let mut rule = rule(self.req, n);
-        let pair = arr(&self.req["contract"]["diff_pairs"])
-            .iter()
-            .find(|p| p["positive_net"] == n || p["negative_net"] == n);
-        if let Some(p) = pair {
-            rule.width = p["width_mm"].as_f64().unwrap_or(0.15)
-        }
+    fn branch(&mut self, n: &str, pads: &[&Pad]) -> Vec<Vertex> {
+        let rule = rule(self.req, n);
         let plane = self
             .layers
             .iter()
@@ -257,36 +194,83 @@ impl Session<'_> {
                     && self.req["board"]["plane_layer_nets"][l.to_string()] == n
             })
             .copied();
-        if let Some(l) = plane {
-            self.fanout(n, pads, l, rule)
+        let mut groups = Vec::new();
+        // An off-grid tap or midspan contact need not coincide with a sample.
+        // Grow from the certified islands when a pre-routed trunk is present.
+        let certified = length_budget::constrained(self.req, n).then(|| {
+            let base = transaction::ImmutableBase::from_routing(self.req, &self.tracks, &self.vias);
+            let view = views::ElectricalConnectivityView::on_net(&base.view(), n);
+            (view.terminals(), view.taps(n))
+        });
+        let mut grouped = BTreeMap::new();
+        for p in pads {
+            let g = terminal(p, &self.world, rule);
+            if g.is_empty() && pads.len() > 1 {
+                if p.layers.iter().all(|&l| !self.world.route_layer(n, l)) {
+                    self.failure(n, FailureCode::LayerPolicyBlocked);
+                } else {
+                    let probes: Group = p.layers.iter().map(|&l| (p.p, l)).collect();
+                    let failure = self.search(n, rule, &p.layers, 0).blocked_contact(&probes);
+                    self.failures.push(json!(failure));
+                }
+            } else if let Some((roots, _)) = &certified {
+                grouped
+                    .entry(roots[&views::pad_key(p)])
+                    .or_insert_with(Vec::new)
+                    .extend(g);
+            } else if !g.is_empty() {
+                groups.push(g);
+            }
         }
-        let mut groups: Vec<Group> = pads.iter().map(|p| terminal(p)).collect();
-        for t in self.tracks.iter().filter(|t| t["net"] == n) {
-            let mut g = vec![];
-            for e in geometry::track_points(t).windows(2) {
-                sample(&mut g, e[0], e[1], t["layer_id"].as_i64().unwrap())
+        if let Some((_, mut taps)) = certified {
+            let window = self.req["local_window"]
+                .as_object()
+                .map(|_| bbox(&self.req["local_window"]));
+            for (root, mut g) in grouped {
+                g.extend(
+                    taps.remove(&root)
+                        .into_iter()
+                        .flatten()
+                        .filter(|v| window.is_none_or(|b| inside(v.0, b))),
+                );
+                groups.push(g);
             }
-            if self.req["local_window"].is_object() {
-                g.retain(|v| inside(v.0, bbox(&self.req["local_window"])))
+            // A frozen crossing can carry a terminal outside this window.
+            // Its in-window portion remains an attachment target.
+            if let Some(bounds) = window {
+                for mut g in taps.into_values() {
+                    g.retain(|v| inside(v.0, bounds));
+                    groups.push(g);
+                }
             }
-            if !g.is_empty() {
-                attach(&mut groups, g)
+        } else {
+            for t in self.tracks.iter().filter(|t| t["net"] == n) {
+                let mut g = vec![];
+                for e in geometry::track_points(t).windows(2) {
+                    sample(&mut g, e[0], e[1], t["layer_id"].as_i64().unwrap())
+                }
+                if self.req["local_window"].is_object() {
+                    g.retain(|v| inside(v.0, bbox(&self.req["local_window"])))
+                }
+                if !g.is_empty() {
+                    attach(&mut groups, g)
+                }
             }
-        }
-        for v in self.vias.iter().filter(|v| v["net"] == n) {
-            if self.req["local_window"].is_object()
-                && !inside(xy(v), bbox(&self.req["local_window"]))
-            {
-                continue;
+            for v in self.vias.iter().filter(|v| v["net"] == n) {
+                if self.req["local_window"].is_object()
+                    && !inside(xy(v), bbox(&self.req["local_window"]))
+                {
+                    continue;
+                }
+                attach(
+                    &mut groups,
+                    self.layers
+                        .iter()
+                        .filter(|&&l| via_land(v, l))
+                        .map(|&l| (xy(v), l))
+                        .collect(),
+                )
             }
-            attach(
-                &mut groups,
-                self.layers
-                    .iter()
-                    .filter(|&&l| via_land(v, l))
-                    .map(|&l| (xy(v), l))
-                    .collect(),
-            )
         }
         if let Some(l) = plane {
             // A single branch can join several pours. Merge their samples
@@ -327,6 +311,10 @@ impl Session<'_> {
             return vec![];
         };
         while !groups.is_empty() {
+            if Instant::now() >= self.deadline {
+                self.failure(n, FailureCode::Deadline);
+                break;
+            }
             let idx = groups
                 .iter()
                 .enumerate()
@@ -344,11 +332,7 @@ impl Session<'_> {
                 .unwrap()
                 .0;
             let g = groups.swap_remove(idx);
-            let limit = pair.map_or(5, |p| {
-                (p["max_vias"].as_u64().unwrap_or(2) as usize)
-                    .saturating_sub(self.vias.iter().filter(|v| v["net"] == n).count())
-            });
-            if let Some(path) = self.wire(n, &tree, &g, rule, limit) {
+            if let Some(path) = self.wire(n, &tree, &g, rule, 5) {
                 tree.extend(g);
                 for w in path.windows(2) {
                     if w[0].1 == w[1].1 {
@@ -358,11 +342,11 @@ impl Session<'_> {
                     }
                 }
             } else {
-                failed.push(g[0].0)
+                failed.push(g[0])
             }
         }
         if !failed.is_empty() {
-            failed.push(tree[0].0)
+            failed.push(tree[0])
         }
         failed
     }
@@ -413,6 +397,15 @@ pub fn route(request: Request) -> Result<Value, &'static str> {
         all.iter().map(|p| p.net.clone()).collect()
     };
     targets.remove("");
+    // One-sided requests must never rip up half a differential chain.
+    for p in arr(&req["contract"]["diff_pairs"]) {
+        let names = [s(&p["positive_net"]), s(&p["negative_net"])];
+        if !names.iter().all(|n| targets.contains(*n)) {
+            for n in names {
+                targets.remove(n);
+            }
+        }
+    }
     if let Some(pairs) = req["contract"]["diff_pairs"].as_array_mut() {
         pairs.retain(|p| {
             ["positive_net", "negative_net"]
@@ -461,6 +454,9 @@ pub fn route(request: Request) -> Result<Value, &'static str> {
         deadline,
         prices: pathfinder::prices(&req),
         ids: BTreeSet::new(),
+        metrics: Default::default(),
+        failures: vec![],
+        escapes: Default::default(),
     };
     let preserve_all = req["contract"]["run_policy"]["routing_retention"] == "preserve_existing";
     for (key, via) in [("tracks", false), ("vias", true)] {
@@ -489,36 +485,17 @@ pub fn route(request: Request) -> Result<Value, &'static str> {
     }
     let world_build_ms = started.elapsed().as_secs_f64() * 1000.;
     let mut connectivity_ms = 0.;
-    let contacts: Vec<_> = pads
+    let endpoints = &nets;
+    let paired: BTreeSet<_> = arr(&req["contract"]["diff_pairs"])
         .iter()
-        .map(|p| {
-            contact(
-                p,
-                &base.world,
-                rule(&req, &p.net),
-                base.world.legacy_planes
-                    && base
-                        .layers
-                        .iter()
-                        .any(|l| board["plane_layer_nets"][l.to_string()] == p.net),
-            )
-        })
+        .flat_map(|p| [s(&p["positive_net"]), s(&p["negative_net"])])
         .collect();
-    let endpoints = nets;
-    let mut nets: BTreeMap<&str, Vec<&Pad>> = BTreeMap::new();
-    for p in &contacts {
-        nets.entry(&p.net).or_default().push(p)
-    }
-    for d in arr(&req["contract"]["decoupling"]) {
-        let find = |key: &str| contacts.iter().find(|p| matches(p, &d[key]));
-        if let (Some(a), Some(b)) = (find("cap_endpoint"), find("target_endpoint")) {
-            base.wire(&a.net, &terminal(a), &terminal(b), rule(&req, &a.net), 1);
-        }
-    }
+    length_budget::route(&mut base, &pads, &paired);
     let (tracks, vias) = diff_pair::route(
         &req,
         &base.world,
         &pads,
+        &base.tracks,
         &base.vias,
         deadline.min(Instant::now() + Duration::from_secs(1)),
     );
@@ -531,6 +508,8 @@ pub fn route(request: Request) -> Result<Value, &'static str> {
     let mut best: Option<(Session<'_>, BTreeMap<&str, Vec<Pt>>)> = None;
     let mut score = (usize::MAX, usize::MAX, usize::MAX, usize::MAX, usize::MAX);
     let mut priority = BTreeSet::new();
+    let mut fail_counts: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut totals = base.metrics;
     let mut passes = 0;
     for pitch in [0.15, 0.125, 0.18, 0.1, 0.16, 0.12, 0.09, 0.075] {
         passes += 1;
@@ -542,33 +521,16 @@ pub fn route(request: Request) -> Result<Value, &'static str> {
             ids: base.ids.clone(),
             layers: base.layers.clone(),
             prices: base.prices.clone(),
+            metrics: Default::default(),
+            failures: base.failures.clone(),
+            escapes: base.escapes.clone(),
             ..base
         };
-        if matches!(passes, 2 | 4 | 6) && run.layers.len() >= 4 && nets.len() > 10 {
-            for p in &contacts {
-                if nets[p.net.as_str()].len() < 2
-                    || p.layers.len() != 1
-                    || Instant::now() >= deadline
-                {
-                    continue;
-                }
-                if arr(&req["contract"]["diff_pairs"])
-                    .iter()
-                    .any(|d| d["positive_net"] == p.net || d["negative_net"] == p.net)
-                {
-                    continue;
-                }
-                let rule = rule(&req, &p.net);
-                if rule.width <= 0.2
-                    && contacts
-                        .iter()
-                        .any(|q| q.net != p.net && q.comp == p.comp && distance(p.p, q.p) < 0.75)
-                {
-                    run.escape(p, rule);
-                }
-            }
-        }
-        let mut order: Vec<_> = nets.keys().copied().collect();
+        let mut order: Vec<_> = nets
+            .keys()
+            .copied()
+            .filter(|n| !paired.contains(n))
+            .collect();
         // Alternate global negotiation with focused retries. Keep successful
         // nets and rip up only the unresolved ones on the last two passes.
         if passes > 6 {
@@ -584,29 +546,59 @@ pub fn route(request: Request) -> Result<Value, &'static str> {
                 }
             }
         }
+        let mut planes: BTreeMap<i64, Vec<&Pad>> = BTreeMap::new();
+        let mut constrained = Vec::new();
+        for &n in &order {
+            if nets[n].len() < 2 {
+                continue;
+            }
+            if let Some(&l) = run
+                .layers
+                .iter()
+                .find(|l| run.world.legacy_planes && board["plane_layer_nets"][l.to_string()] == n)
+            {
+                planes.entry(l).or_default().extend(nets[n].iter().copied());
+            } else if matches!(passes, 2 | 4 | 6) {
+                constrained.extend(nets[n].iter().copied().filter(|p| p.layers.len() == 1));
+            }
+        }
+        run.allocate(&constrained, None);
+        for (layer, lands) in planes {
+            run.allocate(&lands, Some(layer));
+        }
         order.sort_by_key(|&n| {
+            use std::cmp::Reverse;
             (
+                Reverse(fail_counts.get(n).copied().unwrap_or(0)),
                 !priority.contains(n),
-                !arr(&req["contract"]["diff_pairs"])
-                    .iter()
-                    .any(|p| p["positive_net"] == n || p["negative_net"] == n),
-                std::cmp::Reverse(nets[n].len()),
+                Reverse(nets[n].len()),
             )
         });
 
         for n in order {
+            if Instant::now() >= deadline {
+                if nets[n].len() > 1 {
+                    run.failure(n, FailureCode::Deadline)
+                }
+                escape::release(&mut run, n);
+                continue;
+            }
             let failed = run.branch(n, &nets[n]);
+            escape::release(&mut run, n);
             if !failed.is_empty() {
-                for &(x, y) in &failed {
+                for &((x, y), layer) in &failed {
                     base.prices
-                        .push(([x - 0.8, y - 0.8, x + 0.8, y + 0.8], 0.65))
+                        .push(([x - 0.8, y - 0.8, x + 0.8, y + 0.8], Some(layer), 0.65))
                 }
             }
         }
         let check = Instant::now();
-        let (errors, failed_constraints) = connectivity::disconnected(&mut run, false, &endpoints);
+        let (errors, failed_constraints) = connectivity::disconnected(&mut run, false, endpoints);
         connectivity_ms += check.elapsed().as_secs_f64() * 1000.;
         priority = errors.keys().copied().collect();
+        for &net in &priority {
+            *fail_counts.entry(net).or_default() += 1;
+        }
         let key = (
             errors
                 .iter()
@@ -624,6 +616,7 @@ pub fn route(request: Request) -> Result<Value, &'static str> {
             failed_constraints,
             run.vias.len(),
         );
+        totals.merge(run.metrics);
         if key < score {
             score = key;
             best = Some((run, errors))
@@ -633,14 +626,31 @@ pub fn route(request: Request) -> Result<Value, &'static str> {
         }
     }
     let (mut run, mut errors) = best.unwrap();
+    run.metrics = totals;
     let mut failed_constraints = score.3;
     if !errors.is_empty() && Instant::now() < deadline {
         let pitch = run.pitch;
         run.pitch = 0.1;
         let check = Instant::now();
-        (errors, failed_constraints) = connectivity::disconnected(&mut run, true, &endpoints);
+        (errors, failed_constraints) = connectivity::disconnected(&mut run, true, endpoints);
         connectivity_ms += check.elapsed().as_secs_f64() * 1000.;
         run.pitch = pitch;
+    }
+    if Instant::now() >= deadline {
+        for &net in errors.keys() {
+            if !run
+                .failures
+                .iter()
+                .any(|f| f["net"] == net && f["code"] == "Deadline")
+            {
+                run.failure(net, FailureCode::Deadline);
+            }
+        }
+    }
+    if !arr(&req["resolved_rules"]["unverified_rules"]).is_empty() {
+        for &net in errors.keys() {
+            run.failure(net, FailureCode::UnknownRule);
+        }
     }
     let routing_search_ms =
         started.elapsed().as_secs_f64() * 1000. - world_build_ms - connectivity_ms;
@@ -650,8 +660,11 @@ pub fn route(request: Request) -> Result<Value, &'static str> {
         &errors,
         &run.layers,
         Instant::now() >= deadline,
-        &endpoints,
+        endpoints,
+        &run.failures,
+        run.metrics,
     );
+    feedback::detours(&mut feedback, &run, &all);
     let converged = errors.is_empty() && failed_constraints == 0;
     feedback["converged"] = json!(converged);
     // Only a reloaded and independently verified result can be promoted.

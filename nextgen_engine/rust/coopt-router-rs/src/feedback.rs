@@ -4,6 +4,49 @@ use crate::{
 };
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
+#[derive(Default, Clone, Copy, serde::Serialize)]
+pub(crate) struct Metrics {
+    expanded_nodes: usize,
+    peak_labels: usize,
+    anchor_count: usize,
+    pub escape_commits: usize,
+    pub escape_rollbacks: usize,
+}
+impl Metrics {
+    pub fn observe(&mut self, m: crate::pathfinder::SearchMetrics) {
+        self.merge(Self {
+            expanded_nodes: m.expanded_nodes,
+            peak_labels: m.peak_labels,
+            anchor_count: m.anchor_count,
+            ..Default::default()
+        })
+    }
+    pub fn merge(&mut self, m: Self) {
+        self.expanded_nodes += m.expanded_nodes;
+        self.peak_labels = self.peak_labels.max(m.peak_labels);
+        self.anchor_count += m.anchor_count;
+        self.escape_commits += m.escape_commits;
+        self.escape_rollbacks += m.escape_rollbacks;
+    }
+}
+
+fn proof_allowed(failures: &[Value], net: &str, timeout: bool, req: &Value) -> bool {
+    !timeout
+        && arr(&req["resolved_rules"]["unverified_rules"]).is_empty()
+        && !failures.iter().any(|f| {
+            f["net"] == net
+                && matches!(
+                    s(&f["code"]),
+                    "NodeLimit"
+                        | "Deadline"
+                        | "LabelTruncated"
+                        | "AnchorLimit"
+                        | "ReservationConflict"
+                        | "UnknownRule"
+                )
+        })
+}
+
 // A proof requires a geometric cut, never just an exhausted search.
 // The extra margin covers the entire +/-0.25 mm pose box of a Benders cut.
 fn sealed(req: &Value, p: &Pad, pads: &[Pad]) -> bool {
@@ -49,38 +92,49 @@ pub fn make(
     layers: &[i64],
     timeout: bool,
     nets: &BTreeMap<&str, Vec<&Pad>>,
+    failures: &[Value],
+    metrics: Metrics,
 ) -> Value {
     let total: usize = nets.values().map(Vec::len).sum();
     let count = nets.values().filter(|g| g.len() > 1).count();
     let mut missing = vec![];
     let mut witnesses = vec![];
     let mut quotes = vec![];
+    // Chord intersections do not establish a polarity error. Match typed
+    // stage roles to physical pads, including the case of a swapped net.
     for pair in arr(&req["contract"]["diff_pairs"]) {
-        let names = [s(&pair["positive_net"]), s(&pair["negative_net"])];
-        let ports = crate::diff_pair::chain(req, pair, pads, names);
-        for link in ports.windows(2).step_by(2) {
-            let [p, q] = link[0];
-            let [r, t] = link[1];
-            let cross = |a: Pt, b: Pt, c: Pt| (b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0);
-            if cross(p.p, r.p, q.p) * cross(p.p, r.p, t.p) < 0.
-                && cross(q.p, t.p, p.p) * cross(q.p, t.p, r.p) < 0.
-            {
+        for stage in arr(&pair["stages"]) {
+            for pin in arr(&stage["endpoint_refs"]) {
+                let (expected, opposite) = match s(&pin["role"]) {
+                    "diff_pos_in" | "diff_pos_out" => {
+                        (&pair["positive_net"], &pair["negative_net"])
+                    }
+                    "diff_neg_in" | "diff_neg_out" => {
+                        (&pair["negative_net"], &pair["positive_net"])
+                    }
+                    _ => continue,
+                };
+                let Some(p) = pads.iter().find(|p| {
+                    p.comp == stage["comp_id"]
+                        && p.comp == pin["comp_id"]
+                        && p.number == pin["pad_number"]
+                        && (s(&pin["pad_id"]).is_empty() || p.id == pin["pad_id"])
+                }) else {
+                    continue;
+                };
+                if pin["net"] != *opposite && (p.net == *expected || p.net != *opposite) {
+                    continue;
+                }
                 let (x, y) = p.p;
-                let (u, v) = r.p;
-                let bounds = [
-                    x.min(u) - 0.3,
-                    y.min(v) - 0.3,
-                    x.max(u) + 0.3,
-                    y.max(v) + 0.3,
-                ];
+                let bounds = [x - 0.3, y - 0.3, x + 0.3, y + 0.3];
                 let name = s(&pair["name"]);
                 witnesses.push(json!({
                     "witness_id":format!("cross-{}",witnesses.len()),"kind":"diff_pair_polarity_cross",
                     "signature":crate::signature::signature("diff_pair_polarity_cross",name,layers,bounds),
                     "evidence_level":"OBSERVED_GEOM_VIOLATION","object_refs":[name],"layer_ids":layers,
                     "region_bbox":{"min_x_mm":bounds[0],"min_y_mm":bounds[1],"max_x_mm":bounds[2],"max_y_mm":bounds[3]},
-                    "blocking_comp_ids":[p.comp,r.comp],"suggested_actions":["rotate_rigid_group"]
-                }))
+                    "blocking_comp_ids":[p.comp],"suggested_actions":["check_endpoint_mapping"]
+                }));
             }
         }
     }
@@ -132,6 +186,7 @@ pub fn make(
         if let Some(p) = nets[net]
             .iter()
             .find(|p| pts.contains(&p.p) && sealed(req, p, pads))
+            .filter(|_| proof_allowed(failures, net, timeout, req))
         {
             let width = rule(req, net).width;
             witnesses.push(json!({
@@ -169,5 +224,92 @@ pub fn make(
         }
     }
     missing.sort();
-    json!({"total_endpoints":total,"connected_endpoints":total-missing.len(),"unconnected_endpoints":missing,"iteration":req["iteration"].as_u64().unwrap_or(0),"witnesses":witnesses,"relocation_quotes":quotes,"channel_loads":arr(&req["channel_loads"]),"unrouted_nets":errors.keys().collect::<Vec<_>>(),"converged":witnesses.is_empty(),"routed_ratio":1.-errors.len() as f64/count.max(1) as f64})
+    json!({"route_failures":failures,"search_metrics":metrics,"total_endpoints":total,"connected_endpoints":total-missing.len(),"unconnected_endpoints":missing,"iteration":req["iteration"].as_u64().unwrap_or(0),"witnesses":witnesses,"relocation_quotes":quotes,"channel_loads":arr(&req["channel_loads"]),"unrouted_nets":errors.keys().collect::<Vec<_>>(),"converged":witnesses.is_empty(),"routed_ratio":1.-errors.len() as f64/count.max(1) as f64})
+}
+
+/// Use the final routed length, not an intermediate search cost. Probe both
+/// octilinear shortcuts for concrete foreign copper instead of naming every
+/// component in the bounding rectangle.
+pub(crate) fn detours(feedback: &mut Value, run: &crate::Session, pads: &[Pad]) {
+    let witnesses = feedback["witnesses"].as_array_mut().unwrap();
+    for failure in run
+        .failures
+        .iter()
+        .filter(|v| v["code"] == "LengthBudgetExceeded")
+    {
+        let Some(index) = s(&failure["constraint_id"])
+            .strip_prefix("decoupling:")
+            .and_then(|n| n.parse::<usize>().ok())
+        else {
+            continue;
+        };
+        let d = &run.req["contract"]["decoupling"][index];
+        let find = |k: &str| pads.iter().find(|p| matches(p, &d[k]));
+        let (Some(a), Some(b)) = (find("cap_endpoint"), find("target_endpoint")) else {
+            continue;
+        };
+        let n = &a.net;
+        let r = rule(run.req, n);
+        let mut probes = vec![];
+        for &l in a.layers.iter().filter(|l| b.layers.contains(l)) {
+            for c in crate::smooth::shortcuts(a.p, b.p) {
+                probes.extend([(a.p, c, l), (c, b.p, l)]);
+            }
+        }
+        let mut ids = BTreeSet::new();
+        for region in arr(&run.req["board"]["geometry_regions"]) {
+            let flags = arr(&region["prohibit_types"]);
+            let id = s(&region["region_id"]);
+            if id.is_empty()
+                || region["kind"] != "keepout"
+                || (!flags.is_empty()
+                    && !flags.iter().any(|v| {
+                        s(v).eq_ignore_ascii_case("TRACK") || s(v).eq_ignore_ascii_case("COPPER")
+                    }))
+            {
+                continue;
+            }
+            let shape = crate::geometry::Polygon::region(region);
+            let layers = arr(&region["layer_ids"]);
+            if probes.iter().any(|&(a, b, l)| {
+                (layers.is_empty() || layers.iter().any(|k| k == l || k == 12))
+                    && shape.touches(a, b, r.width * 0.5)
+            }) {
+                ids.insert(id.to_owned());
+            }
+        }
+        let hits = run.search(n, r, &run.layers, 2).blockers(probes);
+        ids.extend(
+            hits.into_iter()
+                .map(|h| h.object_id)
+                .filter(|id| !id.is_empty()),
+        );
+        let comps: BTreeSet<_> = pads
+            .iter()
+            .filter(|p| ids.contains(&crate::views::pad_key(p)))
+            .map(|p| &p.comp)
+            .collect();
+        let (x, y) = a.p;
+        let (u, v) = b.p;
+        let bounds = [
+            x.min(u) - r.width,
+            y.min(v) - r.width,
+            x.max(u) + r.width,
+            y.max(v) + r.width,
+        ];
+        let actual = f(&failure["length_mm"]);
+        let limit = f(&failure["limit_mm"]);
+        witnesses.push(json!({
+            "witness_id":format!("detour-{index}"),"kind":"decoupling_detour",
+            "constraint_id":failure["constraint_id"],"object_refs":[n],"layer_ids":run.layers,
+            "signature":crate::signature::with_resources("decoupling_detour",n,&run.layers,bounds,s(&failure["constraint_id"]),&ids),
+            "evidence_level":"OBSERVED_GEOM_VIOLATION",
+            "cap_endpoint":d["cap_endpoint"],"target_endpoint":d["target_endpoint"],
+            "actual_len_mm":actual,"max_routed_len_mm":limit,"excess_mm":actual-limit,
+            "demand_mm":actual,"capacity_mm":limit,"overflow_mm":actual-limit,
+            "blocking_object_ids":ids,"blocking_comp_ids":comps,
+            "region_bbox":{"min_x_mm":bounds[0],"min_y_mm":bounds[1],"max_x_mm":bounds[2],"max_y_mm":bounds[3]},
+            "suggested_actions":["reroute_branch","relocate_passive"]
+        }));
+    }
 }

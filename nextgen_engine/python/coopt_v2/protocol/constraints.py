@@ -87,6 +87,7 @@ class NetClassV2(ProtocolModel):
     clearance_mm: float = Field(ge=0)
     via_drill_mm: float = Field(default=0.3, gt=0)
     via_diameter_mm: float = Field(default=0.6, gt=0)
+    independent_branches: bool = False
 
 
 class ZoneHint(ProtocolModel):
@@ -143,3 +144,20 @@ class Contractv2(ProtocolModel):
     equity_waivers: list[EquityWaiver] = Field(default_factory=list)
     ambiguities: list[str] = Field(default_factory=list)
     notes: list[str] = Field(default_factory=list)
+
+    def with_length_budget(self, source: TypedEndpointRef, target: TypedEndpointRef,
+                           max_routed_len_mm: float, *, max_dist_mm: float | None = None) -> "Contractv2":
+        """Compile any typed same-net pair into the existing audited length records.
+
+        The geometric ceiling defaults to the routed ceiling. Supply it separately
+        when pad contacts permit a shorter path than the centre-to-centre span.
+        """
+        if not source.net or source.net != target.net:
+            raise ValueError("A length budget requires two endpoints on the same net")
+        pair = DecouplingV2Constraint(
+            cap_endpoint=source, target_endpoint=target, power_net=source.net,
+            cap_ref=source.designator, target_ic=target.designator, target_pin=target.pad_number,
+            max_routed_len_mm=max_routed_len_mm,
+            max_dist_mm=max_routed_len_mm if max_dist_mm is None else max_dist_mm,
+        )
+        return self.model_copy(update={"decoupling": [*self.decoupling, pair]})

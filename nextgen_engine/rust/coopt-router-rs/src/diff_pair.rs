@@ -3,12 +3,16 @@
 use crate::{
     clearance::{Net, World},
     geometry::{segment_distance, Pad, Pt},
+    pathfinder::Search,
+    protocol::Rule,
+    transaction::{ImmutableBase, ObjectKind, Rejection, Transaction},
+    views::{pad_key, ElectricalConnectivityView, IntendedTopologyView},
 };
 use serde_json::{json, Value};
 use std::{
     cmp::Reverse,
     collections::{BinaryHeap, HashMap},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 const DIR: [(i32, i32); 8] = [
@@ -463,13 +467,20 @@ pub(crate) fn chain<'a>(
     ports
 }
 
-fn emit(
-    pair: &Pair,
-    moves: &[Move],
-    world: &mut World,
-    tracks: &mut Vec<Value>,
-    vias: &mut Vec<Value>,
-) {
+fn stage(tx: &mut Transaction, world: &mut World, kind: ObjectKind, data: Value) -> bool {
+    if tx.stage_add(kind, data).is_err() {
+        return false;
+    }
+    let staged = &tx.delta().added.last().unwrap().data;
+    if kind == ObjectKind::Via {
+        world.add_via(staged);
+    } else {
+        world.add_track(staged);
+    }
+    true
+}
+
+fn emit(pair: &Pair, moves: &[Move], world: &mut World, tx: &mut Transaction) -> bool {
     for (i, net) in pair.nets.iter().enumerate() {
         let mut lines: Vec<(i64, Pt, Pt)> = Vec::new();
         for Move(a, b, paths) in moves {
@@ -491,19 +502,350 @@ fn emit(
             }
             if a != b {
                 let p = paths[i][2];
-                let mut via = json!({"net":net,"id":format!("pair-v{}",vias.len()),"x_mm":p.0,"y_mm":p.1,"drill_mm":pair.drill,"diameter_mm":pair.diameter});
-                world.generated(&mut via, true);
-                world.add_via(&via);
-                vias.push(via);
+                let via = json!({"net":net,"x_mm":p.0,"y_mm":p.1,"drill_mm":pair.drill,"diameter_mm":pair.diameter});
+                if !stage(tx, world, ObjectKind::Via, via) {
+                    return false;
+                }
                 lines.push((*b, p, paths[i][0]));
             }
         }
         for (l, a, b) in lines {
-            let mut t = json!({"net":net,"id":format!("pair-t{}",tracks.len()),"layer_id":l,"start_x_mm":a.0,"start_y_mm":a.1,"end_x_mm":b.0,"end_y_mm":b.1,"width_mm":pair.width});
-            world.generated(&mut t, false);
-            world.add_track(&t);
-            tracks.push(t);
+            let t = json!({"net":net,"layer_id":l,"start_x_mm":a.0,"start_y_mm":a.1,"end_x_mm":b.0,"end_y_mm":b.1,"width_mm":pair.width});
+            if !stage(tx, world, ObjectKind::Track, t) {
+                return false;
+            }
         }
+    }
+    true
+}
+
+// The declaration determines which redundant lands may join each stage.
+// Never infer a branch from the net name or from proximity alone.
+struct TopologyIntent<'a> {
+    spec: &'a Value,
+    ports: Vec<Ports<'a>>,
+    extras: Vec<(usize, usize, &'a Pad)>,
+}
+
+struct Template<'a> {
+    ports: Vec<Ports<'a>>,
+    first: usize,
+    planar_first: bool,
+}
+
+impl<'a> TopologyIntent<'a> {
+    fn resolve(
+        req: &Value,
+        spec: &'a Value,
+        pads: &'a [Pad],
+        ports: Vec<Ports<'a>>,
+    ) -> Option<Self> {
+        let mut extras: Vec<(usize, usize, &Pad)> = vec![];
+        let refs = list(&spec["endpoint_refs"]).iter().chain(
+            list(&spec["stages"])
+                .iter()
+                .flat_map(|stage| list(&stage["endpoint_refs"])),
+        );
+        for r in refs {
+            let mut candidates = pads.iter().filter(|p| matches(p, r));
+            let p = candidates.next()?;
+            if candidates.next().is_some() {
+                return None;
+            }
+            if ports.iter().flatten().any(|q| std::ptr::eq(p, *q))
+                || extras.iter().any(|&(_, _, q)| std::ptr::eq(p, q))
+            {
+                continue;
+            }
+            let lane = ports[0].iter().position(|q| q.net == p.net)?;
+            let port = ports
+                .iter()
+                .enumerate()
+                .filter(|(_, pair)| pair[lane].comp == p.comp)
+                .min_by(|(_, a), (_, b)| dist(a[lane].p, p.p).total_cmp(&dist(b[lane].p, p.p)))?
+                .0;
+            if list(&req["contract"]["net_classes"]).iter().any(|c| {
+                c["independent_branches"] == true && list(&c["nets"]).iter().any(|n| *n == p.net)
+            }) || list(&req["topology"]["branches"])
+                .iter()
+                .any(|b| b["net"] == p.net && b["independent"] == true)
+            {
+                return None;
+            }
+            extras.push((port, lane, p));
+        }
+        extras.sort_by_key(|&(port, lane, p)| (port, lane, pad_key(p)));
+        Some(Self {
+            spec,
+            ports,
+            extras,
+        })
+    }
+
+    fn templates(&self) -> Vec<Template<'a>> {
+        let mut result = Vec::new();
+        // Swapping the breakout land never changes the required typed ports.
+        for mask in [0, 1, 2, 3] {
+            let mut ports = self.ports.clone();
+            let mut changed = 0;
+            for &(j, lane, p) in &self.extras {
+                let bit = 1 << lane;
+                if mask & bit != 0 && changed & bit == 0 && (j == 0 || j + 1 == ports.len()) {
+                    ports[j][lane] = p;
+                    changed |= bit;
+                }
+            }
+            if changed != mask {
+                continue;
+            }
+            for first in 0..=usize::from(!self.extras.is_empty()) {
+                result.push(Template {
+                    ports: ports.clone(),
+                    first,
+                    planar_first: mask == 0,
+                });
+            }
+        }
+        if !self.extras.is_empty() {
+            result.push(Template {
+                ports: self.ports.clone(),
+                first: 0,
+                planar_first: false,
+            });
+        }
+        result
+    }
+
+    fn complete(&self, view: &ElectricalConnectivityView) -> bool {
+        self.missing_extras(view) == Some(0)
+    }
+
+    // Only declared redundant lands may be missing. Always check the
+    // original stage ports, even when a template used another breakout.
+    fn missing_extras(&self, view: &ElectricalConnectivityView) -> Option<usize> {
+        let roots = view.terminals();
+        for lane in 0..2 {
+            let root = roots.get(&pad_key(self.ports[0][lane]))?;
+            if self
+                .ports
+                .iter()
+                .map(|p| p[lane])
+                .any(|p| roots.get(&pad_key(p)) != Some(root))
+            {
+                return None;
+            }
+            if list(&self.spec["stages"]).is_empty() {
+                // Legacy untyped two-terminal requests still require a real
+                // path. Group adjacent in/out lands into one physical stage.
+                let mut groups = vec![vec![pad_key(self.ports[0][lane])]];
+                for (j, ports) in self.ports.iter().enumerate().skip(1) {
+                    if j % 2 == 1 {
+                        groups.push(vec![]);
+                    }
+                    groups.last_mut().unwrap().push(pad_key(ports[lane]));
+                }
+                let result = IntendedTopologyView::new(view, &groups);
+                if !result.order_violations.is_empty() || !result.bypass_violations.is_empty() {
+                    return None;
+                }
+            }
+        }
+        let missing = self
+            .extras
+            .iter()
+            .filter(|&&(j, lane, p)| {
+                roots.get(&pad_key(p)) != roots.get(&pad_key(self.ports[j][lane]))
+            })
+            .count();
+        if missing == 0 && list(&self.spec["stages"]).is_empty() {
+            return Some(0);
+        }
+        let result = IntendedTopologyView::check(view, self.spec);
+        (result.order_violations.is_empty()
+            && result.bypass_violations.is_empty()
+            && result.polarity_crossings.is_empty())
+        .then_some(missing)
+    }
+}
+
+impl Pair<'_> {
+    fn connect(
+        &self,
+        tx: &mut Transaction,
+        w: &mut World,
+        before: &ElectricalConnectivityView,
+        intent: &TopologyIntent,
+        candidate: Template,
+        fallback: bool,
+        remaining: &mut [usize; 2],
+        deadline: Instant,
+    ) -> bool {
+        let roots = before.terminals();
+        for (j, link) in candidate.ports.windows(2).enumerate() {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            let (start, end) = (link[0], link[1]);
+            let connected =
+                [0, 1].map(|lane| roots[&pad_key(start[lane])] == roots[&pad_key(end[lane])]);
+            if connected.iter().any(|&c| c) {
+                // A retained or locked lane must not be routed twice.
+                for i in 0..2 {
+                    if !connected[i]
+                        && !self.join(
+                            tx,
+                            w,
+                            before,
+                            start[i],
+                            end[i],
+                            i,
+                            &mut remaining[i],
+                            false,
+                            deadline,
+                        )
+                    {
+                        return false;
+                    }
+                }
+                continue;
+            }
+            let direct = if j % 2 == 1 {
+                self.layers
+                    .iter()
+                    .copied()
+                    .filter(|&l| common(start, l) && common(end, l))
+                    .find_map(|l| {
+                        self.escape(w, l, start.map(|p| p.p), end.map(|p| p.p))
+                            .map(|paths| vec![Move(l, l, paths)])
+                    })
+            } else {
+                None
+            };
+            let budget = remaining[0].min(remaining[1]);
+            let Some(path) = direct.or_else(|| self.search(w, start, end, budget, deadline)) else {
+                return false;
+            };
+            let used = path.iter().filter(|m| m.0 != m.1).count();
+            for count in remaining.iter_mut() {
+                *count -= used;
+            }
+            if !emit(self, &path, w, tx) {
+                return false;
+            }
+        }
+        for lane in [candidate.first, 1 - candidate.first] {
+            for &(j, _, extra) in intent.extras.iter().filter(|x| x.1 == lane) {
+                let launch = candidate.ports[j][lane];
+                let target = if std::ptr::eq(launch, extra) {
+                    intent.ports[j][lane]
+                } else {
+                    extra
+                };
+                let view = ElectricalConnectivityView::on_net(&tx.view(), self.nets[lane]);
+                let join = |tx: &mut Transaction, w: &mut World, budget: &mut usize| {
+                    self.join(
+                        tx,
+                        w,
+                        &view,
+                        launch,
+                        target,
+                        lane,
+                        budget,
+                        candidate.planar_first && lane == candidate.first,
+                        deadline,
+                    )
+                };
+                if fallback {
+                    let mut trial = w.clone();
+                    let mut budget = remaining[lane];
+                    if tx
+                        .try_bundle(|tx| {
+                            join(tx, &mut trial, &mut budget)
+                                .then_some(())
+                                .ok_or(Rejection::InvalidObject)
+                        })
+                        .is_ok()
+                    {
+                        *w = trial;
+                        remaining[lane] = budget;
+                    }
+                } else if !join(tx, w, &mut remaining[lane]) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    // Local, same-polarity closure only. Taps are restricted to the two
+    // certified islands close to this stage, never to an arbitrary net tree.
+    fn join(
+        &self,
+        tx: &mut Transaction,
+        w: &mut World,
+        view: &ElectricalConnectivityView,
+        a: &Pad,
+        b: &Pad,
+        lane: usize,
+        remaining: &mut usize,
+        planar: bool,
+        deadline: Instant,
+    ) -> bool {
+        let roots = view.terminals();
+        let [ra, rb] = [a, b].map(|p| roots[&pad_key(p)]);
+        if ra == rb {
+            return true;
+        }
+        let net = self.nets[lane];
+        let rule = Rule {
+            width: self.width,
+            diameter: self.diameter,
+            drill: self.drill,
+        };
+        let mut taps = view.taps(net);
+        let contacts = |p: &Pad, taps: Option<crate::Group>| {
+            let mut points = crate::terminal(p, w, rule);
+            points.extend(taps.into_iter().flatten().filter(|v| dist(p.p, v.0) <= 1.5));
+            points.retain(|v| self.layers.contains(&v.1));
+            points
+        };
+        let from = contacts(a, taps.remove(&ra));
+        let to = contacts(b, taps.remove(&rb));
+        let search = Search {
+            world: w,
+            net,
+            rule,
+            layers: &self.layers,
+            pitch: 0.1,
+            deadline: deadline.min(Instant::now() + Duration::from_millis(80)),
+            prices: &[],
+            hint: None,
+            via_limit: if planar { 0 } else { *remaining },
+        };
+        let Ok(path) = search.wire(&from, &to) else {
+            return false;
+        };
+        for edge in path.vertices.windows(2) {
+            let ((a, l), (b, k)) = (edge[0], edge[1]);
+            let (kind, data) = if l != k {
+                *remaining -= 1;
+                (
+                    ObjectKind::Via,
+                    json!({"net":net,"x_mm":a.0,"y_mm":a.1,"drill_mm":rule.drill,"diameter_mm":rule.diameter}),
+                )
+            } else if dist(a, b) > 1e-8 {
+                (
+                    ObjectKind::Track,
+                    json!({"net":net,"layer_id":l,"start_x_mm":a.0,"start_y_mm":a.1,"end_x_mm":b.0,"end_y_mm":b.1,"width_mm":rule.width}),
+                )
+            } else {
+                continue;
+            };
+            if !stage(tx, w, kind, data) {
+                return false;
+            }
+        }
+        true
     }
 }
 
@@ -511,12 +853,17 @@ pub fn route(
     req: &Value,
     world: &World,
     pads: &[Pad],
+    frozen_tracks: &[Value],
     frozen: &[Value],
     deadline: Instant,
 ) -> (Vec<Value>, Vec<Value>) {
     let mut tracks = vec![];
     let mut vias = vec![];
     let mut w = world.clone();
+    if list(&req["contract"]["diff_pairs"]).is_empty() {
+        return (tracks, vias);
+    }
+    let mut base = ImmutableBase::from_routing(req, frozen_tracks, frozen);
     for spec in list(&req["contract"]["diff_pairs"]) {
         let nets = [s(&spec["positive_net"]), s(&spec["negative_net"])];
         if req["target_nets"]
@@ -526,6 +873,9 @@ pub fn route(
             continue;
         }
         let ports = chain(req, spec, pads, nets);
+        if ports.len() < 2 || Instant::now() >= deadline {
+            continue;
+        }
         let width = spec["width_mm"].as_f64().unwrap_or(0.15);
         let clearance = w.clearance(nets[0]).max(w.clearance(nets[1])).max(1e-6);
         let radius = (width + clearance.max(spec["gap_mm"].as_f64().unwrap_or(0.15))) * 0.5 + 0.001;
@@ -552,30 +902,82 @@ pub fn route(
                 .filter(|v| v["net"] == n)
                 .count()
         });
-        let mut budget =
-            (spec["max_vias"].as_u64().unwrap_or(2) as usize).saturating_sub(used[0].max(used[1]));
-        for (j, link) in ports.windows(2).enumerate() {
+        let limit = spec["max_vias"].as_u64().unwrap_or(2) as usize;
+        if used.iter().any(|&count| count > limit) {
+            continue;
+        }
+        let Some(intent) = TopologyIntent::resolve(req, spec, pads, ports) else {
+            continue;
+        };
+        let before = ElectricalConnectivityView::new(&base.view());
+        if intent.complete(&before) {
+            continue;
+        }
+        let mut best = None;
+        let mut fewest_missing = usize::MAX;
+        for candidate in intent.templates() {
             if Instant::now() >= deadline {
                 break;
             }
-            let (start, end) = (link[0], link[1]);
-            // A pass-through ESD package can have wider-than-nominal lane spacing.
-            let direct = if j % 2 == 1 {
-                pair.layers
-                    .iter()
-                    .copied()
-                    .filter(|&l| common(start, l) && common(end, l))
-                    .find_map(|l| {
-                        pair.escape(&w, l, start.map(|p| p.p), end.map(|p| p.p))
-                            .map(|paths| vec![Move(l, l, paths)])
-                    })
-            } else {
-                None
-            };
-            if let Some(path) = direct.or_else(|| pair.search(&w, start, end, budget, deadline)) {
-                budget -= path.iter().filter(|m| m.0 != m.1).count();
-                emit(&pair, &path, &mut w, &mut tracks, &mut vias);
+            let mut tx = base.begin();
+            let mut trial = w.clone();
+            let mut remaining = used.map(|count| limit - count);
+            if !pair.connect(
+                &mut tx,
+                &mut trial,
+                &before,
+                &intent,
+                candidate,
+                true,
+                &mut remaining,
+                deadline,
+            ) {
+                tx.rollback();
+                continue;
             }
+            let view = ElectricalConnectivityView::new(&tx.view());
+            let Some(missing) = intent.missing_extras(&view) else {
+                tx.rollback();
+                continue;
+            };
+            if missing >= fewest_missing {
+                tx.rollback();
+                continue;
+            }
+            if missing == 0 {
+                let added = tx.delta().added.clone();
+                if tx.commit().is_ok() {
+                    best = Some((added, trial));
+                    fewest_missing = 0;
+                    break;
+                }
+                continue;
+            }
+            if tx.validate().is_ok() {
+                fewest_missing = missing;
+                best = Some((tx.delta().added.clone(), trial));
+            }
+            tx.rollback();
+        }
+        if let Some((added, trial)) = best {
+            if fewest_missing > 0 {
+                let mut tx = base.begin();
+                if added
+                    .iter()
+                    .any(|item| tx.stage_add(item.kind, item.data.clone()).is_err())
+                    || tx.commit().is_err()
+                {
+                    continue;
+                }
+            }
+            for item in added {
+                if item.kind == ObjectKind::Via {
+                    vias.push(item.data);
+                } else {
+                    tracks.push(item.data);
+                }
+            }
+            w = trial;
         }
     }
     (tracks, vias)
@@ -584,7 +986,6 @@ pub fn route(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
     fn fixture() -> Value {
         let component = |id: &str, x: f64| {
             json!({"id":id,"designator":id,"x_mm":x,"y_mm":3.0,"pads":[
@@ -595,6 +996,123 @@ mod tests {
  "geometry_regions":[{"kind":"board_outline","outer_ring_mm":[[0,0],[9,0],[9,7],[0,7],[0,0]]},
  {"kind":"keepout","prohibit_types":["COPPER"],"outer_ring_mm":[[3,2],[5,2],[5,4],[3,4],[3,2]]}]},
  "contract":{"diff_pairs":[{"positive_net":"P","negative_net":"N","flow_chain":["J","U"],"max_vias":0}]}})
+    }
+
+    fn interleaved_fixture() -> Value {
+        let mut req = fixture();
+        let mut components = vec![];
+        let mut stages = vec![];
+        let mut extras = vec![];
+        for (name, x, ports) in [
+            ("J1", 2., vec![("1", "out", 0., -0.8), ("2", "", 0., 0.8)]),
+            (
+                "ESD1",
+                7.,
+                vec![("i", "in", -0.6, 0.), ("o", "out", 0.6, 0.)],
+            ),
+            ("IC1", 12., vec![("", "in", 0., 0.)]),
+        ] {
+            let mut pads = vec![];
+            let mut refs = vec![];
+            for (suffix, direction, dx, dy) in ports {
+                for (net, polarity, offset) in [("P", "pos", -0.4), ("N", "neg", 0.4)] {
+                    let pin = format!("{net}{suffix}");
+                    pads.push(json!({"pad_number":pin, "pad_id":pin, "net":net,
+                        "rel_x_mm":dx, "rel_y_mm":dy+offset, "layer_id":1,
+                        "width_mm":0.35, "height_mm":0.35}));
+                    let mut endpoint = json!({"comp_id":name, "pad_number":pin, "net":net});
+                    if direction.is_empty() {
+                        extras.push(endpoint);
+                    } else {
+                        endpoint["role"] = json!(format!("diff_{polarity}_{direction}"));
+                        refs.push(endpoint);
+                    }
+                }
+            }
+            stages.push(json!({"comp_id":name, "endpoint_refs":refs}));
+            components.push(json!({"id":name,"designator":name,"x_mm":x,"y_mm":4.,"pads":pads}));
+        }
+        req["board"]["components"] = json!(components);
+        req["board"]["default_clearance_mm"] = json!(0.15);
+        req["board"]["geometry_regions"] = json!([{"kind":"board_outline",
+            "outer_ring_mm":[[0,0],[14,0],[14,8],[0,8],[0,0]]}]);
+        req["contract"]["diff_pairs"][0] = json!({"name":"link","positive_net":"P","negative_net":"N",
+            "max_vias":2,"stages":stages,"endpoint_refs":extras});
+        req
+    }
+
+    #[test]
+    fn blocked_extra_preserves_typed_chain_and_other_land() {
+        let mut req = interleaved_fixture();
+        req["board"]["geometry_regions"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({
+                "kind":"keepout","prohibit_types":["COPPER"],
+                "outer_ring_mm":[[1.7,4.1],[2.3,4.1],[2.3,4.7],[1.7,4.7],[1.7,4.1]]
+            }));
+        let pads = crate::geometry::pads(&req);
+        let (tracks, vias) = route(
+            &req,
+            &World::new(&req),
+            &pads,
+            &[],
+            &[],
+            Instant::now() + Duration::from_secs(5),
+        );
+        let base = ImmutableBase::from_routing(&req, &tracks, &vias);
+        let view = ElectricalConnectivityView::new(&base.view());
+        let spec = &req["contract"]["diff_pairs"][0];
+        let ports = chain(&req, spec, &pads, ["P", "N"]);
+        let intent = TopologyIntent::resolve(&req, spec, &pads, ports).unwrap();
+        assert_eq!(intent.missing_extras(&view), Some(1));
+        assert_eq!(view.partition["N"].len(), 1);
+        assert_eq!(view.partition["P"].len(), 2);
+        assert_eq!(view.constraints["diff_pair:link"], "ok");
+    }
+
+    #[test]
+    fn interleaved_lands_join_only_under_declared_intent() {
+        let mut req = interleaved_fixture();
+        let pads = crate::geometry::pads(&req);
+        let solve = |req: &Value| {
+            route(
+                req,
+                &World::new(req),
+                &pads,
+                &[],
+                &[],
+                Instant::now() + Duration::from_secs(5),
+            )
+        };
+        let (tracks, vias) = solve(&req);
+        let base = ImmutableBase::from_routing(&req, &tracks, &vias);
+        let view = ElectricalConnectivityView::new(&base.view());
+        for net in ["P", "N"] {
+            assert_eq!(view.partition[net].len(), 1);
+            assert!(vias.iter().filter(|v| v["net"] == net).count() <= 2);
+        }
+        assert_eq!(view.constraints["diff_pair:link"], "ok");
+        // The retained direct link would bypass the middle stage. Even a
+        // successful negative lane must roll back with the rest of the trial.
+        let bypass = json!({"id":"fixed", "net":"P", "layer_id":1, "locked":true,
+            "start_x_mm":2., "start_y_mm":2.8, "end_x_mm":12., "end_y_mm":3.6, "width_mm":0.15});
+        let mut world = World::new(&req);
+        world.add_track(&bypass);
+        let rejected = route(
+            &req,
+            &world,
+            &pads,
+            &[bypass],
+            &[],
+            Instant::now() + Duration::from_secs(5),
+        );
+        assert_eq!(rejected, (vec![], vec![]));
+        req["contract"]["net_classes"] = json!([{"nets":["P"],"independent_branches":true}]);
+        assert_eq!(solve(&req), (vec![], vec![]));
+        req["contract"]["net_classes"] = json!([]);
+        req["contract"]["diff_pairs"][0]["stages"][1]["endpoint_refs"][0]["net"] = json!("N");
+        assert_eq!(solve(&req), (vec![], vec![]));
     }
 
     #[test]
@@ -613,9 +1131,9 @@ mod tests {
         let w = World::new(&req);
         let pads = crate::geometry::pads(&req);
         let deadline = Instant::now() + Duration::from_secs(5);
-        assert!(route(&req, &w, &pads, &[], deadline).0.is_empty());
+        assert!(route(&req, &w, &pads, &[], &[], deadline).0.is_empty());
         req["contract"]["diff_pairs"][0]["max_vias"] = json!(1);
-        let (tracks, vias) = route(&req, &w, &pads, &[], deadline);
+        let (tracks, vias) = route(&req, &w, &pads, &[], &[], deadline);
         assert_eq!(vias.len(), 2);
         for net in ["P", "N"] {
             assert!(vias.iter().any(|v| v["net"] == net));
@@ -635,6 +1153,7 @@ mod tests {
             &req,
             &w,
             &crate::geometry::pads(&req),
+            &[],
             &[],
             Instant::now() + Duration::from_secs(5),
         );

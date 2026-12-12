@@ -8,7 +8,7 @@ from time import monotonic
 from .._timing import measure, profile_run
 from ..adapters import load_board_v2, writeback_v2
 from ..adapters.eprj3_v2 import resolve_project_files
-from ..orchestrator.coopt_v2 import CounterfactualOrchestratorV2
+from ..orchestrator.coopt_v2 import CounterfactualOrchestratorV2, complete as is_complete
 from ..placer.alignment import apply_tex_box_glue_alignment
 from ..planner.placement import HPWLOnlyPlacerV2, PlacementScorer, PortChannelPlacerV2
 from ..protocol import assert_capabilities_compatible, resolve_effective_rules
@@ -54,6 +54,7 @@ def _run(project, placer, router, mode, rounds, time_budget_s, out_dir, validate
     for engine in (placement_engine, routing_engine):
         assert_capabilities_compatible(engine.describe(), board, contract)
 
+    source_audit = audit_board_v2(source_board, contract=contract)
     start = monotonic()
     request.time_budget_s = time_budget_s / 3
     # Avoid stranding terminals in a copper-only exclusion. This stricter
@@ -69,18 +70,30 @@ def _run(project, placer, router, mode, rounds, time_budget_s, out_dir, validate
     seed_warnings = []
     # Local search accepts only legal steps. Overlapping inputs (e.g. BoardA)
     # and fresh packing need a feasible starting point before these moves.
-    if placer != "cpsat" and (mode == "fresh" or not scorer.legal(request.previous_placement)):
-        seed = _placer("cpsat").place(request)
-        request.previous_placement = seed
-        seed_warnings = ["Used CP-SAT to produce a legal starting placement for local search.", *seed.warnings]
     try:
-        placed = placement_engine.place(request)
-    except ValueError:
-        if regions == board.geometry_regions:
+        if placer != "cpsat" and (mode == "fresh" or not scorer.legal(request.previous_placement)):
+            seed = _placer("cpsat").place(request)
+            request.previous_placement = seed
+            seed_warnings = ["Used CP-SAT to produce a legal starting placement for local search.", *seed.warnings]
+        try:
+            placed = placement_engine.place(request)
+        except ValueError:
+            if regions == board.geometry_regions:
+                raise
+            request.board = board
+            scorer = PlacementScorer(request)
+            placed = placement_engine.place(request)
+    except ValueError as exc:
+        from ..placer.cpsat_placer import NoLegalPlacement
+
+        if not isinstance(exc, NoLegalPlacement) or not source_audit.lexicographic_key()[0] or mode == "fresh":
             raise
+        # Locked defects can make every globally clean placement infeasible.
+        # All routing proposals still pass the full source-relative audit.
         request.board = board
         scorer = PlacementScorer(request)
-        placed = placement_engine.place(request)
+        placed = request.previous_placement
+        seed_warnings.append("No clean placement seed. Retaining the input under source defect isolation.")
     aligned = apply_tex_box_glue_alignment(board, placed, contract, scorer=scorer)
     timing["placement_ms"] = (monotonic() - start) * 1000
     loop = CounterfactualOrchestratorV2(routing_engine, placement_engine, rounds=rounds, polish=True)
@@ -89,13 +102,12 @@ def _run(project, placer, router, mode, rounds, time_budget_s, out_dir, validate
         from ..advisor import AdvisorConfig, TwoTierAdvisor
 
         agent = TwoTierAdvisor(AdvisorConfig(mode=advisor, design_intents=list(intents)))
-    winner = loop.run(board, contract, aligned, advisor=agent, capture_snapshots=emit_html,
-                      time_budget_s=max(0.001, time_budget_s - (monotonic() - start)))
+    winner = loop.run(board, contract, aligned, advisor=agent, capture_snapshots=emit_html, source_audit=source_audit,
+                      time_budget_s=max(0.001, time_budget_s - (monotonic() - wall_start)))
     contract = winner.contract
-    elapsed = round((monotonic() - start) * 1000)
+    elapsed = round((monotonic() - wall_start) * 1000)
     # Compare against the retained source, before routing cleanup. A known
     # defect can survive a partial solution only at its original identity.
-    source_audit = audit_board_v2(source_board, contract=contract)
     changes = winner.audit.compare_defects(source_audit)
     if (changes.new or changes.worsened or not winner.audit.pin_net_invariant
             or winner.audit.preserved_feature_violations or winner.audit.locked_copper_violations):
@@ -118,8 +130,7 @@ def _run(project, placer, router, mode, rounds, time_budget_s, out_dir, validate
     if expected != observed:
         changed = sorted(key for key in expected if expected[key] != observed.get(key))
         raise ValueError(f"Serialized PCB failed semantic verification: {changed}")
-    complete = (score[:2] == (0, 0) and audit.certain_connected_endpoints == audit.total_endpoints
-                and audit.manufacturing_status != "unresolved" and not audit.unverified_manufacturing_checks)
+    complete = winner.best_complete is not None and is_complete(audit)
     if complete:
         winner.routing.feedback.solve_status = "feasible"
     candidate.replace(output)
@@ -132,6 +143,7 @@ def _run(project, placer, router, mode, rounds, time_budget_s, out_dir, validate
         placer=placer, router=routing_engine.describe().engine_name, elapsed_ms=elapsed,
         defect_diff=changes.model_dump(mode="json"),
         solution_class="BestComplete" if complete else "BestSafePartial",
+        solution_states=winner.solution_states(), hotspot_schedule=winner.scheduling,
         tier0=score[0], tier1=score[1], score=score, pin_net_invariant=audit.pin_net_invariant,
         connected_endpoints=audit.connected_endpoints, total_endpoints=audit.total_endpoints,
         net_routed_ratio=audit.net_routed_ratio, track_length_mm=audit.total_track_length_mm, vias=audit.via_count,
