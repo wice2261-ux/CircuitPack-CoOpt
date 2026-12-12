@@ -246,10 +246,11 @@ def test_rust_describe(tmp_path):
     described = SubprocessEngineV2(binary).describe()
     assert described.engine_name == "coopt-router-rs"
     assert described.protocol_version == "2.0" and described.role == "routing"
+    board = BoardIRv2(project_name="board", geometry_regions=[outline([(0, 0), (1, 0), (0, 1)])])
+    assert_capabilities_compatible(described, board, Contractv2())
+    legacy = described.model_copy(update={"supports_polygon_regions": False})
     with pytest.raises(ValueError, match="supports_polygon_regions"):
-        assert_capabilities_compatible(described, BoardIRv2(project_name="board", geometry_regions=[
-            outline([(0, 0), (1, 0), (0, 1)]),
-        ]), Contractv2())
+        assert_capabilities_compatible(legacy, board, Contractv2())
 
 
 @pytest.mark.parametrize("name,count,layers", [

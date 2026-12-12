@@ -1,7 +1,15 @@
 [package]
 name = "coopt-router-rs"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
-description = "CoOpt-v2 routing engine capability endpoint"
+description = "CoOpt-v2 high-performance Rust 45-degree PathFinder and 6D coupled differential-pair routing kernel"
 
 [dependencies]
+rstar = "0.12"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

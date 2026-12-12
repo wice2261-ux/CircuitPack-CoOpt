@@ -181,3 +181,30 @@ and a reloaded-board `audit.json`. The alignment scores bracket the optical
 pass alone. Use `coopt-v2 slice-benchmark PROJECT --perturbed --placer cpsat
 --out-dir DIR --validate` for the three-arm BoardC routing comparison.
 Both commands save `lceda-validation.json` when validation succeeds.
+
+## 7. Phase 4 routing and full-board runs
+
+In `rust/coopt-router-rs`, run `cargo test --offline` and
+`cargo build --release --offline`. The binary accepts `--describe`,
+UTF-8 JSON on standard input/output, and optional `--input` and `--output`
+file paths. Both routing CLI commands accept `--router auto|rust|reference`.
+Auto checks the release and debug builds in that order, then uses the Python
+reference engine if neither is available. Explicit Rust selection fails
+when the binary is missing. Subprocess errors propagate to the caller.
+
+`coopt-v2 run PROJECT --placer cpsat --router rust --out-dir DIR --validate`
+starts from the Phase 3 benchmark contract, clears unlocked routing and fills,
+and proposes a placement that avoids stranding pads inside copper exclusions.
+The original board geometry and net rules govern routing and independent
+audit. Local placers can use a CP-SAT seed for fresh or illegal layouts.
+The run defaults to optimize mode, three rounds and a 30-second search budget.
+Placement, audit, serialization and validation can add wall time.
+
+The winner is reloaded and audited before the CLI writes `audit.json` and
+`coopt_v2_report.json`. Check `audit.unconnected_endpoints`,
+`audit.unrouted_nets`, differential pair and decoupling reports for remaining
+Tier 1 failures. A successful format check alone does not establish electrical
+connectivity. Routing metrics describe the winning routing invocation, which
+may cover only a local trial. Use the reloaded audit for board-wide metrics.
+Compare the same arm's `elapsed_ms` in both slice `comparison.json` files
+for end-to-end speedups.

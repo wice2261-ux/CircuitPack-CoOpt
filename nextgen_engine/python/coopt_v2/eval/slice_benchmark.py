@@ -16,7 +16,7 @@ from ..protocol import (
     ModuleGroupV2, NetClassV2, PlacementPlanV2, PlacementRequestV2, SpatialLockV2, TypedEndpointRef,
     assert_capabilities_compatible,
 )
-from ..router.reference_router import ReferenceRoutingEngineV2
+from ..router import resolve_routing_engine
 from ._benchmark import clear_unlocked_routing, endpoint, usb_pair, validate_output
 from .auditor import audit_board_v2
 
@@ -129,7 +129,7 @@ def _metrics(result, elapsed, inversions):
 
 
 def run_slice_benchmark(project, *, perturbed=False, out_dir=None, validate=False,
-                        time_budget_s=ARM_BUDGET_S, placer="port-channel"):
+                        time_budget_s=ARM_BUDGET_S, placer="port-channel", router="auto"):
     if placer == "cpsat":
         from ..placer.cpsat_placer import CPSATPlacementEngineV2
 
@@ -143,7 +143,7 @@ def run_slice_benchmark(project, *, perturbed=False, out_dir=None, validate=Fals
     scenario = build_boardc_vertical_slice(project, perturbed=perturbed)
     board, contract, start = scenario.board, scenario.contract, scenario.placement
     nets, endpoints = list(scenario.target_nets), scenario.target_endpoints
-    router, hpwl = ReferenceRoutingEngineV2(), HPWLOnlyPlacerV2()
+    router, hpwl = resolve_routing_engine(router), HPWLOnlyPlacerV2()
     assert_capabilities_compatible(router.describe(), board, contract)
     assert_capabilities_compatible(hpwl.describe(), board, contract)
     results, elapsed = [], []
@@ -170,6 +170,7 @@ def run_slice_benchmark(project, *, perturbed=False, out_dir=None, validate=Fals
         elapsed.append(duration)
     winner = min(range(len(results)), key=lambda index: results[index].audit.lexicographic_key())
     report = dict(
+        router=router.describe().engine_name,
         project=board.project_name, placer=placer, perturbed=perturbed, time_budget_s=time_budget_s, target_nets=nets,
         endpoint_resolution_ambiguities=contract.ambiguities, winner=ARM_NAMES[winner],
         arms={name: _metrics(result, duration, evaluate_port_inversions(
@@ -201,7 +202,7 @@ def run_slice_benchmark(project, *, perturbed=False, out_dir=None, validate=Fals
 
 
 def format_slice_benchmark(report):
-    lines = [f"Counterfactual placer {report['placer']}", "| Arm | Tier 0 | Tier 1 | Pins | Endpoints | USB chain | USB vias | USB crossings | "
+    lines = [f"Counterfactual placer {report['placer']} | router {report['router']}", "| Arm | Tier 0 | Tier 1 | Pins | Endpoints | USB chain | USB vias | USB crossings | "
              "Decoupling geom/routed | Track mm | Vias | Port inversions | Elapsed ms |",
              "|---|---:|---:|---|---:|---|---:|---:|---:|---:|---:|---:|---:|"]
     for name, row in report["arms"].items():

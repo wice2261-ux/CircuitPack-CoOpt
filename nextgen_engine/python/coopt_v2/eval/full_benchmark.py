@@ -1,0 +1,126 @@
+"""Full-board placement, routing and independent serialized-board acceptance checks."""
+
+import json
+from math import isfinite
+from pathlib import Path
+from time import monotonic
+
+from ..adapters import load_board_v2, writeback_v2
+from ..adapters.eprj3_v2 import resolve_project_files
+from ..orchestrator.coopt_v2 import CounterfactualOrchestratorV2
+from ..placer.alignment import apply_tex_box_glue_alignment
+from ..planner.placement import HPWLOnlyPlacerV2, PlacementScorer, PortChannelPlacerV2
+from ..protocol import assert_capabilities_compatible
+from ..router import resolve_routing_engine
+from ._benchmark import validate_output
+from .auditor import audit_board_v2
+from .place_benchmark import build_placement_request
+
+
+def _placer(name):
+    if name == "cpsat":
+        from ..placer.cpsat_placer import CPSATPlacementEngineV2
+
+        return CPSATPlacementEngineV2()
+    if name == "hpwl":
+        return HPWLOnlyPlacerV2()
+    if name == "port_channel":
+        return PortChannelPlacerV2()
+    raise ValueError(f"Unknown placer {name!r}")
+
+
+def run_full_benchmark(project, *, placer="cpsat", router="auto", mode="optimize", rounds=3,
+                       time_budget_s=30.0, out_dir=None, validate=False):
+    if rounds < 0 or not isfinite(time_budget_s) or time_budget_s <= 0:
+        raise ValueError("Expected non-negative rounds and a positive finite time budget")
+    project = Path(project)
+    placement_engine, routing_engine = _placer(placer), resolve_routing_engine(router)
+    request = build_placement_request(project, mode=mode)
+    board, contract = request.board, request.contract
+    for engine in (placement_engine, routing_engine):
+        assert_capabilities_compatible(engine.describe(), board, contract)
+
+    start = monotonic()
+    request.time_budget_s = time_budget_s / 3
+    # Avoid stranding terminals in a copper-only exclusion. This stricter
+    # placement proposal never changes the board used for routing or audit.
+    regions = [
+        region.model_copy(update={"prohibit_types": [*region.prohibit_types, "COMPONENT"]})
+        if region.kind == "keepout" and set(region.prohibit_types) & {"TRACK", "COPPER"}
+        and "COMPONENT" not in region.prohibit_types else region
+        for region in board.geometry_regions
+    ]
+    request = request.model_copy(update={"board": board.model_copy(update={"geometry_regions": regions})})
+    scorer = PlacementScorer(request)
+    seed_warnings = []
+    # Local search accepts only legal steps. Overlapping inputs (e.g. BoardA)
+    # and fresh packing need a feasible starting point before these moves.
+    if placer != "cpsat" and (mode == "fresh" or not scorer.legal(request.previous_placement)):
+        seed = _placer("cpsat").place(request)
+        request.previous_placement = seed
+        seed_warnings = ["Used CP-SAT to produce a legal starting placement for local search.", *seed.warnings]
+    try:
+        placed = placement_engine.place(request)
+    except ValueError:
+        if regions == board.geometry_regions:
+            raise
+        request.board = board
+        scorer = PlacementScorer(request)
+        placed = placement_engine.place(request)
+    aligned = apply_tex_box_glue_alignment(board, placed, contract, scorer=scorer)
+    loop = CounterfactualOrchestratorV2(routing_engine, placement_engine, rounds=rounds, polish=True)
+    winner = loop.run(board, contract, aligned, time_budget_s=max(0.001, time_budget_s - (monotonic() - start)))
+    elapsed = round((monotonic() - start) * 1000)
+    if winner.audit.lexicographic_key()[0]:
+        raise ValueError(f"Tier 0 failures prevent PCB writeback: {winner.audit.lexicographic_key()}")
+
+    folder = Path(out_dir or Path("outputs/coopt-v2") / project.stem)
+    folder.mkdir(parents=True, exist_ok=True)
+    source = resolve_project_files(project)["pcb_path"] if project.suffix.lower() == ".eprj3" else project
+    output = folder / "winner.epcb2"
+    if output.resolve() == source.resolve():
+        raise ValueError("Choose a different output directory to preserve the input PCB")
+    writeback_v2(source, winner.placement, winner.routing.result, output, clear_unlocked_fills=True)
+    audit = audit_board_v2(load_board_v2(output), contract=contract, baseline_board=board,
+                           rigid_edge_unlocks=winner.rigid_edge_unlocks)
+    score = audit.lexicographic_key()
+    if (score[:4] != winner.audit.lexicographic_key()[:4]
+            or audit.unconnected_endpoints != winner.audit.unconnected_endpoints):
+        raise ValueError("Serialized PCB changed hard constraints or connectivity")
+
+    report = dict(
+        project=board.project_name, components=len(board.components), nets=len(board.nets),
+        layers=board.copper_layer_count, mode=mode, rounds=rounds, time_budget_s=time_budget_s,
+        placer=placer, router=routing_engine.describe().engine_name, elapsed_ms=elapsed,
+        tier0=score[0], tier1=score[1], score=score, pin_net_invariant=audit.pin_net_invariant,
+        connected_endpoints=audit.connected_endpoints, total_endpoints=audit.total_endpoints,
+        net_routed_ratio=audit.net_routed_ratio, track_length_mm=audit.total_track_length_mm, vias=audit.via_count,
+        written_pcb=str(output), audit=audit.model_dump(mode="json"), contract=contract.model_dump(mode="json"),
+        rigid_edge_unlocks=sorted(winner.rigid_edge_unlocks), counterfactual_trials=winner.trials,
+        routing_metrics=winner.routing.result.metrics, feedback=winner.routing.feedback.model_dump(mode="json"),
+        warnings=seed_warnings + winner.placement.warnings,
+    )
+    if validate:
+        validate_output(output, report)
+    (folder / "audit.json").write_text(audit.model_dump_json(indent=2), encoding="utf-8")
+    (folder / "coopt_v2_report.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
+    return report
+
+
+def format_full_benchmark(report):
+    lines = [
+        "{project} | {layers}L | {components} components | {nets} nets | {placer} + {router} | {elapsed_ms} ms",
+        "Tier 0 {tier0} | Tier 1 {tier1} | pins invariant {pin_net_invariant} | "
+        "endpoints {connected_endpoints}/{total_endpoints} | nets fully routed {net_routed_ratio:.2%} | "
+        "{track_length_mm:.3f} mm | {vias} vias",
+        "PCB {written_pcb}",
+    ]
+    lines = [line.format(**report) for line in lines] + report["contract"]["notes"] + report["warnings"]
+    if "validation" in report:
+        summary = report["validation"]
+        lines.append(f"lceda-pro format validate --lenient · {summary['error']} errors, "
+                     f"{summary.get('warning', 0)} warnings")
+    if "validation_error" in report:
+        lines.append(f"lceda-pro validation failed · {report['validation_error']}")
+    return "\n".join(lines)
+

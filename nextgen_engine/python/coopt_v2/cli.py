@@ -7,6 +7,7 @@ from pathlib import Path
 
 from .adapters import load_board_v2, resolve_contract_v2
 from .eval import audit_board_v2
+from .protocol import SubprocessEngineError
 
 
 def _inspect(board, contract, ambiguities):
@@ -53,17 +54,25 @@ def main(argv=None) -> int:
     for name, help_text in (("inspect-v2", "inspect the board and resolved constraints"),
                             ("audit", "audit existing placement and routing"),
                             ("place-benchmark", "solve and audit a CP-SAT placement"),
+                            ("run", "co-optimize and audit all board nets"),
                             ("slice-benchmark", "compare three placement and routing arms on BoardC")):
         command = commands.add_parser(name, help=help_text)
         command.add_argument("project", type=Path, help=".eprj3 project or .epcb2 PCB")
         command.add_argument("--json", action="store_true", help="print the complete report as JSON")
         if name == "audit":
             command.add_argument("--contract", type=Path, help="use a legacy or v2 JSON constraint contract")
-        if name in ("place-benchmark", "slice-benchmark"):
+        if name in ("place-benchmark", "slice-benchmark", "run"):
             command.add_argument("--out-dir", type=Path, help="write the PCB and audit diagnostics")
             command.add_argument("--validate", action="store_true", help="validate the PCB with lceda-pro")
-        if name == "place-benchmark":
+        if name in ("slice-benchmark", "run"):
+            command.add_argument("--router", choices=("auto", "rust", "reference"), default="auto")
+        if name in ("place-benchmark", "run"):
             command.add_argument("--mode", choices=("optimize", "fresh"), default="optimize")
+        if name == "run":
+            command.add_argument("--placer", choices=("cpsat", "port_channel", "hpwl"), default="cpsat")
+            command.add_argument("--rounds", type=int, default=3)
+            command.add_argument("--time-budget", type=float, default=30.0, metavar="SECONDS")
+        if name == "place-benchmark":
             command.add_argument("--scramble", action="store_true", help="overlap movable blocks before a fresh solve")
         if name == "slice-benchmark":
             command.add_argument("--placer", choices=("port-channel", "cpsat"), default="port-channel")
@@ -72,6 +81,14 @@ def main(argv=None) -> int:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
     try:
+        if args.command == "run":
+            from .eval.full_benchmark import format_full_benchmark, run_full_benchmark
+
+            report = run_full_benchmark(args.project, placer=args.placer, router=args.router, mode=args.mode,
+                                        rounds=args.rounds, time_budget_s=args.time_budget,
+                                        out_dir=args.out_dir, validate=args.validate)
+            print(json.dumps(report, indent=2) if args.json else format_full_benchmark(report))
+            return int(args.validate and report.get("validation", {}).get("error") != 0)
         if args.command == "place-benchmark":
             from .eval.place_benchmark import format_place_benchmark, run_place_benchmark
 
@@ -83,7 +100,7 @@ def main(argv=None) -> int:
             from .eval.slice_benchmark import format_slice_benchmark, run_slice_benchmark
 
             report = run_slice_benchmark(args.project, perturbed=args.perturbed, out_dir=args.out_dir,
-                                         validate=args.validate, placer=args.placer)
+                                         validate=args.validate, placer=args.placer, router=args.router)
             print(json.dumps(report, indent=2) if args.json else format_slice_benchmark(report))
             return int(args.validate and ("validation" not in report or report["validation"]["error"] != 0))
         board = load_board_v2(args.project)
@@ -102,7 +119,7 @@ def main(argv=None) -> int:
                 print(report.model_dump_json(indent=2))
             else:
                 _summary(report)
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, SubprocessEngineError) as exc:
         parser.error(str(exc))
     return 0
 
