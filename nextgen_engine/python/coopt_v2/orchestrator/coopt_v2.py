@@ -40,10 +40,10 @@ class CoOptResult:
     rigid_edge_unlocks: frozenset[str] = frozenset()
 
 
-def accepts_trial(best: AuditReportV2, trial: AuditReportV2) -> bool:
-    if trial.lexicographic_key() >= best.lexicographic_key() or not trial.pin_net_invariant:
+def accepts_trial(best: AuditReportV2, trial: AuditReportV2, *, allow_equal=False) -> bool:
+    if not trial.pin_net_invariant or trial.lexicographic_key() > best.lexicographic_key():
         return False
-    if trial.lexicographic_key()[0] > best.lexicographic_key()[0]:
+    if not allow_equal and trial.lexicographic_key() == best.lexicographic_key():
         return False
     for name in ("component_keepout_violations", "copper_keepout_violations", "copper_clearance_violations",
                  "copper_out_of_board_violations", "locked_copper_violations", "fixed_comp_violations"):
@@ -126,21 +126,12 @@ def route_and_audit(router, board, contract, placement, target_nets=None, target
     if time_budget_s is not None:
         request.time_budget_s = max(0.001, time_budget_s - (monotonic() - started))
     output = router.route(request)
+    audit = audit_board_v2(board, placement, output.result, contract, target_nets=target_nets,
+                           target_endpoints=target_endpoints, rigid_edge_unlocks=unlocks)
+    _refresh_feedback(output, audit)
     feedback = output.feedback
     existing = {w.signature for w in feedback.witnesses}
     feedback.witnesses.extend(w for w in witnesses if w.signature not in existing)
-    audit = audit_board_v2(board, placement, output.result, contract, target_nets=target_nets,
-                           target_endpoints=target_endpoints, rigid_edge_unlocks=unlocks)
-    feedback.connected_endpoints = audit.connected_endpoints
-    feedback.total_endpoints = audit.total_endpoints
-    feedback.unconnected_endpoints = audit.unconnected_endpoints
-    feedback.unrouted_nets = audit.unrouted_nets
-    feedback.routed_ratio = audit.net_routed_ratio
-    feedback.converged = audit.lexicographic_key()[:2] == (0, 0)
-    feedback.decoupling_stats = [DecouplingFeedback(
-        cap_ref=item.cap_ref, target=f"{item.target_ic}.{item.target_pin}", geom_dist_mm=item.pad_geom_dist_mm,
-        routed_len_mm=item.routed_path_len_mm,
-    ) for item in audit.decoupling_reports]
     if affected_nets is not None and audit.unconnected_endpoints:
         # A local router reports on its own request. Retain evidence for frozen nets too.
         missing = set(audit.unconnected_endpoints)
@@ -165,11 +156,51 @@ def route_and_audit(router, board, contract, placement, target_nets=None, target
     return output, audit
 
 
+def _refresh_feedback(output, audit):
+    feedback = output.feedback
+    feedback.connected_endpoints = audit.connected_endpoints
+    feedback.total_endpoints = audit.total_endpoints
+    feedback.unconnected_endpoints = audit.unconnected_endpoints
+    feedback.unrouted_nets = audit.unrouted_nets
+    feedback.routed_ratio = audit.net_routed_ratio
+    feedback.converged = audit.lexicographic_key()[:2] == (0, 0)
+    feedback.decoupling_stats = [DecouplingFeedback(
+        cap_ref=item.cap_ref, target=f"{item.target_ic}.{item.target_pin}", geom_dist_mm=item.pad_geom_dist_mm,
+        routed_len_mm=item.routed_path_len_mm,
+    ) for item in audit.decoupling_reports]
+
+
+def _joint_window(board, contract, plan, witness):
+    """Cover the conflict, its blockers and up to four nearby movable blocks."""
+    poses = pose_map(board, plan)
+    refs = component_refs(board)
+    blockers = {refs.get(ref, ref) for ref in witness.blocking_comp_ids}
+    if not blockers:
+        blockers = _witness_components(board, contract, witness)
+    x0, y0, x1, y1 = witness.region_bbox.bounds
+    cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
+    selected, nearby = set(), []
+    for group, members in movable_blocks(board, contract):
+        if members & blockers or group and group.pack_id in witness.object_refs:
+            selected.update(members)
+        else:
+            distance = min(hypot(poses[ref].x_mm - cx, poses[ref].y_mm - cy) for ref in members)
+            nearby.append((distance, sorted(members)))
+    for _, members in sorted(nearby)[:4]:
+        selected.update(members)
+    for ref in selected:
+        pose = poses[ref]
+        x0, y0 = min(x0, pose.x_mm), min(y0, pose.y_mm)
+        x1, y1 = max(x1, pose.x_mm), max(y1, pose.y_mm)
+    return BBox2D.from_bounds((x0 - 2, y0 - 2, x1 + 2, y1 + 2))
+
+
 class CounterfactualOrchestratorV2:
-    def __init__(self, router, placer=None, *, rounds=3, candidate_limit=6):
+    def __init__(self, router, placer=None, *, rounds=3, candidate_limit=6, polish=False):
         self.router = router
         self.placer = placer or PortChannelPlacerV2()
         self.rounds = rounds
+        self.polish = polish
         self.candidate_limit = min(max(1, candidate_limit), 6)
 
     def run(self, board, contract, initial_placement=None, *, target_nets=None, target_endpoints=(),
@@ -181,6 +212,7 @@ class CounterfactualOrchestratorV2:
                 raise ValueError(f"{capabilities.engine_name} does not provide {role}")
             if role == "routing" and not capabilities.supports_local_window:
                 raise ValueError(f"{capabilities.engine_name} lacks local routing windows")
+        joint = self.placer.describe().supports_local_window
         started = monotonic()
         initial = initial_placement or PlacementPlanV2.from_board(board)
         if initial_routing is None or initial_audit is None:
@@ -201,13 +233,30 @@ class CounterfactualOrchestratorV2:
             counts = {w.signature: previous_counts.get(w.signature, 0) + 1 for w in observations}
             previous_counts = counts
             for witness in observations:
-                if witness.evidence_level == "CAPACITY_CUT_PROOF" and not any(
-                    cut.witness.signature == witness.signature for cut in best.benders_cuts
-                ):
-                    best.benders_cuts.append(BendersCut(cut_id=witness.signature, witness=witness))
+                if witness.evidence_level == "CAPACITY_CUT_PROOF":
+                    poses = pose_map(board, best.placement)
+                    refs = component_refs(board)
+                    ids = {refs[ref] for ref in witness.blocking_comp_ids if ref in refs}
+                    digest = pose_digest(poses, ids)
+                    cut_id = f"{witness.signature}:{digest}"
+                    if not any(cut.cut_id == cut_id for cut in best.benders_cuts):
+                        best.benders_cuts.append(BendersCut(
+                            cut_id=cut_id, witness=witness,
+                            blocking_poses={ref: (poses[ref].x_mm, poses[ref].y_mm, poses[ref].angle_deg)
+                                            for ref in sorted(ids)},
+                        ))
             top = self._prioritize(observations, best.audit)
+            if joint:
+                persistent = [w for w in observations if counts[w.signature] >= 2
+                              or w.evidence_level == "CAPACITY_CUT_PROOF"]
+                if persistent:
+                    top = self._prioritize(persistent, best.audit)
+                elif best.benders_cuts:
+                    top = best.benders_cuts[-1].witness
             request = PlacementRequestV2(board=board, contract=contract, iteration=iteration,
                                          previous_placement=best.placement, feedback=best.routing.feedback,
+                                         time_budget_s=max(0.001, min(3, time_budget_s - (monotonic() - started))),
+                                         rigid_edge_unlocks=sorted(best.rigid_edge_unlocks),
                                          benders_cuts=best.benders_cuts, target_nets=target_nets,
                                          target_endpoints=list(target_endpoints))
             scorer = PlacementScorer(request)
@@ -217,12 +266,14 @@ class CounterfactualOrchestratorV2:
                 token = (top.signature if top else "", pose_digest(trial.placement.poses), tuple(sorted(trial.nets)),
                          trial.action == "reroute_branch")
                 subset, window = self._affected(board, contract, best, trial, active)
-                if subset and token not in tabu and scorer.legal(trial.placement, trial.unlocks, subset):
+                if subset and token not in tabu and scorer.legal(trial.placement, trial.unlocks):
                     checked.append((scorer.coarse(trial.placement), trial, token, subset, window))
-            checked.sort(key=lambda item: (item[0], item[1].action != "port_channel_preview"))
+            checked.sort(key=lambda item: (item[1].action != "joint_window_cpsat",
+                                           item[0], item[1].action != "port_channel_preview"))
             checked = checked[:self.candidate_limit]
             routing_fault = top is not None and top.kind in {"unconnected_endpoint", "pad_escape_blocked"}
-            checked.sort(key=lambda item: (routing_fault and item[1].action != "reroute_branch",
+            checked.sort(key=lambda item: (item[1].action != "joint_window_cpsat",
+                                           routing_fault and item[1].action != "reroute_branch",
                                            *item[0][:2], item[0][2] + scorer.channel_score(item[1].placement),
                                            item[1].action != "port_channel_preview"))
             unchanged_feedback = None
@@ -258,6 +309,21 @@ class CounterfactualOrchestratorV2:
                                             target_endpoints=target_endpoints)
                 current = price_channel_congestion(graph).witnesses
                 observations = [*(unchanged_feedback or ()), *current]
+        if self.polish and monotonic() - started < time_budget_s:
+            from ..placer.alignment import apply_tex_box_glue_alignment
+
+            scorer = PlacementScorer(PlacementRequestV2(board=board, contract=contract, benders_cuts=best.benders_cuts))
+            aligned = apply_tex_box_glue_alignment(board, best.placement, contract,
+                                                   rigid_edge_unlocks=best.rigid_edge_unlocks, scorer=scorer)
+            if aligned != best.placement:
+                audit = audit_board_v2(board, aligned, best.routing.result, contract, target_nets=target_nets,
+                                       target_endpoints=target_endpoints, rigid_edge_unlocks=best.rigid_edge_unlocks)
+                accept = audit.lexicographic_key()[0] == 0 and accepts_trial(best.audit, audit, allow_equal=True)
+                best.trials.append(dict(round=self.rounds + 1, action="tex_box_glue", accepted=accept,
+                                        nets=[], score=audit.lexicographic_key(), witness=None))
+                if accept:
+                    best.placement, best.audit = aligned, audit
+                    _refresh_feedback(best.routing, audit)
         return best
 
     @staticmethod
@@ -272,8 +338,10 @@ class CounterfactualOrchestratorV2:
         board, contract, plan = request.board, request.contract, best.placement
         unlocks = best.rigid_edge_unlocks
         candidates = []
-        if request.iteration == 1:
-            candidates.append(Trial("port_channel_preview", self.placer.place(request), unlocks=unlocks))
+        joint = self.placer.describe().supports_local_window
+        if request.iteration == 1 and not (joint and request.benders_cuts):
+            action = "cpsat_preview" if joint else "port_channel_preview"
+            candidates.append(Trial(action, self.placer.place(request), unlocks=unlocks))
         if witness is None:
             return candidates
         nets = set(witness.object_refs) & active
@@ -292,7 +360,24 @@ class CounterfactualOrchestratorV2:
         cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
         cfg = [(group, members) for group, members in movable_blocks(board, contract)
                if members & implicated or group and group.pack_id in witness.object_refs]
-        for ref in sorted(eligible_edge_passives(board, contract, witness, counts[witness.signature])):
+        rounds = counts.get(witness.signature, 0)
+        eligible = eligible_edge_passives(board, contract, witness, rounds)
+        if joint and (rounds >= 2 or request.benders_cuts):
+            from ..placer.cpsat_placer import NoLegalPlacement
+
+            allowed = unlocks | eligible
+            local = request.model_copy(update={
+                "local_window": _joint_window(board, contract, plan, witness),
+                "rigid_edge_unlocks": sorted(allowed),
+            })
+            try:
+                proposal = self.placer.place(local)
+            except NoLegalPlacement:
+                # A hard no-good can exhaust a small window. Other trials still need evaluation.
+                proposal = None
+            if proposal is not None:
+                candidates.append(Trial("joint_window_cpsat", proposal, nets, allowed))
+        for ref in sorted(eligible):
             pose = poses[ref]
             dx, dy = pose.x_mm - cx, pose.y_mm - cy
             scale = max(hypot(dx, dy), 0.001)

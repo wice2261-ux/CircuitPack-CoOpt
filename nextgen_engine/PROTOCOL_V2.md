@@ -141,3 +141,43 @@ The output includes `comparison.json`, the three independent audit reports,
 `winner.epcb2`, and the format validator report when requested. The independent
 auditor checks placement and copper across the board and reports connectivity in
 the declared endpoint scope.
+
+## 6. Phase 3 joint placement
+
+`coopt-v2 place-benchmark PROJECT --mode fresh --scramble --out-dir DIR --validate`
+starts from overlapping movable blocks. Use `--mode optimize` without `--scramble`
+for incremental placement. The benchmark resolves the USB stages, keeps the
+inferred sensor packs rigid, and treats other inferred functional groups as
+elastic. The inferred USB group on BoardA has an internal overlap and the
+inferred BoardB group spans the entire board including its fixed header.
+Explicit rigid groups passed to the engine retain their contract semantics.
+
+`PlacementRequestV2` accepts `mode`, `seed`, `time_budget_s`, and
+`rigid_edge_unlocks`. The default optimize mode hints the previous anchors
+and penalizes motion. A local window selects blocks by member centres and
+freezes other blocks. Fresh mode repacks all movable blocks independently
+of the previous plan. Its initial seed projects net and zone attraction
+targets onto unoccupied sites, placing capacitors near their power pins.
+
+The single-worker CP-SAT model uses a 0.1 mm translation pitch (0.05 mm
+in local windows), micron coordinates for constraints and full-precision
+template offsets on extraction. Per-member boxes cover both courtyards
+and protruding pads. Polygon exclusion uses conservative rectangular
+covers, so tight polygonal interlocks can have fewer available poses.
+Escape halos can shrink to zero. A second bounded solve on large full
+boards tries a stricter electrical neighbourhood without discarding the
+global incumbent. Exact placement and copper checks guard the returned
+plan. A verified fallback is reported in `warnings`. If no candidate
+passes, the engine raises `NoLegalPlacement`.
+
+A proof cut snapshots `blocking_poses` as component ID to
+`(x_mm, y_mm, angle_deg)` at observation time. At least one blocker must
+leave its ±0.25 mm box or change orientation. The orchestrator can try
+`joint_window_cpsat` on persistent witnesses and proof cuts. The independent
+route audit decides acceptance, including optional alignment polishing.
+
+Placement outputs include `placement.epcb2`, `placement.json`, `benchmark.json`
+and a reloaded-board `audit.json`. The alignment scores bracket the optical
+pass alone. Use `coopt-v2 slice-benchmark PROJECT --perturbed --placer cpsat
+--out-dir DIR --validate` for the three-arm BoardC routing comparison.
+Both commands save `lceda-validation.json` when validation succeeds.

@@ -62,6 +62,20 @@ def movable_blocks(board, contract, target_nets=None):
         yield None, {ref}
 
 
+def cut_boxes(request):
+    refs = component_refs(request.board)
+    previous = pose_map(request.board, request.previous_placement)
+    for cut in request.benders_cuts:
+        box = {}
+        for ref in cut.witness.blocking_comp_ids:
+            if ref not in refs:
+                raise ValueError(f"Unknown blocking component {ref}")
+            p = previous[refs[ref]]
+            box[p.comp_id] = cut.blocking_poses.get(ref, cut.blocking_poses.get(
+                p.comp_id, (p.x_mm, p.y_mm, p.angle_deg)))
+        yield cut.witness, box
+
+
 class PlacementScorer:
     def __init__(self, request):
         self.request = request
@@ -88,10 +102,11 @@ class PlacementScorer:
         if any(pads[a].net != pads[b].net and (pads[a].net or pads[b].net)
                and pads[a].geometry.intersects(pads[b].geometry) for a, b, _ in nearby_copper(pads, 0)):
             return False
-        for cut in self.request.benders_cuts:
-            witness = cut.witness
-            if affected_nets is not None and not set(witness.object_refs).intersection(affected_nets):
-                continue
+        for witness, blocked in cut_boxes(self.request):
+            if blocked and all(abs(poses[i].x_mm - x) <= .25 and abs(poses[i].y_mm - y) <= .25
+                               and abs((poses[i].angle_deg - a + 180) % 360 - 180) < 1e-6
+                               for i, (x, y, a) in blocked.items()):
+                return False
             if (witness.pose_digest and witness.blocking_comp_ids
                     and witness.pose_digest == pose_digest(poses, witness.blocking_comp_ids)):
                 return False

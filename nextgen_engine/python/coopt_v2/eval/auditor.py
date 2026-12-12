@@ -112,6 +112,12 @@ def _outline(board):
     return (unary_union(outlines) if outlines else None), unary_union(cutouts)
 
 
+def bottom_exemptions(contract, refs):
+    return {refs.get(ref, ref) for waiver in contract.equity_waivers
+            if waiver.verified and waiver.waived_rule == "top_only_allow_bottom"
+            for ref in waiver.target_refs}
+
+
 def _placement_checks(board, baseline, poses, contract, outline, cutouts, report, rigid_edge_unlocks=()):
     by_id = {c.id: c for c in board.components}
     refs = {c.designator: c.id for c in board.components} | {c.id: c.id for c in board.components}
@@ -122,6 +128,7 @@ def _placement_checks(board, baseline, poses, contract, outline, cutouts, report
     buffered_outline = outline.buffer(GEOMETRY_EPS_MM) if outline is not None else None
     fixed = {c.id for c in baseline.components if c.locked} | {c.id for c in board.components if c.locked}
     original_overhang = set()
+    exempt = bottom_exemptions(contract, refs)
     locked_layers = {refs.get(ref, ref): side for ref, side in contract.layer_policy.locked_layers.items()}
     for lock in contract.spatial_locks:
         ref = refs.get(lock.comp_ref)
@@ -157,7 +164,7 @@ def _placement_checks(board, baseline, poses, contract, outline, cutouts, report
         if (ref not in original_overhang and buffered_outline is not None and not buffered_outline.covers(shape)
                 or shape.intersects(cutouts)):
             report.out_of_board_comps.append(ref)
-        if (side == "BOTTOM" and contract.layer_policy.policy == "top_only") or (
+        if (side == "BOTTOM" and contract.layer_policy.policy == "top_only" and ref not in exempt) or (
             ref in locked_layers and locked_layers[ref] != side
         ):
             report.layer_policy_violations.append(ref)

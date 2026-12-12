@@ -1,0 +1,429 @@
+"""Joint discrete placement. Anchor decisions use a 50/100 micron lattice.
+Member offsets are compiled in microns and reconstructed at full precision.
+"""
+
+from collections import defaultdict
+from dataclasses import dataclass
+from math import ceil, floor, isqrt
+
+from ortools.sat.python import cp_model as cp
+from shapely.geometry import box
+from shapely.ops import unary_union
+
+from .._geometry import courtyard_world, footprint_to_world
+from ..eval.auditor import audit_board_v2, bottom_exemptions
+from ..planner.placement import PlacementScorer, component_refs, cut_boxes, fixed_components, pose_map, translate
+from ..protocol import EngineCapabilities, PlacementEngineV2, PlacementPlanV2
+from .objective import _pad_offsets, objective_terms
+from .packing import obstacles, pack_seed
+
+S = 1000
+
+
+def _turns(x, y):
+    return ((x, y), (-y, x), (-x, -y), (y, -x))
+
+
+def _select(bits, values):
+    return sum(bit * value for bit, value in zip(bits, values, strict=True))
+
+
+@dataclass
+class _Block:
+    anchor: str
+    offsets: dict
+    fixed: bool
+    rotate: bool
+    pack_id: str = ""
+    tolerance: float = 0
+
+
+def _blocks(request, refs, original, previous, unlocks):
+    fixed = fixed_components(request.board, request.contract)
+    window = request.local_window if request.mode == "optimize" else None
+    grouped = set()
+
+    def outside(ids):
+        if not window:
+            return False
+        a, b, c, d = window.bounds
+        return not any(a <= previous[i].x_mm <= c and b <= previous[i].y_mm <= d for i in ids)
+
+    for g in request.contract.module_groups:
+        if g.mode != "rigid":
+            continue
+        ids = [refs[m] for m in g.members]
+        if grouped.intersection(ids):
+            raise ValueError("Overlapping rigid groups")
+        grouped.update(ids)
+        key = g.anchor_ref or next((k for k,v in g.template_offsets_mm.items() if v == (0,0,0)), g.members[0])
+        anchor = refs[key]
+        a = original[anchor]
+        offsets = {}
+        for i in ids:
+            p = original[i]
+            template = g.template_offsets_mm.get(i, g.template_offsets_mm.get(p.designator))
+            offsets[i] = template[:2] if template else (p.x_mm-a.x_mm, p.y_mm-a.y_mm)
+            if template:
+                p.angle_deg = (a.angle_deg + template[2]) % 360
+        protected = {anchor, *(refs[m] for m in g.core_locked_members)}
+        frozen = bool(fixed.intersection(ids))
+        if not g.allow_edge_fallback_elastic:
+            protected.update(ids)
+        unlocks.difference_update(protected | fixed)
+        if unlocks.intersection(ids):
+            comps = {c.id: c for c in request.board.components}
+            shapes = {i: courtyard_world(comps[i], original[i]) for i in ids}
+            hull = unary_union(list(shapes.values())).convex_hull.boundary
+            unlocks.difference_update(i for i in ids if shapes[i].distance(hull) > 1e-7)
+        yield _Block(anchor, offsets, frozen or outside(ids), g.allow_rotation, g.pack_id,
+                     g.edge_fallback_tolerance_mm)
+    unlocks.intersection_update(grouped)
+    for i in sorted(original.keys() - grouped):
+        yield _Block(i, {i: (0, 0)}, i in fixed or outside([i]), True)
+
+
+def _exclude(model, request, xy, rotations, original):
+    for _, blocked in cut_boxes(request):
+        alternatives = []
+        for i, (x, y, angle) in blocked.items():
+            for k, bit in enumerate(rotations[i]):
+                if abs((original[i].angle_deg + 90*k - angle + 180) % 360 - 180) > 1e-6:
+                    alternatives.append(bit)
+            for var, center in zip(xy[i], (x,y)):
+                for sign in (-1, 1):
+                    outside = model.new_bool_var("outside_cut")
+                    model.add(sign*var > round((sign*center+.25)*S)).only_enforce_if(outside)
+                    alternatives.append(outside)
+        if blocked:
+            model.add_bool_or(alternatives)
+
+
+def _edge_shift(model, tolerance, pitch):
+    radius = floor(tolerance*S/pitch)
+    u, v = [model.new_int_var(-radius, radius, "edge") for _ in range(2)]
+    # A disk, matching the auditor's Euclidean tolerance.
+    model.add_allowed_assignments([u, v], [(x,y) for x in range(-radius, radius+1)
+                                           for r in [isqrt(radius**2-x**2)] for y in range(-r,r+1)])
+    model.add_hint(u, 0)
+    model.add_hint(v, 0)
+    return pitch*u, pitch*v
+
+
+def _intervals(model, bounds, limit):
+    intervals = []
+    for start, end in zip(bounds[:2], bounds[2:]):
+        size = model.new_int_var(1, 2*limit, "extent")
+        intervals.append(model.new_interval_var(start, size, end, "courtyard"))
+    return intervals
+
+
+def _constrain_geometry(model, bounds, layers, obstacles, limit, frozen):
+    by_side = defaultdict(list)
+    intervals = {}
+    for i, rect in bounds.items():
+        intervals[i] = _intervals(model, rect, limit)
+        if i not in frozen:
+            by_side[layers[i]].append(intervals[i])
+    # Group mutually disjoint obstacles. Fixed-to-fixed intersections are
+    # checked exactly, since rotated header envelopes can overlap empty space.
+    groups = defaultdict(list)
+
+    def include(side, rect, item):
+        for shapes, items in groups[side]:
+            if not any(rect.intersection(s).area > 1e-10 for s in shapes):
+                shapes.append(rect)
+                items.append(item)
+                return
+        groups[side].append(([rect], [item]))
+
+    for i, rect in frozen.items():
+        include(layers[i], rect, intervals[i])
+    # Obstacles may intersect one another. Never impose mutual disjointness on them.
+    for rect, side, ref, margin in obstacles:
+        a,b,c,d = [round(v*S) for v in rect]
+        gap = round(margin*S)
+        if a >= c or b >= d:
+            continue
+        obstacle = [model.new_fixed_size_interval_var(lo-gap, hi-lo+2*gap, "obstacle")
+                    for lo, hi in ((a,c), (b,d))]
+        for layer, items in by_side.items():
+            if side and layer != side or ref and layers.get(ref) != layer:
+                continue
+            if ref:
+                model.add_no_overlap_2d(*zip(obstacle, intervals[ref]))
+            else:
+                include(layer, box(a-gap,b-gap,c+gap,d+gap), obstacle)
+    for layer, items in by_side.items():
+        for _, group in groups[layer] or [([], [])]:
+            model.add_no_overlap_2d(*zip(*items, *group))
+
+
+def _refine_electrical(model, request, original, layers, xy, rotations):
+    """Try a tighter neighbourhood, retaining the global incumbent on failure."""
+    components = {c.id: c for c in request.board.components}
+
+    def point(e, offsets_only=False):
+        i = e.comp_id
+        pads = [p for p in components[i].pads if p.pad_number == e.pad_number and p.net == e.net
+                and (not e.pad_id or p.pad_id == e.pad_id)]
+        if len(pads) != 1:
+            return None
+        pose = original[i].model_copy(update={"layer": layers[i]})
+        offsets = _pad_offsets(pads[0], pose, S)
+        if offsets_only:
+            return offsets
+        return tuple(v + _select(rotations[i], axis) for v, axis in zip(xy[i], zip(*offsets)))
+
+    # Match topology's signed projection on the moving centre-to-centre axis.
+    for pair in request.contract.diff_pairs:
+        for src, dst in zip(pair.stages, pair.stages[1:]):
+            dx, dy = (v-u for u,v in zip(xy[src.comp_id], xy[dst.comp_id]))
+            positive = model.new_bool_var("port_order")
+            for stage, direction in ((src, "out"), (dst, "in")):
+                ends = [next((e for e in stage.endpoint_refs if e.role == f"diff_{pol}_{direction}"), None)
+                        for pol in ("pos", "neg")]
+                if not all(ends):
+                    continue
+                offsets = [point(e, offsets_only=True) for e in ends]
+                if not all(offsets):
+                    continue
+                for bit, (a,b), (c,d) in zip(rotations[stage.comp_id], *offsets):
+                    projection = dx*(d-b)-dy*(c-a)
+                    model.add(projection >= 0).only_enforce_if([bit, positive])
+                    model.add(projection <= 0).only_enforce_if([bit, positive.Not()])
+
+    for pair in request.contract.decoupling:
+        if not pair.cap_endpoint or not pair.target_endpoint:
+            continue
+        a, b = point(pair.cap_endpoint), point(pair.target_endpoint)
+        if a and b:
+            # Inscribed octagon gives a conservative Euclidean proximity target.
+            dx, dy = (u-v for u,v in zip(a,b))
+            radius = floor(pair.max_dist_mm*S)-2
+            for x in (-dx, dx):
+                for y in (-dy, dy):
+                    model.add(1000*x + 415*y <= 1000*radius)
+                    model.add(415*x + 1000*y <= 1000*radius)
+
+
+class NoLegalPlacement(ValueError):
+    """No verified candidate survived this solve."""
+
+
+class CPSATPlacementEngineV2(PlacementEngineV2):
+    def describe(self):
+        return EngineCapabilities(engine_name="cpsat_placer_v2", engine_version="0.3.0", role="placement",
+                                  supports_polygon_regions=True, supports_typed_endpoints=True,
+                                  supports_rigid_rotation=True, supports_benders_cuts=True, supports_local_window=True)
+
+    def place(self, request):
+        board, contract = request.board, request.contract
+        scorer = PlacementScorer(request)
+        refs = component_refs(board)
+        components = {c.id: c for c in board.components}
+        original = pose_map(board, None)
+        previous = pose_map(board, request.previous_placement)
+        fresh = request.mode == "fresh"
+        fixed = fixed_components(board, contract)
+        unlocks = {refs[r] for r in request.rigid_edge_unlocks
+                   if r in refs and components[refs[r]].designator.startswith(("C","R","L","FB"))}
+        blocks = list(_blocks(request, refs, original, previous, unlocks))
+        authorized = unlocks.copy()
+        if request.local_window and not fresh:
+            x0, y0, x1, y1 = request.local_window.bounds
+            for block in blocks:
+                if all(not (x0 <= previous[i].x_mm <= x1 and y0 <= previous[i].y_mm <= y1)
+                       for i in block.offsets):
+                    unlocks.difference_update(block.offsets)
+        base = pose_map(board, None if fresh else request.previous_placement)
+        for block in blocks:
+            if fixed.intersection(block.offsets):
+                for i in block.offsets:
+                    base[i] = original[i]
+        locked = {refs[k]: v for k,v in contract.layer_policy.locked_layers.items()}
+        exempt = bottom_exemptions(contract, refs)
+        layers = {}
+        for i, p in base.items():
+            top = contract.layer_policy.policy == "top_only" and i not in exempt
+            layers[i] = locked.get(i, "TOP" if top else p.layer)
+            if top and layers[i] != "TOP":
+                raise ValueError("Conflicting layer constraints")
+        local = {}
+        for i, c in components.items():
+            pose = original[i].model_copy(update={"x_mm": 0, "y_mm": 0, "layer": layers[i]})
+            # Land patterns can extend well beyond the mechanical courtyard.
+            shapes = [courtyard_world(c, pose)]
+            shapes.extend(footprint_to_world(pad.local_copper(), pose).envelope.buffer(.005)
+                          for pad in c.pads)
+            local[i] = unary_union(shapes).bounds
+        outline = scorer.outline
+        if outline is None:
+            extent = 10 + max((abs(v) for p in base.values() for v in (p.x_mm,p.y_mm)), default=0)
+            outline = box(-extent, -extent, extent, extent)
+        avoid = list(obstacles(board, contract, outline, scorer.cutouts, refs))
+        seed = pack_seed(request, blocks, components, layers, outline, avoid, local, refs) if fresh else {}
+        pitch = 50 if request.local_window and not fresh else 100
+        model = cp.CpModel()
+        limit = ceil((max(map(abs, outline.bounds)) + 100)*S)
+        xy, rotations, bounds, shifts, anchors = {}, {}, {}, {}, {}
+        decisions = defaultdict(list)
+        frozen = {}
+        costs = []
+        for block in blocks:
+            anchor = block.anchor
+            a = base[anchor]
+            turn = round((a.angle_deg-original[anchor].angle_deg)/90) % 4
+            bits = tuple(model.new_bool_var(f"{anchor}:{90*k}") for k in range(4))
+            decisions[anchor].extend(bits)
+            model.add_exactly_one(bits)
+            if block.fixed or not block.rotate:
+                model.add(bits[turn if block.fixed else 0] == 1)
+            for k, bit in enumerate(bits):
+                model.add_hint(bit, int(k == turn))
+            coords = []
+            for value, hint in zip((a.x_mm,a.y_mm), seed.get(anchor,(a.x_mm,a.y_mm))):
+                if block.fixed:
+                    coords.append(round(value*S))
+                else:
+                    grid = model.new_int_var(-limit//pitch, limit//pitch, "grid")
+                    decisions[anchor].append(grid)
+                    origin = 0 if fresh else round(value*S) % pitch
+                    model.add_hint(grid, round((hint*S-origin)/pitch))
+                    coords.append(grid*pitch+origin)
+            anchors[anchor] = coords
+            for i, (dx,dy) in block.offsets.items():
+                rotations[i] = bits
+                shifts[i] = _edge_shift(model, block.tolerance, pitch) if i in unlocks else (0,0)
+                xy[i] = tuple(model.new_int_var(-limit,limit,i) for _ in range(2))
+                for axis, var in enumerate(xy[i]):
+                    if block.fixed and i not in unlocks:
+                        model.add(var == round((base[i].x_mm,base[i].y_mm)[axis]*S))
+                    else:
+                        offset = _select(bits, [round(v[axis]*S) for v in _turns(dx,dy)])
+                        model.add(var == coords[axis]+offset+shifts[i][axis])
+                    if not fresh and (not block.fixed or i in unlocks):
+                        displacement = model.new_int_var(0, 2*limit, "motion")
+                        model.add_abs_equality(displacement, var-round((base[i].x_mm,base[i].y_mm)[axis]*S))
+                        costs.append(displacement)
+                l,b,r,t = local[i]
+                variants = ((l,b,r,t),(-t,l,-b,r),(-r,-t,-l,-b),(b,-r,t,-l))
+                if block.fixed and i not in unlocks:
+                    frozen[i] = box(*(round(v*S)+round((base[i].x_mm, base[i].y_mm)[j%2]*S)
+                                      for j,v in enumerate(variants[turn])))
+                bounds[i] = tuple(model.new_int_var(-limit,limit,"bound") for _ in range(4))
+                for j, edge in enumerate(bounds[i]):
+                    model.add(edge == xy[i][j%2] + _select(bits,[round(v[j]*S) for v in variants]))
+                    if not block.fixed or i in unlocks:
+                        sign = 1 if j < 2 else -1
+                        model.add(sign*edge >= sign*round(outline.bounds[j]*S))
+        _constrain_geometry(model, bounds, layers, avoid, limit, frozen)
+        _exclude(model, request, xy, rotations, original)
+        costs.extend(objective_terms(model, request, xy, rotations, bounds, S, layers=layers))
+        model.minimize(sum(costs))
+        solver = cp.CpSolver()
+        params = solver.parameters
+        params.num_search_workers = 1
+        params.random_seed = request.seed
+        params.max_time_in_seconds = request.time_budget_s or 2.5
+        params.max_deterministic_time = .25
+        params.cp_model_probing_level = 0
+        params.linearization_level = 0
+        status = solver.solve(model)
+        if status == cp.MODEL_INVALID:
+            raise ValueError(model.validate())
+        solved = status in (cp.FEASIBLE, cp.OPTIMAL)
+
+        def extract(use_solver):
+            poses = dict(base)
+            for block in blocks:
+                anchor = block.anchor
+                a = base[anchor]
+                if use_solver:
+                    k = next(k for k, bit in enumerate(rotations[anchor]) if solver.value(bit))
+                    x,y = ((solver.value(v)/S for v in anchors[anchor]) if not block.fixed else (a.x_mm,a.y_mm))
+                else:
+                    k = 0
+                    x,y = seed.get(anchor, (a.x_mm,a.y_mm))
+                for i, offset in block.offsets.items():
+                    if block.fixed and i not in unlocks:
+                        continue
+                    dx,dy = _turns(*offset)[k]
+                    u,v = (solver.value(s)/S for s in shifts[i]) if use_solver else (0,0)
+                    poses[i] = original[i].model_copy(update=dict(
+                        x_mm=x+dx+u, y_mm=y+dy+v, layer=layers[i], angle_deg=(original[i].angle_deg+90*k)%360))
+            return PlacementPlanV2(poses=list(poses.values()))
+
+        elapsed = solver.wall_time
+        candidates = [extract(True)] if solved else []
+        # Reserve a short second search for the electrically critical neighbourhood.
+        # Fix only unrelated blocks and retain the incumbent objective as an upper bound.
+        if solved and len(blocks) >= 20 and not request.local_window and not request.target_nets:
+            critical = {e.comp_id for p in contract.decoupling for e in (p.cap_endpoint, p.target_endpoint)
+                        if e and any(b.anchor == e.comp_id and len(b.offsets) == 1 for b in blocks)}
+            critical.update(s.comp_id for p in contract.diff_pairs for s in p.stages)
+            remaining = params.max_time_in_seconds - elapsed
+            if critical and remaining > .2:
+                if not fresh:
+                    # Leave room to turn an interposed stage by including adjacent components.
+                    points = [(base[s.comp_id].x_mm, base[s.comp_id].y_mm)
+                              for pair in contract.diff_pairs for s in pair.stages[1:-1]]
+                    critical.update(i for i,p in base.items() if any(
+                        abs(p.x_mm-x) <= 5 and abs(p.y_mm-y) <= 5 for x,y in points))
+                model.clear_hints()
+                for anchor, variables in decisions.items():
+                    for var in variables:
+                        if anchor not in critical:
+                            model.add(var == solver.value(var))
+                        else:
+                            model.add_hint(var, solver.value(var))
+                _refine_electrical(model, request, original, layers, xy, rotations)
+                model.add(sum(costs) < round(solver.objective_value))
+                params.max_time_in_seconds = remaining
+                params.max_deterministic_time = .12
+                if solver.solve(model) in (cp.FEASIBLE, cp.OPTIMAL):
+                    candidates.insert(0, extract(True))
+                elapsed += solver.wall_time
+        if fresh and all(b.fixed or b.anchor in seed for b in blocks):
+            candidates.append(extract(False))
+        if not fresh:
+            candidates.append(PlacementPlanV2(poses=list(base.values())))
+        def verified(plan):
+            if not scorer.legal(plan, authorized):
+                return False
+            if board.tracks or board.vias or any(r.is_filled and r.kind == "copper_zone"
+                                                 for r in board.geometry_regions):
+                audit = audit_board_v2(board, plan, contract=contract, rigid_edge_unlocks=authorized)
+                return not audit.lexicographic_key()[0]
+            return True
+
+        for index, plan in enumerate(candidates):
+            if verified(plan):
+                plan.engine_name = self.describe().engine_name
+                plan.iteration = request.iteration
+                plan.score = scorer.hpwl(scorer.positions(plan))
+                plan.score_breakdown = {"cp_seconds": elapsed}
+                if index or not solved:
+                    plan.warnings.append(f"Verified fallback after {solver.status_name(status)}")
+                return plan
+        # A rounded offset can move an edge across a polygon by a fraction of
+        # a micron. Translate the whole affected block, preserving its template.
+        if candidates and solved:
+            trial = candidates[0]
+            report = audit_board_v2(board, trial, contract=contract, rigid_edge_unlocks=authorized)
+            affected = set(report.out_of_board_comps)
+            affected.update(i["comp_id"] for i in report.component_keepout_violations)
+            affected.update(i for pair in report.overlap_pairs for i in pair)
+            for block in blocks:
+                if block.fixed or not affected.intersection(block.offsets):
+                    continue
+                for delta in (.002, .01, .04):
+                    for dx, dy in ((delta,0), (-delta,0), (0,delta), (0,-delta)):
+                        repaired = translate(trial, block.offsets, dx, dy)
+                        if verified(repaired):
+                            repaired.engine_name = self.describe().engine_name
+                            repaired.iteration = request.iteration
+                            repaired.score = scorer.hpwl(scorer.positions(repaired))
+                            repaired.warnings.append(f"Repaired rounding at {block.anchor} by {delta} mm")
+                            return repaired
+        raise NoLegalPlacement(f"No verified legal placement ({solver.status_name(status)})")

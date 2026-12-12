@@ -62,6 +62,7 @@ class RelocationQuote(ProtocolModel):
 class BendersCut(ProtocolModel):
     cut_id: str
     witness: ConflictWitness
+    blocking_poses: dict[str, tuple[float, float, float]] = Field(default_factory=dict)
 
     @model_validator(mode="after")
     def require_proof(self):

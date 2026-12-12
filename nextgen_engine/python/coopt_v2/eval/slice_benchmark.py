@@ -5,8 +5,6 @@ from dataclasses import dataclass
 from pathlib import Path
 from time import monotonic
 
-from cpco.eprj3.cli_bridge import LcedaCli, LcedaCliError
-
 from .._geometry import pad_center_world
 from ..adapters import load_board_v2, resolve_contract_v2, writeback_v2
 from ..adapters.eprj3_v2 import resolve_project_files
@@ -14,11 +12,12 @@ from ..orchestrator.coopt_v2 import CoOptResult, CounterfactualOrchestratorV2, r
 from ..planner.placement import HPWLOnlyPlacerV2, PlacementScorer, PortChannelPlacerV2, rotate_component, translate
 from ..planner.topology import evaluate_port_inversions, rotate_rigid_group
 from ..protocol import (
-    BoardIRv2, ComponentPoseV2, Contractv2, DecouplingV2Constraint, DiffPairStageRef, DiffPairV2Constraint,
+    BoardIRv2, ComponentPoseV2, Contractv2, DecouplingV2Constraint,
     ModuleGroupV2, NetClassV2, PlacementPlanV2, PlacementRequestV2, SpatialLockV2, TypedEndpointRef,
     assert_capabilities_compatible,
 )
 from ..router.reference_router import ReferenceRoutingEngineV2
+from ._benchmark import clear_unlocked_routing, endpoint, usb_pair, validate_output
 from .auditor import audit_board_v2
 
 SLICE_NETS = ("USB_DP", "USB_DM", "SPI1_SCK", "SPI1_MOSI", "SPI1_MISO", "3V3_SENS", "3V3_MCU")
@@ -43,40 +42,12 @@ def build_boardc_vertical_slice(project, *, perturbed=False) -> BoardCSlice:
         r.kind == "keepout" and "COPPER" in r.prohibit_types for r in board.geometry_regions
     ):
         raise ValueError("Expected BoardC's USB, SPI and power nets and PROHIBIT keepout")
-    board = board.model_copy(update={
-        "tracks": [t for t in board.tracks if t.locked],
-        "vias": [v for v in board.vias if v.locked],
-        "geometry_regions": [r for r in board.geometry_regions
-                             if r.kind != "copper_zone" or r.locked or not r.is_filled],
-    })
+    board = clear_unlocked_routing(board)
     required = {"USB1", "D1", "U9", "U1", "U6", "U7", "U8", "R1"}
     if not required <= components.keys():
         raise ValueError(f"Missing BoardC slice components: {sorted(required - components.keys())}")
 
-    def endpoint(ref, pin, net, role):
-        comp = components[ref]
-        matches = [pad for pad in comp.pads if pad.pad_number == pin and pad.net == net]
-        if len(matches) != 1:
-            raise ValueError(f"Expected exactly one BoardC pad {ref}.{pin} on {net}")
-        return TypedEndpointRef(comp_id=comp.id, designator=ref, pad_number=pin, pad_id=matches[0].pad_id,
-                                net=net, role=role)
-
-    stages = []
-    stage_pins = (
-        ("USB1", (("A6", "pos", "out"), ("B7", "neg", "out"))),
-        ("D1", (("6", "pos", "in"), ("4", "neg", "in"), ("1", "pos", "out"), ("3", "neg", "out"))),
-        ("U9", (("5", "pos", "in"), ("6", "neg", "in"))),
-    )
-    for ref, pins in stage_pins:
-        stages.append(DiffPairStageRef(comp_id=components[ref].id, designator=ref, endpoint_refs=[
-            endpoint(ref, pin, "USB_DP" if polarity == "pos" else "USB_DM", f"diff_{polarity}_{direction}")
-            for pin, polarity, direction in pins
-        ]))
-    pair = DiffPairV2Constraint(name="DP1", positive_net="USB_DP", negative_net="USB_DM",
-                               flow_chain=[stage.designator for stage in stages], stages=stages,
-                               endpoint_refs=[endpoint("USB1", "B6", "USB_DP", "generic"),
-                                              endpoint("USB1", "A7", "USB_DM", "generic")],
-                               width_mm=0.15, gap_mm=0.15, max_vias=2)
+    pair = usb_pair(components)
     cap_specs = (("C1", "U1"), ("C2", "U1"), ("C11", "U6"), ("C12", "U6"),
                  ("C16", "U7"), ("C17", "U7"), ("C18", "U8"), ("C19", "U8"), ("C22", "U9"))
     decoupling = []
@@ -92,8 +63,8 @@ def build_boardc_vertical_slice(project, *, perturbed=False) -> BoardCSlice:
         limit = max(2.5, round(distance + 0.5, 2))
         decoupling.append(DecouplingV2Constraint(
             cap_ref=cap_ref, target_ic=target_ref, target_pin=target_pad.pad_number, power_net=net,
-            cap_endpoint=endpoint(cap_ref, cap_pad.pad_number, net, "decoupling_cap_pwr"),
-            target_endpoint=endpoint(target_ref, target_pad.pad_number, net, "ic_power_pin"),
+            cap_endpoint=endpoint(components, cap_ref, cap_pad.pad_number, net, "decoupling_cap_pwr"),
+            target_endpoint=endpoint(components, target_ref, target_pad.pad_number, net, "ic_power_pin"),
             max_dist_mm=limit, max_routed_len_mm=limit + 1.0,
         ))
 
@@ -157,7 +128,16 @@ def _metrics(result, elapsed, inversions):
     )
 
 
-def run_slice_benchmark(project, *, perturbed=False, out_dir=None, validate=False, time_budget_s=ARM_BUDGET_S):
+def run_slice_benchmark(project, *, perturbed=False, out_dir=None, validate=False,
+                        time_budget_s=ARM_BUDGET_S, placer="port-channel"):
+    if placer == "cpsat":
+        from ..placer.cpsat_placer import CPSATPlacementEngineV2
+
+        engine = CPSATPlacementEngineV2()
+    elif placer == "port-channel":
+        engine = PortChannelPlacerV2()
+    else:
+        raise ValueError(f"Unknown placer {placer!r}")
     if time_budget_s <= 0:
         raise ValueError("Benchmark requires a positive per-arm budget")
     scenario = build_boardc_vertical_slice(project, perturbed=perturbed)
@@ -172,7 +152,7 @@ def run_slice_benchmark(project, *, perturbed=False, out_dir=None, validate=Fals
         if name == "coopt_v2_counterfactual":
             # The identical starting route is deterministic and shared by the two arms.
             base = results[0]
-            result = CounterfactualOrchestratorV2(router, PortChannelPlacerV2()).run(
+            result = CounterfactualOrchestratorV2(router, engine, polish=placer == "cpsat").run(
                 board, contract, start, target_nets=nets, target_endpoints=endpoints,
                 time_budget_s=max(0.001, time_budget_s - elapsed[0]),
                 initial_routing=base.routing.model_copy(deep=True), initial_audit=base.audit,
@@ -190,7 +170,7 @@ def run_slice_benchmark(project, *, perturbed=False, out_dir=None, validate=Fals
         elapsed.append(duration)
     winner = min(range(len(results)), key=lambda index: results[index].audit.lexicographic_key())
     report = dict(
-        project=board.project_name, perturbed=perturbed, time_budget_s=time_budget_s, target_nets=nets,
+        project=board.project_name, placer=placer, perturbed=perturbed, time_budget_s=time_budget_s, target_nets=nets,
         endpoint_resolution_ambiguities=contract.ambiguities, winner=ARM_NAMES[winner],
         arms={name: _metrics(result, duration, evaluate_port_inversions(
             board, result.placement, contract, nets, target_endpoints=endpoints,
@@ -213,13 +193,7 @@ def run_slice_benchmark(project, *, perturbed=False, out_dir=None, validate=Fals
             raise ValueError("Serialized PCB changed the audited hard constraints or connectivity")
         report["written_pcb"] = str(output)
         if validate:
-            try:
-                validation = LcedaCli().validate_file(output, lenient=True)
-            except LcedaCliError as exc:
-                report["validation_error"] = str(exc)
-            else:
-                report["validation"] = validation["summary"]
-                (out_dir / "lceda-validation.json").write_text(json.dumps(validation, indent=2), encoding="utf-8")
+            validate_output(output, report)
         for index, result in enumerate(results):
             (out_dir / f"arm-{index + 1}-audit.json").write_text(result.audit.model_dump_json(indent=2), encoding="utf-8")
         (out_dir / "comparison.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
@@ -227,7 +201,7 @@ def run_slice_benchmark(project, *, perturbed=False, out_dir=None, validate=Fals
 
 
 def format_slice_benchmark(report):
-    lines = ["| Arm | Tier 0 | Tier 1 | Pins | Endpoints | USB chain | USB vias | USB crossings | "
+    lines = [f"Counterfactual placer {report['placer']}", "| Arm | Tier 0 | Tier 1 | Pins | Endpoints | USB chain | USB vias | USB crossings | "
              "Decoupling geom/routed | Track mm | Vias | Port inversions | Elapsed ms |",
              "|---|---:|---:|---|---:|---|---:|---:|---:|---:|---:|---:|---:|"]
     for name, row in report["arms"].items():

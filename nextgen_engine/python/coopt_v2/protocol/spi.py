@@ -67,6 +67,10 @@ class PlacementPlanV2(ProtocolModel):
 class PlacementRequestV2(ProtocolModel):
     board: BoardIRv2
     contract: Contractv2
+    mode: Literal["optimize", "fresh"] = "optimize"
+    rigid_edge_unlocks: list[str] = Field(default_factory=list)
+    time_budget_s: float | None = Field(default=None, gt=0)
+    seed: int = 42
     iteration: int = 0
     previous_placement: PlacementPlanV2 | None = None
     feedback: Feedbackv2 | None = None
