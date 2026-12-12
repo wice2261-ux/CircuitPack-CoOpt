@@ -1,7 +1,7 @@
 //! Paired A* on a centreline lattice. A state lies halfway between two
 //! possible corners so both offset miters have room, even on successive turns.
 use crate::{
-    clearance::World,
+    clearance::{Net, World},
     geometry::{segment_distance, Pad, Pt},
 };
 use serde_json::{json, Value};
@@ -63,6 +63,7 @@ fn common(p: Ports, l: i64) -> bool {
 
 struct Pair<'a> {
     nets: [&'a str; 2],
+    bound: [Net<'a>; 2],
     width: f64,
     clearance: f64,
     radius: f64,
@@ -98,7 +99,8 @@ impl Pair<'_> {
     fn clear(&self, w: &World, l: i64, lanes: Lanes) -> bool {
         lanes.iter().enumerate().all(|(i, path)| {
             path.windows(2).all(|e| {
-                dist(e[0], e[1]) < 1e-9 || w.track(self.nets[i], l, e[0], e[1], self.width)
+                dist(e[0], e[1]) < 1e-9
+                    || w.validate_track(self.bound[i], l, e[0], e[1], self.width)
             })
         })
     }
@@ -136,7 +138,8 @@ impl Pair<'_> {
         let paths = [0, 1].map(|i| [tips[i], tips[i], vias[i]]);
         ([0, 1]
             .into_iter()
-            .all(|i| w.via(self.nets[i], vias[i], self.diameter))
+            .all(|i| w.validate_via(self.bound[i], vias[i], self.diameter, self.drill))
+            && w.separated(vias[0], vias[1], self.drill, false)
             && self.clear(w, s.layer, paths)
             && self.clear(w, l, paths))
         .then_some(paths)
@@ -265,7 +268,7 @@ impl Pair<'_> {
                         ));
                     }
                     moves.reverse();
-                    if self.separated(&moves) {
+                    if self.separated(&moves, w) {
                         return Some(moves);
                     }
                 }
@@ -278,7 +281,12 @@ impl Pair<'_> {
                     h,
                     ..s
                 };
-                let cost = g + dist(c, self.center(next)) + if turn == 0 { 0. } else { 0.09 };
+                let mult = self
+                    .bound
+                    .map(|n| w.cost(n, s.layer, c, self.center(next), self.width));
+                let cost = g
+                    + dist(c, self.center(next)) * mult[0].max(mult[1])
+                    + if turn == 0 { 0. } else { 0.09 };
                 if best.get(&next).is_some_and(|&v| v <= cost + 1e-8) {
                     continue;
                 }
@@ -324,7 +332,22 @@ impl Pair<'_> {
 
     // Locally valid sweeps may meet an earlier bend or a via. Check all
     // opposing spans, including paired vias on every traversed layer.
-    fn separated(&self, moves: &[Move]) -> bool {
+    fn separated(&self, moves: &[Move], world: &World) -> bool {
+        let mut holes = vec![];
+        for Move(a, b, paths) in moves {
+            if a == b {
+                continue;
+            }
+            for (lane, path) in paths.iter().enumerate() {
+                if holes
+                    .iter()
+                    .any(|&(i, q)| !world.separated(path[2], q, self.drill, i == lane))
+                {
+                    return false;
+                }
+                holes.push((lane, path[2]));
+            }
+        }
         let spans = [0, 1].map(|i| {
             let mut result = Vec::new();
             for Move(a, b, paths) in moves {
@@ -342,8 +365,14 @@ impl Pair<'_> {
         });
         spans[0].iter().all(|&(l, a, b, w)| {
             spans[1].iter().all(|&(k, c, d, v)| {
-                (l != 0 && k != 0 && l != k)
-                    || segment_distance(a, b, c, d) + 1e-8 >= (w + v) * 0.5 + self.clearance
+                let mut gap = (w + v) * 0.5 + self.clearance;
+                if l == 0 {
+                    gap = gap.max((self.drill + v) * 0.5 + world.hole_copper());
+                }
+                if k == 0 {
+                    gap = gap.max((self.drill + w) * 0.5 + world.hole_copper());
+                }
+                (l != 0 && k != 0 && l != k) || segment_distance(a, b, c, d) + 1e-8 >= gap
             })
         })
     }
@@ -462,14 +491,16 @@ fn emit(
             }
             if a != b {
                 let p = paths[i][2];
-                let via = json!({"net":net,"id":format!("pair-v{}",vias.len()),"x_mm":p.0,"y_mm":p.1,"drill_mm":pair.drill,"diameter_mm":pair.diameter});
+                let mut via = json!({"net":net,"id":format!("pair-v{}",vias.len()),"x_mm":p.0,"y_mm":p.1,"drill_mm":pair.drill,"diameter_mm":pair.diameter});
+                world.generated(&mut via, true);
                 world.add_via(&via);
                 vias.push(via);
                 lines.push((*b, p, paths[i][0]));
             }
         }
         for (l, a, b) in lines {
-            let t = json!({"net":net,"id":format!("pair-t{}",tracks.len()),"layer_id":l,"start_x_mm":a.0,"start_y_mm":a.1,"end_x_mm":b.0,"end_y_mm":b.1,"width_mm":pair.width});
+            let mut t = json!({"net":net,"id":format!("pair-t{}",tracks.len()),"layer_id":l,"start_x_mm":a.0,"start_y_mm":a.1,"end_x_mm":b.0,"end_y_mm":b.1,"width_mm":pair.width});
+            world.generated(&mut t, false);
             world.add_track(&t);
             tracks.push(t);
         }
@@ -499,16 +530,13 @@ pub fn route(
         let clearance = w.clearance(nets[0]).max(w.clearance(nets[1])).max(1e-6);
         let radius = (width + clearance.max(spec["gap_mm"].as_f64().unwrap_or(0.15))) * 0.5 + 0.001;
         let [a, b] = nets.map(|n| rule(req, n));
-        let mut layers: Vec<_> = list(&req["board"]["active_copper_layers"])
-            .iter()
-            .filter_map(Value::as_i64)
-            .filter(|l| req["board"]["plane_layer_nets"][l.to_string()].is_null())
+        let layers = crate::geometry::active(&req["board"])
+            .into_iter()
+            .filter(|&id| nets.iter().all(|n| w.route_layer(n, id)))
             .collect();
-        if req["board"]["active_copper_layers"].is_null() {
-            layers = vec![1, 2]
-        }
         let pair = Pair {
             nets,
+            bound: nets.map(|n| w.bind(n)),
             width,
             clearance,
             radius,

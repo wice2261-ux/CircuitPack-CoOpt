@@ -1,20 +1,25 @@
 """Independent placement, copper DRC, and connectivity verification."""
 
 from collections import Counter, defaultdict
-from itertools import pairwise
 from math import cos, dist, fsum, radians, sin
 from statistics import mean
 
 from pydantic import Field
 from shapely import STRtree
-from shapely.geometry import LineString, box
+from shapely.geometry import box
 from shapely.ops import unary_union
 
-from .._geometry import courtyard_world
+from .._geometry import courtyard_world, pose_digest
+from .._timing import measure
 from ..protocol import BoardIRv2, ComponentPoseV2, Contractv2, PlacementPlanV2, RoutingResultV2
+from ..protocol import DefectDiff, DefectKey, LengthMetricKind
 from ..protocol.board import ProtocolModel
+from ..protocol.rules import resolve_effective_rules
 from ..waivers import bottom_exemptions, effective_contract
-from .copper import CONTACT_TOL_MM, GEOMETRY_EPS_MM, CopperGraph, copper_primitives, nearby_copper, track_length_mm
+from ._manufacturing import ViaPadInteraction as ViaPadInteraction
+from ._manufacturing import check_layer_operations, check_manufacturing, check_preserved, digest
+from .copper import CONTACT_TOL_MM, GEOMETRY_EPS_MM, copper_gap, copper_primitives, nearby_copper, track_length_mm
+from .views import ElectricalConnectivityView, IntendedTopologyView, RoutedLengthView
 
 _OVERLAP_AREA_MM2 = 1e-4
 _RIGID_TRANSLATION_TOL_MM = 1e-4
@@ -32,6 +37,8 @@ class DecouplingAuditItem(ProtocolModel):
     max_routed_len_mm: float
     geom_pass: bool
     routed_pass: bool
+    length_uncertain: bool = False
+    constraint_id: str = ""
 
 
 class DiffPairAuditItem(ProtocolModel):
@@ -47,7 +54,11 @@ class DiffPairAuditItem(ProtocolModel):
     total_endpoints: int
     endpoint_connectivity_ratio: float
     unconnected_endpoints: list[str]
+    constraint_id: str = ""
     flow_chain_pass: bool
+    same_layer_copper_conflicts: list[dict] = Field(default_factory=list)
+    projection_crossings: list[dict] = Field(default_factory=list)
+    bypass_violations: list[dict] = Field(default_factory=list)
     polarity_crossings: list[tuple[str, str]] = Field(default_factory=list)
 
 
@@ -63,6 +74,22 @@ class AuditReportV2(ProtocolModel):
     invalid_copper_layers: list[dict] = Field(default_factory=list)
     fixed_comp_violations: list[str] = Field(default_factory=list)
     locked_copper_violations: list[str] = Field(default_factory=list)
+    drill_clearance_violations: list[dict] = Field(default_factory=list)
+    via_in_pad_violations: list[dict] = Field(default_factory=list)
+    preserved_feature_violations: list[dict] = Field(default_factory=list)
+    manufacturing_status: str = "unresolved"
+    unverified_manufacturing_checks: list[str] = Field(default_factory=list)
+    effective_rule_digest: str = ""
+    preserved_features_digest: str = ""
+    pin_net_digest: str = ""
+    electrical_partition_digest: str = ""
+    drill_inventory_digest: str = ""
+    defect_geometry: dict[str, str] = Field(default_factory=dict)
+    length_metric: LengthMetricKind = "trace_centerline_2d"
+    certain_connected_endpoints: int = 0
+    compat_connected_endpoints: int = 0
+    ambiguous_contact_count: int = 0
+    endpoints_dependent_on_ambiguous_contacts: list[str] = Field(default_factory=list)
     connected_endpoints: int = 0
     total_endpoints: int = 0
     endpoint_connectivity_ratio: float = 1
@@ -80,21 +107,133 @@ class AuditReportV2(ProtocolModel):
     template_mean_drift_mm: float = 0
     ambiguities: list[str] = Field(default_factory=list)
 
+    def _defects(self):
+        """Associate physical identity with severity, independently of traversal order."""
+        result = {}
+        for field in _DEFECT_FIELDS:
+            for entry in getattr(self, field):
+                info = entry if isinstance(entry, dict) else {}
+                refs = tuple(sorted(_defect_references(entry)))
+                geometry = [(ref, self.defect_geometry.get(ref)) for ref in refs]
+                context = {k: info[k] for k in ("reason", "operation", "geometry_fingerprint") if k in info}
+                if "layer_ids" in info:
+                    context["layers"] = sorted(info["layer_ids"])
+                key = DefectKey(rule_id=info.get("rule_id", field), feature_ids=refs,
+                                layer_id=info.get("layer_id"),
+                                geometry_fingerprint=digest([geometry, context]))
+                result[key] = max(result.get(key, ()), _severity(info))
+        if not self.pin_net_invariant:
+            result[DefectKey(rule_id="pin_net_invariant", feature_ids=(),
+                             geometry_fingerprint=self.pin_net_digest)] = (1,)
+        return result
+
+    def defect_identities(self) -> list[DefectKey]:
+        return sorted(self._defects(), key=DefectKey.model_dump_json)
+
+    def compare_defects(self, baseline_report: "AuditReportV2") -> DefectDiff:
+        current, old = self._defects(), baseline_report._defects()
+        changes = DefectDiff()
+        unmatched = set(old) - current.keys()
+        for key in sorted(current, key=DefectKey.model_dump_json):
+            if key in old:
+                bucket = changes.worsened if current[key] > old[key] else changes.inherited
+            else:
+                # A narrower clearance can change the geometry hash too. Match
+                # only the same rule, objects and layer, never a different pair.
+                worse = [k for k in unmatched if (k.rule_id, k.feature_ids, k.layer_id)
+                         == (key.rule_id, key.feature_ids, key.layer_id) and current[key] > old[k]]
+                if worse:
+                    unmatched.remove(min(worse, key=DefectKey.model_dump_json))
+                    bucket = changes.worsened
+                else:
+                    bucket = changes.new
+            bucket.append(key)
+        changes.resolved = sorted(unmatched, key=DefectKey.model_dump_json)
+        return changes
+
+    def semantic_digest(self) -> dict:
+        """Order-independent release checks, including per-object and per-constraint identities."""
+        constraints = defaultdict(list)
+        for item in self.decoupling_reports:
+            key = ("decoupling", item.cap_ref, item.target_ic, item.target_pin, item.power_net)
+            constraints[item.constraint_id or digest(key)].append(digest(item.model_dump()))
+        for pair in self.diff_pair_reports:
+            data = pair.model_dump()
+            for field, value in data.items():
+                if isinstance(value, list):
+                    data[field] = sorted(value, key=digest)
+            constraints[pair.constraint_id or digest(("diff_pair", pair.pair_name))].append(digest(data))
+        defects = self._defects()
+        return dict(preserved_features_digest=self.preserved_features_digest,
+                    pin_net_invariant=self.pin_net_invariant, pin_net_mapping=self.pin_net_digest,
+                    electrical_partition_digest=self.electrical_partition_digest,
+                    unconnected_endpoints=sorted(self.unconnected_endpoints),
+                    defect_identity_set=sorted(digest(k.model_dump()) for k in defects),
+                    defect_severities=sorted(digest([k.model_dump(), v]) for k, v in defects.items()),
+                    constraint_results_by_id={k: sorted(v) for k, v in sorted(constraints.items())},
+                    length_metric=self.length_metric, drill_inventory_digest=self.drill_inventory_digest,
+                    effective_rule_digest=self.effective_rule_digest, manufacturing_status=self.manufacturing_status,
+                    unverified_manufacturing_checks=sorted(self.unverified_manufacturing_checks))
+
     def lexicographic_key(self) -> tuple:
         """Ascending rank, with all hard and statutory results ahead of soft costs."""
         hard = int(not self.pin_net_invariant) + sum(map(len, (
             self.overlap_pairs, self.out_of_board_comps, self.component_keepout_violations,
             self.copper_keepout_violations, self.copper_clearance_violations, self.copper_out_of_board_violations,
             self.invalid_copper_layers, self.fixed_comp_violations, self.locked_copper_violations,
+            self.drill_clearance_violations, self.via_in_pad_violations, self.preserved_feature_violations,
         )))
         rule_violations = sum(map(len, (self.layer_policy_violations, self.board_edge_violations,
                                        self.rigid_drift_violations)))
         decoupling = sum((not item.geom_pass) + (not item.routed_pass) for item in self.decoupling_reports)
         pairs = sum((not item.via_pass) + (not item.flow_chain_pass) + len(item.polarity_crossings)
-                    for item in self.diff_pair_reports)
+                    + len(item.bypass_violations) for item in self.diff_pair_reports)
         statute = self.total_endpoints - self.connected_endpoints + rule_violations + decoupling + pairs
         return (hard, statute, -self.endpoint_connectivity_ratio, -self.net_routed_ratio,
                 self.total_track_length_mm, self.via_count, self.bottom_component_count, self.template_mean_drift_mm)
+
+
+_DEFECT_FIELDS = tuple(name for name in AuditReportV2.model_fields if name.endswith("_violations")) + (
+    "overlap_pairs", "out_of_board_comps", "invalid_copper_layers",
+)
+
+
+def _severity(info):
+    actual = info.get("actual_mm", info.get("clearance_mm", 0))
+    lower = info.get("required_clearance_mm", info.get("required_mm", info.get("min_mm")))
+    if info.get("mask_bridge_mm") is not None:
+        actual = info["mask_bridge_mm"]
+    upper = info.get("max_mm")
+    deficit = max(0, lower - actual if lower is not None else -actual,
+                  actual - upper if upper is not None else 0)
+    gap = -actual if "clearance_mm" in info or "mask_bridge_mm" in info else 0
+    return (int(info.get("short", False)), round(deficit, 7), round(gap, 7),
+            round(info.get("drift_mm", 0), 7), round(info.get("drift_deg", 0), 7))
+
+
+def _defect_references(entry):
+    if isinstance(entry, dict):
+        yield from entry.get("objects", entry.get("feature_ids", ()))
+        for name in ("object_ref", "region_id", "pad_ref", "comp_id", "via_id", "comp_ref", "pack_id"):
+            if name in entry:
+                yield entry[name]
+    elif isinstance(entry, str):
+        yield entry
+    else:
+        yield from entry
+
+
+def _record_defect_geometry(report, poses, copper):
+    keys = {key for field in _DEFECT_FIELDS for entry in getattr(report, field)
+            for key in _defect_references(entry)}
+    for key in keys.intersection(poses):
+        report.defect_geometry[key] = pose_digest([poses[key]])
+    pieces = defaultdict(list)
+    for obj in copper:
+        if obj.ref in keys:
+            pieces[obj.ref].append(digest([obj.geometry.normalize().__geo_interface__, obj.net, sorted(obj.layers)]))
+    for ref, parts in pieces.items():
+        report.defect_geometry[ref] = digest(sorted(parts))
 
 
 def _angle_delta(a, b):
@@ -227,7 +366,7 @@ def _check_templates(contract, refs, originals, poses, report, rigid_edge_unlock
     report.template_mean_drift_mm = mean(drift_values) if drift_values else 0
 
 
-def _copper_checks(board, contract, copper, outline, cutouts, report):
+def _copper_checks(board, contract, copper, outline, cutouts, report, rules):
     clearance = {}
     for rule in contract.net_classes:
         for net in rule.nets:
@@ -236,14 +375,17 @@ def _copper_checks(board, contract, copper, outline, cutouts, report):
     active = set(board.active_copper_layers)
     keepouts = [(r, r.polygon) for r in board.geometry_regions if r.kind == "keepout"]
     keepins = [(r, r.polygon) for r in board.geometry_regions if r.kind == "route_keepin"]
-    buffered_outline = outline.buffer(GEOMETRY_EPS_MM) if outline is not None else None
+    buffered_outline = outline.buffer(GEOMETRY_EPS_MM - rules.copper_to_edge_mm) if outline is not None else None
+    if rules.copper_to_edge_mm:
+        cutouts = cutouts.buffer(rules.copper_to_edge_mm - GEOMETRY_EPS_MM)
     for item in copper:
-        if item.kind in {"TRACK", "VIA"}:
-            if not item.layers or set(item.layers) - active:
-                report.invalid_copper_layers.append(dict(object_ref=item.ref, layer_ids=list(item.layers)))
+        if item.kind in {"TRACK", "VIA"} or rules.copper_to_edge_mm:
             if (buffered_outline is not None and not buffered_outline.covers(item.geometry)) or item.geometry.intersects(cutouts):
                 report.copper_out_of_board_violations.append(dict(object_ref=item.ref, kind=item.kind,
                                                                  layer_ids=list(item.layers)))
+        if item.kind in {"TRACK", "VIA"}:
+            if not item.layers or set(item.layers) - active:
+                report.invalid_copper_layers.append(dict(object_ref=item.ref, layer_ids=list(item.layers)))
             for layer in item.layers:
                 regions = [(r, p) for r, p in keepins if r.applies_to([layer])]
                 if regions and not unary_union([p for _, p in regions]).covers(item.geometry):
@@ -260,33 +402,43 @@ def _copper_checks(board, contract, copper, outline, cutouts, report):
                 report.copper_keepout_violations.append(dict(object_ref=item.ref, kind=item.kind,
                                                              layer_ids=layers, region_id=region.region_id))
 
-    contacts = set()
     for i, j, layer in nearby_copper(copper, radius):
         a, b = copper[i], copper[j]
-        gap = a.geometry.distance(b.geometry)
-        if a.net and a.net == b.net:
-            if gap <= CONTACT_TOL_MM:
-                contacts.add((i, j))
+        if a.net == b.net:
             continue
-        if not a.net and not b.net:
-            continue
+        gap = copper_gap(a, b)
         minimum = max(clearance.get(a.net, board.default_clearance_mm), clearance.get(b.net, board.default_clearance_mm))
-        short = a.geometry.intersects(b.geometry)
+        short = gap == 0
         # Footprint pin pitch is governed by the land pattern; still detect pad-to-pad shorts.
         if short or (a.kind != "PAD" or b.kind != "PAD") and gap + GEOMETRY_EPS_MM < minimum:
+            a, b = sorted((a, b), key=lambda obj: (obj.kind, obj.ref))
             report.copper_clearance_violations.append(dict(
                 objects=[a.ref, b.ref], kinds=[a.kind, b.kind], nets=[a.net, b.net], layer_id=layer,
                 clearance_mm=gap, required_clearance_mm=minimum, short=short,
             ))
     report.copper_clearance_violations.sort(key=lambda rule: (rule["layer_id"], rule["objects"]))
-    return CopperGraph(copper, sorted(contacts))
 
 
-def _connectivity_checks(graph, routing, contract, report, target_nets, target_endpoints):
+def _connectivity_checks(view, routing, contract, report, target_nets, target_endpoints):
+    graph = view.certain
+    lengths = RoutedLengthView(view)
+    topology = IntendedTopologyView(view)
+    compatible, _, _ = view.compat.connectivity(target_nets, target_endpoints)
     connected, unrouted_nets, multi_nets = graph.connectivity(target_nets, target_endpoints)
     names = {key: graph.copper[graph.endpoints[key][0]].ref
              for key in graph.selected_endpoints(target_nets, target_endpoints)}
-    report.connected_endpoints = len(connected)
+    report.connected_endpoints = report.certain_connected_endpoints = len(connected)
+    report.compat_connected_endpoints = len(compatible)
+    report.ambiguous_contact_count = sum(e.physical_state == "numerically_ambiguous" for e in view.evidence)
+    # Report every terminal whose reachable peers change, including the
+    # already connected side of a historical bridge.
+    peers = defaultdict(set)
+    for key in names:
+        for index in graph.endpoints[key]:
+            peers[view.compat.root(index)].add(graph.root(index))
+    report.endpoints_dependent_on_ambiguous_contacts = sorted(
+        names[key] for key in names if any(len(peers[view.compat.root(i)]) > 1 for i in graph.endpoints[key])
+    )
     report.total_endpoints = len(names)
     report.endpoint_connectivity_ratio = len(connected) / len(names) if names else 1.0
     report.unconnected_endpoints = sorted(names[key] for key in names.keys() - connected)
@@ -299,17 +451,21 @@ def _connectivity_checks(graph, routing, contract, report, target_nets, target_e
         a = graph.endpoint_indices(cap) if cap else []
         b = graph.endpoint_indices(target) if target else []
         geom_dist, routed_len = None, None
+        uncertain = contract.length_metric != "trace_centerline_2d"
         max_routed = pair.max_routed_len_mm or pair.max_dist_mm
         if a and b:
             geom_dist = graph.copper[a[0]].center.distance(graph.copper[b[0]].center)
-            routed_len = graph.routed_distance(cap, target)
+            if not uncertain:
+                measurement = lengths.measure(cap, target)
+                routed_len, uncertain = measurement.length_mm, measurement.uncertain
         report.decoupling_reports.append(DecouplingAuditItem(
+            constraint_id=digest(["decoupling", pair.model_dump()]),
             cap_ref=pair.cap_ref or (cap.designator if cap else ""),
             target_ic=pair.target_ic or (target.designator if target else ""),
             target_pin=target.pad_number if target else pair.target_pin, power_net=pair.power_net,
             pad_geom_dist_mm=geom_dist, routed_path_len_mm=routed_len, max_dist_mm=pair.max_dist_mm,
-            max_routed_len_mm=max_routed, geom_pass=geom_dist is not None and geom_dist <= pair.max_dist_mm,
-            routed_pass=routed_len is not None and routed_len <= max_routed,
+            max_routed_len_mm=max_routed, geom_pass=geom_dist is not None and geom_dist <= pair.max_dist_mm + 1e-9,
+            routed_pass=routed_len is not None and routed_len <= max_routed + 1e-9, length_uncertain=uncertain,
         ))
     for pair in contract.diff_pairs:
         nets = (pair.positive_net, pair.negative_net)
@@ -319,8 +475,11 @@ def _connectivity_checks(graph, routing, contract, report, target_nets, target_e
         distribution = Counter(track.layer_id for track in routing.tracks if track.net in nets)
         relevant = {endpoint for endpoint in names if endpoint[-1] in nets}
         present = len(relevant & connected)
-        chain_pass, crossings = _diff_pair_chain(pair, graph)
+        chain_pass, crossings, bypasses = topology.check(pair)
+        conflicts = [v for v in report.copper_clearance_violations if set(v["nets"]) == set(nets)]
         report.diff_pair_reports.append(DiffPairAuditItem(
+            constraint_id=digest(["diff_pair", pair.name, nets, pair.flow_chain,
+                                  [sorted(digest(e.model_dump()) for e in s.endpoint_refs) for s in pair.stages]]),
             pair_name=pair.name, positive_net=pair.positive_net, negative_net=pair.negative_net,
             via_count=sum(counts.values()), vias_per_net=counts, max_vias=pair.max_vias,
             via_pass=max(counts.values()) <= pair.max_vias,
@@ -328,47 +487,34 @@ def _connectivity_checks(graph, routing, contract, report, target_nets, target_e
             connected_endpoints=present, total_endpoints=len(relevant),
             endpoint_connectivity_ratio=present / len(relevant) if relevant else 0.0,
             unconnected_endpoints=sorted(names[key] for key in relevant - connected),
-            flow_chain_pass=chain_pass, polarity_crossings=crossings,
+            flow_chain_pass=chain_pass, polarity_crossings=crossings, bypass_violations=bypasses,
+            same_layer_copper_conflicts=conflicts, projection_crossings=_projections(graph, *nets),
         ))
 
 
-def _diff_pair_chain(pair, graph):
-    passes = not pair.flow_chain or (
-        len(pair.stages) == len(pair.flow_chain)
-        and all(ref in (stage.comp_id, stage.designator) for ref, stage in zip(pair.flow_chain, pair.stages))
-    )
-    crossings = []
-    for index, stage in enumerate(pair.stages[1:-1], start=1):
-        outside = [endpoint for j, other in enumerate(pair.stages) if j != index
-                   for endpoint in other.endpoint_refs]
-        for polarity in ("pos", "neg"):
-            incoming = [e for e in stage.endpoint_refs if e.role == f"diff_{polarity}_in"]
-            outgoing = [e for e in stage.endpoint_refs if e.role == f"diff_{polarity}_out"]
-            if (len(incoming) != 1 or len(outgoing) != 1
-                    or graph.routed_distance(incoming[0], outgoing[0], avoid=outside) is None):
-                passes = False
-    for index, (stage, next_stage) in enumerate(pairwise(pair.stages)):
-        other_endpoints = [endpoint for j, other in enumerate(pair.stages) if j not in (index, index + 1)
-                           for endpoint in other.endpoint_refs]
-        centers = []
-        for polarity in ("pos", "neg"):
-            outgoing = [e for e in stage.endpoint_refs if e.role == f"diff_{polarity}_out"]
-            incoming = [e for e in next_stage.endpoint_refs if e.role == f"diff_{polarity}_in"]
-            if len(outgoing) != 1 or len(incoming) != 1:
-                passes = False
+def _projections(graph, positive, negative):
+    """Intersect actual centre lines, including discretized arcs. Never a Tier 0 test."""
+    by_net = defaultdict(list)
+    for obj in graph.copper:
+        if obj.centerline is not None and obj.net in (positive, negative):
+            by_net[obj.net].append(obj)
+    neg = by_net[negative]
+    tree = STRtree([obj.centerline for obj in neg])
+    events = []
+    for a in by_net[positive]:
+        for index in tree.query(a.centerline, predicate="crosses"):
+            b = neg[index]
+            if a.layers == b.layers:
                 continue
-            a, b = graph.endpoint_indices(outgoing[0]), graph.endpoint_indices(incoming[0])
-            if not a or not b:
-                passes = False
-                continue
-            if graph.routed_distance(outgoing[0], incoming[0], avoid=other_endpoints) is None:
-                passes = False
-            centers.append((graph.copper[a[0]].center, graph.copper[b[0]].center))
-        if len(centers) == 2 and LineString(centers[0]).crosses(LineString(centers[1])):
-            crossings.append((stage.designator, next_stage.designator))
-    return passes, crossings
+            intersection = a.centerline.intersection(b.centerline)
+            for point in getattr(intersection, "geoms", [intersection]):
+                if point.geom_type == "Point":
+                    events.append(dict(objects=[a.ref, b.ref], layer_ids=[a.layers[0], b.layers[0]],
+                                       x_mm=point.x, y_mm=point.y))
+    return sorted(events, key=lambda e: (e["objects"], e["x_mm"], e["y_mm"]))
 
 
+@measure("audit_ms")
 def audit_board_v2(
     board: BoardIRv2, placement: PlacementPlanV2 | None = None, routing: RoutingResultV2 | None = None,
     contract: Contractv2 | None = None, *, baseline_board: BoardIRv2 | None = None,
@@ -383,6 +529,7 @@ def audit_board_v2(
         from ..adapters.resolve import resolve_contract_v2
         contract, _ = resolve_contract_v2(board, contract)
     contract = effective_contract(board, contract)
+    original = baseline is board and placement is None and routing is None
     routing = routing if routing is not None else RoutingResultV2.from_board(board)
     poses = {c.id: ComponentPoseV2.from_component(c) for c in board.components}
     reported_pins = board.pin_net_identity()
@@ -394,16 +541,28 @@ def audit_board_v2(
             if pose.designator and pose.designator != poses[pose.comp_id].designator:
                 pin_net_invariant = False
             poses[pose.comp_id] = pose
-    report = AuditReportV2(project_name=board.project_name, pin_net_invariant=pin_net_invariant,
-                           ambiguities=contract.ambiguities)
+    report = AuditReportV2(project_name=board.project_name, length_metric=contract.length_metric,
+                           pin_net_invariant=pin_net_invariant,
+                           pin_net_digest=digest(reported_pins), ambiguities=contract.ambiguities)
     outline, cutouts = _outline(board)
     _placement_checks(board, baseline, poses, contract, outline, cutouts, report, rigid_edge_unlocks)
     copper = list(copper_primitives(board, poses, routing))
-    graph = _copper_checks(board, contract, copper, outline, cutouts, report)
+    rules = resolve_effective_rules(board, contract)
+    check_preserved(board, baseline, routing, report)
+    check_layer_operations(baseline, contract, routing, copper, report)
+    check_manufacturing(board, poses, routing, copper, outline, cutouts, rules, report)
+    _copper_checks(board, contract, copper, outline, cutouts, report, rules)
+    baseline_copper = copper if original else copper_primitives(
+        baseline, {c.id: ComponentPoseV2.from_component(c) for c in baseline.components},
+        baseline,
+    )
+    graph = ElectricalConnectivityView(copper, baseline_copper=baseline_copper)
+    report.electrical_partition_digest = digest(graph.electrical_partition())
     _connectivity_checks(graph, routing, contract, report, target_nets, target_endpoints)
     locked = {item.id: item for item in (*baseline.tracks, *baseline.vias) if item.locked}
     routes = {item.id: item for item in (*routing.tracks, *routing.vias)}
-    locked_regions = {r.region_id: r for r in baseline.geometry_regions if r.kind == "copper_zone" and r.locked}
+    locked_regions = {r.region_id: r for r in baseline.geometry_regions if r.kind == "copper_zone" and r.locked
+                      and r.mutation_policy != "derived_rebuildable"}
     regions = {r.region_id: r for r in board.geometry_regions if r.kind == "copper_zone"}
     report.locked_copper_violations = sorted(
         [ref for ref, item in locked.items() if routes.get(ref) != item]
@@ -412,4 +571,5 @@ def audit_board_v2(
     report.total_track_length_mm = fsum(track_length_mm(track) for track in routing.tracks)
     report.via_count = len(routing.vias)
     report.bottom_component_count = sum(pose.layer == "BOTTOM" for pose in poses.values())
+    _record_defect_geometry(report, poses, copper)
     return report

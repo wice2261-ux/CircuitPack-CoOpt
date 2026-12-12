@@ -1,6 +1,9 @@
 """EasyEDA project extraction and pin-invariant, record-preserving writeback."""
 
-from collections import defaultdict
+import json
+from collections import Counter, defaultdict
+from dataclasses import dataclass
+from hashlib import sha256
 from math import cos, isclose, sin, tau
 from pathlib import Path
 
@@ -22,10 +25,14 @@ from ..protocol import (
     BoardIRv2, ComponentV2, GeometryRegion, PadV2, PlacementPlanV2,
     RoutingResultV2, TrackV2, ViaV2,
 )
+from ..protocol.rules import (
+    LayerOperationPolicyV2, LayerSpecV2, NativeRuleInventory, RuleValue, SourceSnapshotV2, feature_fingerprint,
+)
 from .paths import PathPolygon, contours_to_polygons, path_contours_mm, path_to_polygons_mm, polygon_parts
 from .resolve import resolve_contract_v2
 
-__all__ = ["load_board_v2", "path_to_polygons_mm", "resolve_contract_v2", "writeback_v2"]
+__all__ = ["infer_layer_operation_policies", "load_board_v2", "path_to_polygons_mm", "resolve_contract_v2",
+           "writeback_v2"]
 
 _TOL = 0.02
 _COPPER_TOL = 0.0005
@@ -51,6 +58,10 @@ def _layer_span(active_copper, start, end):
 
 def _xy_in_mm(xy):
     return tuple(map(mil_to_mm, xy))
+
+
+def _digest(value):
+    return sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
 def _segment_points(record, tolerance):
@@ -79,7 +90,9 @@ def _shape_polygons(records):
     return contours_to_polygons(contours, _TOL)
 
 
-def _regions(ref, kind, polygons, *, layers=(), prohibit=(), net="", is_filled=True, locked=False):
+def _regions(ref, kind, polygons, *, layers=(), prohibit=(), net="", is_filled=True, locked=False,
+             role=None, parent_id="", input_digest=""):
+    derived = role in {"derived_fill", "derived_teardrop"}
     for index, item in enumerate(polygons):
         polygon = item.polygon
         yield GeometryRegion(
@@ -87,6 +100,10 @@ def _regions(ref, kind, polygons, *, layers=(), prohibit=(), net="", is_filled=T
             prohibit_types=list(prohibit), outer_ring_mm=list(polygon.exterior.coords),
             holes_mm=[list(hole.coords) for hole in polygon.interiors], exact=item.exact,
             approximation_tol_mm=item.approximation_tol_mm, net=net, is_filled=is_filled, locked=locked,
+            ownership="imported", feature_role=role or kind,
+            mutation_policy="derived_rebuildable" if derived else "preserve",
+            fill_validity="valid" if role == "derived_fill" else None, pour_parent_id=parent_id,
+            input_geometry_digest=input_digest,
         )
 
 
@@ -172,16 +189,22 @@ def _board_regions(records, outline_layers, active, legacy_cache):
         elif kind == "POUR" and layer in active:
             pour_records[record.id] = record
             yield from _regions(record.id, "copper_zone", path_to_polygons_mm(data.get("path")),
-                                layers=layers, net=_text(data.get("netName")), is_filled=False,
+                                layers=layers, net=_text(data.get("netName")), is_filled=False, role="pour_intent",
                                 locked=bool(data.get("locked")))
         elif kind in {"FILL", "REGION", "TEARDROP"} and layer in active:
             yield from _regions(record.id, "copper_zone", path_to_polygons_mm(data.get("path"), _COPPER_TOL),
+                                role="derived_teardrop" if kind == "TEARDROP" else "fixed_copper",
                                 layers=layers, net=_text(data.get("netName")), locked=bool(data.get("locked")))
     if outline_lines:
         ref = min(record.id for record in outline_lines)
         outlines.extend(_regions(ref, "board_outline", _shape_polygons(outline_lines)))
     # Board-outline primitives may encode routed internal openings as separate closed loops.
     yield from _outline_regions(outlines)
+    if not pour_records:
+        return
+    inputs = {"COMPONENT", "PAD_NET", "RULE", "VIA", "POUR", "FILL", "REGION", "TEARDROP",
+              "LINE", "BOARD", "POLY", "POLYLINE", *_ARC_RECORDS}
+    input_digest = _digest(sorted((r.kind, r.id, _digest(r.payload)) for r in records if r.kind in inputs))
     for record in records:
         if record.kind != "POURED":
             continue
@@ -189,6 +212,8 @@ def _board_regions(records, outline_layers, active, legacy_cache):
         parent = pour_records.get(record.payload.get("targetId") or (str(key[1]) if len(key) > 1 else ""))
         if parent is not None:
             yield from _regions(f"{record.id}:fill", "copper_zone", _pour_polygons(record, legacy_cache),
+                                role="derived_fill", parent_id=parent.id,
+                                input_digest=input_digest,
                                 layers=[parent.payload["layerId"]], net=_text(parent.payload.get("netName")),
                                 locked=bool(parent.payload.get("locked")))
 
@@ -209,15 +234,38 @@ def _pad_shape(data):
     return data
 
 
+def _mask_mm(value):
+    return None if value in (None, -1000) else mil_to_mm(value)
+
+
+def _hole_fields(data):
+    hole = data.get("hole")
+    if isinstance(hole, list):
+        kind, *args = hole or ["NONE"]
+        keys = ("path",) if kind == "POLY" else ("width", "height", "relativeAngle", "padOffsetX", "padOffsetY")
+        hole = {"holeType": kind, **dict(zip(keys, args))}
+    if not isinstance(hole, dict):
+        hole = {"diameter": hole}
+    diameter = hole.get("diameter") or data.get("holeDiameter") or 0
+    width = mil_to_mm(hole.get("width") or diameter)
+    height = mil_to_mm(hole.get("height") or diameter) or width
+    kind = _text(hole.get("holeType")).upper()
+    if kind not in {"SLOT", "POLY"}:
+        kind = "ROUND" if width and height else "NONE"
+    fields = dict(hole_shape=kind, hole_mm=min(width, height), hole_width_mm=width, hole_height_mm=height)
+    if kind == "POLY":
+        polygons = path_to_polygons_mm(hole.get("path"), _COPPER_TOL)
+        if polygons:
+            fields["hole_outline_mm"] = list(polygons[0].polygon.exterior.coords)
+    return dict(**fields, hole_angle_deg=hole.get("relativeAngle", data.get("relativeAngle")) or 0,
+                hole_offset_x_mm=mil_to_mm(hole.get("padOffsetX", data.get("padOffsetX")) or 0),
+                hole_offset_y_mm=mil_to_mm(hole.get("padOffsetY", data.get("padOffsetY")) or 0))
+
+
 def _pad_v2(pad, record, side):
     data = record.payload if record else {}
     shape = _pad_shape(data)
-    hole = data.get("hole")
-    if isinstance(hole, dict):
-        hole = hole.get("diameter") or min(hole.get("width") or 0, hole.get("height") or 0)
-    elif isinstance(hole, list):
-        hole = min(hole[1:3], default=0)
-    hole_mm = mil_to_mm(float(hole or data.get("holeDiameter") or 0))
+    hole = _hole_fields(data)
     pad_kind = _text(shape.get("padType"), shape.get("shape")) or pad.shape
     width = mil_to_mm(shape.get("width") or shape.get("diameter") or 0) or pad.width_mm
     height = mil_to_mm(shape.get("height") or shape.get("diameter") or 0) or pad.height_mm
@@ -234,9 +282,13 @@ def _pad_v2(pad, record, side):
         custom = [(width / 2 * cos(tau * k / sides), height / 2 * sin(tau * k / sides)) for k in range(sides)]
     return PadV2(
         **pad.model_dump(exclude={"shape", "width_mm", "height_mm"}), shape=pad_kind, width_mm=width,
-        height_mm=height, angle_deg=data.get("padAngle") or 0, layer_ids=layer_ids, hole_mm=hole_mm,
+        height_mm=height, angle_deg=data.get("padAngle") or 0, layer_ids=layer_ids, **hole,
+        solder_mask_expansion_mm=_mask_mm(data.get("solderMaskExpansion",
+                                                   data.get("bottomSolderExpansion" if data.get("layerId") == 2
+                                                            else "topSolderExpansion"))),
+        allow_via_in_pad=data.get("allowViaInPad"),
         unused_inner_layers=data.get("unusedInnerLayers") or [],
-        is_through_hole=pad.layer_id in {0, 12} or len(layer_ids) > 1 or hole_mm > 0,
+        is_through_hole=pad.layer_id in {0, 12} or len(layer_ids) > 1 or hole["hole_shape"] != "NONE",
         plated=bool(data.get("plated", True)), corner_radius_mm=mil_to_mm(shape.get("radius") or 0),
         custom_outline_mm=custom,
     )
@@ -279,6 +331,65 @@ def _board_components(stream, records, legacy):
         )
 
 
+@dataclass(frozen=True)
+class NativeRuleSchema:
+    """Field units belong to the PCB stream format, independent of the UI's 'unit'."""
+
+    family: str
+    version: tuple[str, ...]
+    radius_fields: tuple[tuple[str, str], ...]
+
+
+_EPCB_32 = NativeRuleSchema("epcb2", ("3", "2"), tuple(
+    (bound + field, f"via_{bound}_{quantity}_mm")
+    for field, quantity in (("Radius", "diameter"), ("Inner", "drill"))
+    for bound in ("min", "def", "max")
+))
+
+
+def _native_rules(records, active, edit_version):
+    # Legacy unversioned records support named scalar fields only, never positional cells.
+    schema = _EPCB_32 if not edit_version or tuple(edit_version.split(".")[:2]) == _EPCB_32.version else None
+    contexts = {}
+    for record in records:
+        if record.kind != "RULE" or len(record.keyed_id) < 3:
+            continue
+        kind = record.keyed_id[1]
+        if record.payload.get("ruleState", "DEFAULT") == "DEFAULT":
+            contexts[kind] = record.payload.get("ruleContext", {})
+
+    safe = contexts.get("SAFE", {})
+    scopes = safe.get("safeSpacing") or []
+    layouts = [(s.get("layerId"), s.get("isOpen", True), s.get("columnNames") or [],
+                [len(row) if isinstance(row, list) else None for row in s.get("content") or []]) for s in scopes]
+    rows = next((lengths for _, enabled, _, lengths in layouts if enabled and None not in lengths), [])
+    # No certified primitive-to-cell mapping exists yet, even for a triangular layout.
+    # Keep the complete scope, original labels and cells available for future decoders.
+    fingerprint = _digest((_EPCB_32.family, edit_version, layouts, safe.get("isForAll"), sorted(safe)))
+    fields = dict(edit_version=edit_version, safe_matrix_status="unknown_layout",
+                  safe_matrix_row_lengths=rows, safe_matrix_raw=safe, safe_layout_fingerprint=fingerprint,
+                  authorized_blind_spans=_via_rule_spans(records, active))
+    solder = contexts.get("SOLDER", {})
+    sentinels = {k: v for k, v in solder.items() if v in (None, -1000)}
+    fields.update(solder_mask_sentinels=sentinels,
+                  solder_mask_status="unknown_sentinel" if sentinels else "resolved" if solder else "missing")
+    if schema:
+        other = contexts.get("OTHER", {})
+        clearance = other.get("otherClearance", other).get("holeClearance")
+        if clearance is not None and clearance >= 0:
+            fields["hole_to_hole_plated"] = RuleValue(
+                status="disabled" if clearance == 0 else "enforced", provenance="eda_native_rule",
+                value=mil_to_mm(clearance) if clearance else None)
+        radius = contexts.get("RADIUS", {})
+        radius = radius.get("viaSize", radius)
+        for source, target in schema.radius_fields:
+            value = radius.get(source)
+            if value is not None and value >= 0:
+                fields[target] = RuleValue(status="enforced", value=mil_to_mm(2 * value),
+                                           provenance="eda_native_rule")
+    return NativeRuleInventory(**fields)
+
+
 def _via_rule_spans(records, active):
     spans = {}
     for record in records:
@@ -287,36 +398,103 @@ def _via_rule_spans(records, active):
             continue
         rules = record.payload.get("ruleContext", {}).get("blinds", {}).get("content", [])
         for rule in rules:
+            layers = rule.get("layerIds") or []
             start = rule.get("startLayerId", rule.get("startLayer"))
             end = rule.get("endLayerId", rule.get("endLayer"))
+            if layers:
+                start, end = layers[0], layers[-1]
             if start in active and end in active:
                 spans[_text(rule.get("ruleName"), rule.get("name"), key[2])] = _layer_span(active, start, end)
     return spans
 
 
-def _routes(records, legacy, active):
-    tracks = [TrackV2.model_validate(t.model_dump()) for t in legacy.tracks]
+def _routes(records, legacy, active, spans):
+    tracks = [TrackV2(**t.model_dump(), ownership="imported", feature_role="routing_track",
+                      mutation_policy="preserve" if t.locked else "replaceable") for t in legacy.tracks]
     vias = []
     via_data = {r.id: r.payload for r in records if r.kind == "VIA"}
-    spans = _via_rule_spans(records, active)
     for via in legacy.vias:
         data = via_data[via.id]
-        layer_ids = data.get("layerIds") or spans.get(data.get("ruleName")) or []
+        name = _text(data.get("ruleName"))
+        layer_ids = data.get("layerIds") or spans.get(name) or []
         start, end = data.get("startLayerId"), data.get("endLayerId")
         if start in active and end in active:
             layer_ids = _layer_span(active, start, end)
-        vias.append(ViaV2(**via.model_dump(), layer_ids=layer_ids,
-                          unused_inner_layers=data.get("unusedInnerLayers") or []))
+        elif layer_ids and all(layer in active for layer in layer_ids):
+            layer_ids = _layer_span(active, layer_ids[0], layer_ids[-1])
+        unknown = (not layer_ids and bool(name or start is not None or end is not None)
+                   or any(layer not in active for layer in layer_ids))
+        span = active if unknown else layer_ids or active
+        kind = "unknown_span" if unknown else "known_through" if span == active else "known_span"
+        role = "routing_via" if via.net else "mounting_hole" if via.drill_mm >= 1 else "unknown_unnetted"
+        vias.append(ViaV2(
+            **via.model_dump(), layer_ids=layer_ids, unused_inner_layers=data.get("unusedInnerLayers") or [],
+            ownership="imported", feature_role=role,
+            mutation_policy="preserve" if via.locked or not via.net or unknown else "replaceable",
+            span_kind=kind, physical_drill_span=span, conductive_span=[] if unknown else span,
+            process_step="mechanical_through" if kind == "known_through" else "unknown" if unknown else "blind_buried",
+            via_rule_name=name, top_solder_expansion_mm=_mask_mm(data.get("topSolderExpansion")),
+            bottom_solder_expansion_mm=_mask_mm(data.get("bottomSolderExpansion")),
+        ))
+    track_ids = {track.id for track in tracks}
     for record in records:
         data = record.payload
         layer = data.get("layerId")
-        if record.kind in _ARC_RECORDS and layer in active:
+        # cpco does not classify INNER_PLANE as copper. Keep its imported tracks too.
+        arc = record.kind in _ARC_RECORDS
+        if (arc or record.kind == "LINE" and record.id not in track_ids) and layer in active:
             (x0, y0), (x1, y1) = [_xy_in_mm(p) for p in _line_points(data)]
             tracks.append(TrackV2(id=record.id, net=_text(data.get("netName")), layer_id=layer,
                                   start_x_mm=x0, start_y_mm=y0, end_x_mm=x1, end_y_mm=y1,
                                   width_mm=mil_to_mm(data["width"]), locked=bool(data.get("locked")),
-                                  arc_angle_deg=data.get("angle") or 0))
+                                  arc_angle_deg=(data.get("angle") or 0) if arc else None, ownership="imported",
+                                  feature_role="routing_track",
+                                  mutation_policy="preserve" if data.get("locked") else "replaceable"))
     return tracks, vias
+
+
+def _snapshot(active, tracks, vias, geometry, native):
+    counts = Counter(t.layer_id for t in tracks)
+    nets = defaultdict(set)
+    for track in tracks:
+        if track.net:
+            nets[track.layer_id].add(track.net)
+    protected = {}
+    for item in (*tracks, *vias, *geometry):
+        if item.mutation_policy == "preserve":
+            ref = item.region_id if isinstance(item, GeometryRegion) else item.id
+            if ref in protected:
+                raise ValueError(f"Duplicate protected PCB identity {ref!r}")
+            protected[ref] = feature_fingerprint(item)
+    return SourceSnapshotV2(
+        source_layer_track_counts={layer: counts[layer] for layer in active},
+        source_layer_non_pour_nets={layer: sorted(nets[layer]) for layer in active},
+        preserved_feature_ids=sorted(protected), preserved_feature_fingerprints=protected,
+        native_rules=native.model_copy(deep=True),
+    )
+
+
+def infer_layer_operation_policies(layer_stack, snapshot=None, *, explicit_only=False):
+    """Keep drill permission independent from track permission on every copper layer."""
+    counts = snapshot.source_layer_track_counts if snapshot else {}
+    policies = []
+    for spec in layer_stack:
+        layer = spec.layer_id
+        route, cost, preferred, provenance = "allow", 1.0, [], "native_layer_type"
+        if spec.native_layer_type in {"INNER_PLANE", "PLANE"}:
+            route = "forbid"
+        elif spec.side == "INNER" and spec.native_layer_type == "SIGNAL" and spec.pour_nets and not explicit_only:
+            if any(counts.values()):
+                route = "allow" if counts.get(layer) else "forbid"
+                preferred = snapshot.source_layer_non_pour_nets.get(layer, [])
+                provenance = "source_pcb_evidence"
+            else:
+                route, cost, provenance = "prefer_avoid", 3.0, "inferred_reference_preferred"
+        policies.append(LayerOperationPolicyV2(
+            layer_id=layer, route_track=route, drill_through="allow", preferred_nets=preferred,
+            overflow_cost_multiplier=cost, provenance=provenance,
+        ))
+    return policies
 
 
 def load_board_v2(path: str | Path) -> BoardIRv2:
@@ -326,23 +504,50 @@ def load_board_v2(path: str | Path) -> BoardIRv2:
     legacy = load_board(path)
     stream = RecordStream.load(pcb_path)
     _, records = _pcb_records(stream)
-    _, outline_layers, copper = _layers(records)
-    physical_order = {layer: record.payload.get("zIndex") or layer
-                      for record in records if record.kind == "LAYER_PHYS" and (layer := _layer_id(record)) in copper}
+    layers, outline_layers, copper = _layers(records)
+    layer_types = {layer.layer_id: layer.layer_type.upper() for layer in layers}
+    physical_order = {_layer_id(r): r.payload["zIndex"] for r in records
+                      if r.kind == "LAYER_PHYS" and r.payload.get("zIndex") is not None}
+    for r in records:
+        if r.kind == "LAYER" and layer_types.get(layer := _layer_id(r)) == "INNER_PLANE":
+            if r.payload.get("use", not physical_order or layer in physical_order):
+                copper.add(layer)
     inner = sorted(copper - {1, 2}, key=lambda layer: (physical_order.get(layer, layer), layer))
     active = [layer for layer in [1, *inner, 2] if not copper or layer in copper]
-    major = str(next(stream.sections("PCB")).payload.get("editVersion", "")).partition(".")[0]
+    version = str(next(stream.sections("PCB")).payload.get("editVersion") or "")
+    major = version.partition(".")[0]
     legacy_cache = not major.isdigit() or int(major) < 4
     geometry = list(_board_regions(records, outline_layers, active, legacy_cache))
-    tracks, vias = _routes(records, legacy, active)
+    native = _native_rules(records, active, version)
+    tracks, vias = _routes(records, legacy, active, native.authorized_blind_spans)
+    snapshot = _snapshot(active, tracks, vias, geometry, native)
     plane_nets = defaultdict(set)
+    pour_nets = defaultdict(set)
     for record in records:
         data = record.payload
+        if record.kind == "POUR" and data.get("layerId") in active:
+            pour_nets[data["layerId"]].add(_text(data.get("netName")))
         if record.kind in {"POUR", "FILL", "LAYER"} and data.get("layerId") in inner and data.get("netName"):
             plane_nets[data["layerId"]].add(_text(data["netName"]))
+    stack = [LayerSpecV2(
+        layer_id=layer, z_index=physical_order.get(layer, idx), native_layer_type=layer_types.get(layer, "SIGNAL"),
+        side={1: "OUTER_TOP", 2: "OUTER_BOTTOM"}.get(layer, "INNER"), pour_nets=sorted(pour_nets[layer]),
+    ) for idx, layer in enumerate(active)]
+    defaults = {}
+    for quantity in ("diameter", "drill"):
+        default = BoardIRv2.model_fields[f"default_via_{quantity}_mm"].default
+        minimum, nominal, maximum = (getattr(native, f"via_{key}_{quantity}_mm").value
+                                     for key in ("min", "def", "max"))
+        if nominal and ((minimum is not None and default < minimum) or
+                        (maximum is not None and default > maximum)):
+            defaults[f"default_via_{quantity}_mm"] = nominal
     return BoardIRv2(
+        **defaults,
         project_name=legacy.project_name, project_path=legacy.project_path,
         geometry_regions=geometry, active_copper_layers=active,
+        native_rules=native, source_snapshot=snapshot, layer_stack=stack,
+        layer_operation_policies=infer_layer_operation_policies(stack, snapshot),
+        authorized_via_spans=[active, *native.authorized_blind_spans.values()],
         plane_layer_nets={layer: next(iter(nets)) for layer, nets in plane_nets.items() if len(nets) == 1},
         components=list(_board_components(stream, records, legacy)), tracks=tracks, vias=vias,
         nets=[net.model_dump() for net in legacy.nets], diff_pairs=[pair.model_dump() for pair in legacy.diff_pairs],
@@ -366,13 +571,13 @@ def _apply_routes(stream, index, records, board, routing, replace_unlocked, move
     changed_tracks, changed_vias, changed_arcs = [], [], []
     via_fields = []
     changed_ids = set()
-    spans = _via_rule_spans(records, board.active_copper_layers)
+    spans = board.native_rules.authorized_blind_spans
     for item in requested:
         existing = before.get(item.id)
-        if item == existing:
+        if existing is not None and item.model_copy(update={"mutation_policy": existing.mutation_policy}) == existing:
             continue
-        if existing is not None and existing.locked:
-            raise ValueError(f"Cannot change locked copper {item.id!r}")
+        if existing is not None and (existing.locked or existing.mutation_policy == "preserve"):
+            raise ValueError(f"Cannot change locked or protected copper {item.id!r}")
         changed_ids.add(item.id)
         if isinstance(item, TrackV2):
             if item.layer_id not in board.active_copper_layers:
@@ -382,15 +587,28 @@ def _apply_routes(stream, index, records, board, routing, replace_unlocked, move
             else:
                 changed_arcs.append(item)
         else:
+            if item.span_kind == "unknown_span" or item.approved_structure_id:
+                raise ValueError(f"Via {item.id!r} has no verified process representation")
             changed_vias.append(item.model_dump())
             extra = {"unusedInnerLayers": item.unused_inner_layers}
-            if item.layer_ids != (existing.layer_ids if existing is not None else []):
-                active = board.active_copper_layers
-                span = item.layer_ids or active
+            active = board.active_copper_layers
+            span = item.layer_ids or active
+            # An old client may modify layer_ids alone on a copied original. Honor
+            # that edit, but reject unrepresentable new drill/land combinations.
+            for field in ("physical_drill_span", "conductive_span"):
+                supplied = getattr(item, field)
+                if supplied and (existing is None or supplied != getattr(existing, field)):
+                    if supplied != span:
+                        raise ValueError(f"Via {item.id!r} has a conflicting {field}")
+            if item.layer_ids != (existing.layer_ids if existing is not None else []) or item.via_rule_name:
                 if not span or any(layer not in active for layer in span) or span != _layer_span(active, span[0], span[-1]):
                     raise ValueError(f"Via {item.id!r} requires a continuous active-layer span")
                 source = by_id[item.id].payload if existing is not None else {}
                 name = next((name for name, layers in spans.items() if layers == span), "")
+                if item.via_rule_name:
+                    if spans.get(item.via_rule_name) != span:
+                        raise ValueError(f"Via {item.id!r} has a mismatched blind/buried via rule")
+                    name = item.via_rule_name
                 if "layerIds" in source:
                     extra["layerIds"] = item.layer_ids
                 if "startLayerId" in source or "endLayerId" in source:
@@ -398,6 +616,11 @@ def _apply_routes(stream, index, records, board, routing, replace_unlocked, move
                 if span != active and not name and len(extra) == 1:
                     raise ValueError(f"Via {item.id!r} requires a matching blind/buried via rule")
                 extra["ruleName"] = name
+            for side in ("top", "bottom"):
+                field = f"{side}_solder_expansion_mm"
+                value = getattr(item, field)
+                if value != getattr(existing, field, None):
+                    extra[side + "SolderExpansion"] = None if value is None else mm_to_mil(value)
             via_fields.append((item.id, extra))
     apply_routing_to_epcb2(stream, RoutingResult(tracks=changed_tracks, vias=changed_vias, engine_name=routing.engine_name))
     ticket = max((r.header.get("ticket", 0) for r in stream.section_records(index)), default=0)
@@ -420,7 +643,8 @@ def _apply_routes(stream, index, records, board, routing, replace_unlocked, move
         edited = {r.id: r for r in stream.active_records(index) if r.kind == "VIA"}
         for ref, fields in via_fields:
             edited[ref].update_payload(**fields)
-    removed = {ref for ref, item in before.items() if replace_unlocked and ref not in ids and not item.locked}
+    removed = {ref for ref, item in before.items() if replace_unlocked and ref not in ids
+               and not item.locked and item.mutation_policy != "preserve"}
     remove_keys = {
         (r.kind, r.id) for r in records if r.kind in {"LINE", "VIA", *_ARC_RECORDS} and r.id in removed
     }
@@ -434,6 +658,7 @@ def _apply_routes(stream, index, records, board, routing, replace_unlocked, move
         stream.records[:] = [
             r for r in stream.records if r.doc_index != index or (r.kind, r.id) not in remove_keys
         ]
+    return bool(affected)
 
 
 def writeback_v2(pcb_path, placement: PlacementPlanV2, routing: RoutingResultV2, output_path, *,
@@ -461,23 +686,13 @@ def writeback_v2(pcb_path, placement: PlacementPlanV2, routing: RoutingResultV2,
             moved_components.update(comp.id + pad.pad_id for pad in comp.pads if pad.pad_id)
             moved_components.add(comp.id)
     apply_placement_to_epcb2(stream, PlacementPlan.model_validate(placement.model_dump()))
-    _apply_routes(stream, index, records, board, routing, replace_unlocked, moved_components)
-    if clear_unlocked_fills:
-        unlocked_pours = {r.id for r in records if r.kind == "POUR" and not r.payload.get("locked")}
-        unlocked_fills = {region.region_id for region in board.geometry_regions
-                          if region.kind == "copper_zone" and region.is_filled and not region.locked}
-        remove = set()
-        for record in records:
-            if record.kind == "POURED":
-                key = record.keyed_id
-                target = record.payload.get("targetId") or (str(key[1]) if len(key) > 1 else "")
-                if target in unlocked_pours:
-                    remove.add(id(record))
-            elif record.kind in {"FILL", "REGION", "TEARDROP"} and (
-                record.id in unlocked_fills or f"{record.id}:1" in unlocked_fills
-            ):
-                remove.add(id(record))
-        stream.records[:] = [record for record in stream.records if id(record) not in remove]
+    changed = _apply_routes(stream, index, records, board, routing, replace_unlocked, moved_components)
+    if clear_unlocked_fills or changed:
+        # A lock protects the pour boundary, never the validity of a computed island.
+        # Drop every revision so a superseded cache cannot become active again.
+        remove = {(r.kind, r.id) for r in records if r.kind == "POURED" or
+                  (clear_unlocked_fills and r.kind == "TEARDROP" and not r.payload.get("locked"))}
+        stream.records[:] = [r for r in stream.records if r.doc_index != index or (r.kind, r.id) not in remove]
     written = RecordStream.parse(stream.to_bytes().decode("utf-8"))
     _, actual = _pcb_records(written)
     if _pin_map(written, actual) != baseline:

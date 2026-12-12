@@ -11,6 +11,176 @@ use std::collections::HashMap;
 // After subtracting this tolerance we must still reject physical contact.
 const EPS: f64 = 1e-8;
 
+use crate::geometry::{segment_distance, DrillShape};
+use crate::protocol::{via_land, LayerOperationPolicy, Permission, ResolvedRule, Vip};
+
+/// Bind string-keyed class and policy selectors once before a search.
+#[derive(Clone, Copy)]
+pub struct Net<'a> {
+    name: &'a str,
+    clearance: f64,
+    selector: usize,
+}
+#[derive(Clone)]
+struct DrillItem {
+    shape: DrillShape,
+    physical_drill_span: Vec<i64>,
+    net: String,
+    plated: bool,
+    approved_structure_id: String,
+    obj_id: String,
+}
+impl RTreeObject for DrillItem {
+    type Envelope = AABB<[f64; 2]>;
+    fn envelope(&self) -> Self::Envelope {
+        envelope(self.shape.bounds())
+    }
+}
+
+#[derive(Default, Clone)]
+struct DrillIndex(RTree<DrillItem>);
+enum Probe<'a> {
+    Trace(i64),
+    Through { land: f64, structure: &'a str },
+}
+impl DrillIndex {
+    /// Return the incumbent identity to allow an independent diagnostic query.
+    fn conflict(
+        &self,
+        net: &str,
+        a: Pt,
+        b: Pt,
+        r: f64,
+        probe: Probe,
+        rules: &ResolvedRule,
+    ) -> Option<&str> {
+        let reach = match probe {
+            Probe::Trace(_) => r + rules.hole_copper,
+            Probe::Through { land, .. } => {
+                (land + rules.hole_copper).max(r + rules.same.max(rules.diff).max(rules.plated))
+            }
+        };
+        let area = envelope(Bounds::around(a, b, reach));
+        self.0
+            .locate_in_envelope_intersecting(&area)
+            .find_map(|hole| {
+                let same = !net.is_empty() && hole.net == net;
+                let threshold = match probe {
+                    Probe::Trace(layer) => {
+                        if !hole.physical_drill_span.contains(&layer) || (same && hole.plated) {
+                            return None;
+                        }
+                        r + rules.hole_copper
+                    }
+                    Probe::Through { land, structure } => {
+                        // Generated through drills intersect every existing machining span.
+                        if same
+                            && !structure.is_empty()
+                            && structure == hole.approved_structure_id
+                            && rules.approved.contains(&hole.approved_structure_id)
+                        {
+                            return None;
+                        }
+                        let mut gap = if same { rules.same } else { rules.diff };
+                        if hole.plated {
+                            gap = gap.max(rules.plated);
+                        }
+                        if same && hole.plated {
+                            r + gap
+                        } else {
+                            (r + gap).max(land + rules.hole_copper)
+                        }
+                    }
+                };
+                hole.shape
+                    .violates(a, b, threshold)
+                    .then_some(hole.obj_id.as_str())
+            })
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Smd {
+    authorized: Option<bool>,
+    expansion: Option<f64>,
+}
+
+#[derive(PartialEq, Debug)]
+enum Relation {
+    Outside,
+    Intersect,
+    Inside,
+}
+#[derive(PartialEq, Debug)]
+enum Mask {
+    Unknown,
+    Sufficient,
+    Insufficient,
+}
+#[derive(Debug)]
+struct ViaPadInteraction {
+    copper_relation: Relation,
+    drill_relation: Relation,
+    mask_relation: Mask,
+    authorization: bool,
+}
+impl ViaPadInteraction {
+    fn permitted(&self) -> bool {
+        match (
+            &self.drill_relation,
+            &self.copper_relation,
+            &self.mask_relation,
+        ) {
+            (Relation::Inside | Relation::Intersect, _, _) => self.authorization,
+            (_, _, Mask::Insufficient) => false,
+            // Unknown mask semantics are left for independent audit, not certified.
+            _ => true,
+        }
+    }
+}
+impl Copper {
+    fn interaction(
+        &self,
+        p: Pt,
+        r: f64,
+        d: f64,
+        mask: Option<f64>,
+        rules: &ResolvedRule,
+        smd: Smd,
+    ) -> ViaPadInteraction {
+        let gap = match &self.shape {
+            Shape::Segment(a, b) => segment_distance(*a, *b, p, p),
+            Shape::Area(poly) => poly.signed_distance(p),
+        } - self.radius;
+        let relation = |radius| {
+            if gap + radius <= 0. {
+                Relation::Inside
+            } else if gap <= radius {
+                Relation::Intersect
+            } else {
+                Relation::Outside
+            }
+        };
+        let mask_relation = match (smd.expansion, mask) {
+            (Some(a), Some(b)) if rules.mask_bridge > 0. => {
+                if r + b > 0. && gap - r - a - b + EPS < rules.mask_bridge {
+                    Mask::Insufficient
+                } else {
+                    Mask::Sufficient
+                }
+            }
+            _ => Mask::Unknown,
+        };
+        ViaPadInteraction {
+            copper_relation: relation(r),
+            drill_relation: relation(d),
+            mask_relation,
+            authorization: rules.vip != Vip::Forbidden
+                && smd.authorized.unwrap_or(rules.vip == Vip::Allow),
+        }
+    }
+}
+
 #[derive(Clone)]
 struct Copper {
     envelope: AABB<[f64; 2]>,
@@ -19,6 +189,7 @@ struct Copper {
     net: String,
     clearance: f64,
     zone: Option<usize>,
+    smd: Option<Smd>,
 }
 
 impl RTreeObject for Copper {
@@ -35,14 +206,91 @@ fn envelope(Bounds((x, y), (u, v)): Bounds) -> AABB<[f64; 2]> {
 #[derive(Clone, Default)]
 struct Layer {
     copper: RTree<Copper>,
+    policies: Vec<LayerOperationPolicy>,
+    legacy_plane: Option<String>,
+    mask: Option<f64>,
     keepins: Vec<Polygon>,
     track_exclusions: Vec<Polygon>,
     via_exclusions: Vec<Polygon>,
 }
 
 impl Layer {
-    fn clear(&self, net: &str, a: Pt, b: Pt, r: f64, own: f64, via: bool) -> bool {
-        let exclusions = if via {
+    fn permission(
+        &self,
+        net: Net,
+        a: Pt,
+        b: Pt,
+        r: f64,
+        op: fn(&LayerOperationPolicy) -> Permission,
+    ) -> Permission {
+        let sweep = Bounds::around(a, b, r);
+        if self.policies.is_empty() {
+            return Permission::Allow;
+        }
+        let mut cost = 1.0_f64;
+        for rule in self
+            .policies
+            .iter()
+            .rev()
+            .filter(|rule| rule.matches(net.selector))
+        {
+            let gate = op(rule);
+            let full = rule.area.is_none_or(|rect| rect.covers(sweep));
+            if !full {
+                let region = rule.area.unwrap();
+                if !region.intersects(sweep) {
+                    continue;
+                }
+                let Bounds((x, y), (u, v)) = region;
+                let corners = [(x, y), (u, y), (u, v), (x, v), (x, y)];
+                if !region.covers(Bounds(a, a))
+                    && !corners
+                        .windows(2)
+                        .any(|e| segment_sq(a, b, e[0], e[1]) <= r * r)
+                {
+                    continue;
+                }
+            }
+            if !gate.permits() {
+                return gate;
+            }
+            if let Permission::Avoid(scale) = gate {
+                cost = cost.max(scale);
+            }
+            // Local allow cannot authorize the part of a sweep outside its region.
+            if full {
+                break;
+            }
+        }
+        if cost > 1. {
+            Permission::Avoid(cost)
+        } else {
+            Permission::Allow
+        }
+    }
+    fn clear(
+        &self,
+        net: Net,
+        a: Pt,
+        b: Pt,
+        r: f64,
+        via: Option<(f64, Option<f64>, &ResolvedRule)>,
+    ) -> bool {
+        let allowed = if let Some((drill, _, _)) = via {
+            self.permission(net, a, b, r, |op| op.land).permits()
+                && self.permission(net, a, b, drill, |op| op.drill).permits()
+        } else {
+            self.permission(net, a, b, r, |op| op.track).permits()
+                && self
+                    .legacy_plane
+                    .as_ref()
+                    .is_none_or(|name| name == net.name)
+        };
+        if !allowed {
+            return false;
+        }
+        let own = net.clearance;
+        let exclusions = if via.is_some() {
             &self.via_exclusions
         } else {
             &self.track_exclusions
@@ -54,14 +302,33 @@ impl Layer {
         }
         // Indexed AABBs include the incumbent's clearance. The query includes
         // our own. The exact distance check uses their maximum, never their sum.
-        let area = envelope(Bounds::around(a, b, r + own + EPS));
+        let drill_reach = via.map_or(0., |(d, _, rules)| d + rules.hole_copper);
+        let mask_reach = via.map_or(0., |(_, m, rules)| {
+            r + m.unwrap_or_default() + rules.mask_bridge
+        });
+        let area = envelope(Bounds::around(
+            a,
+            b,
+            (r + own).max(drill_reach).max(mask_reach) + EPS,
+        ));
         self.copper
             .locate_in_envelope_intersecting(&area)
             .all(|item| {
-                if item.net == net {
+                if let (Some((d, mask, rules)), Some(smd)) = (via, item.smd) {
+                    if !item.interaction(a, r, d, mask, rules, smd).permitted() {
+                        return false;
+                    }
+                }
+                let same = item.net == net.name && !net.name.is_empty();
+                if same && self.permission(net, a, b, r, |op| op.attach).permits() {
                     return true;
                 }
-                let threshold = r + item.radius + (own.max(item.clearance) - EPS).max(EPS);
+                let threshold = item.radius
+                    + if same {
+                        r + EPS
+                    } else {
+                        (r + (own.max(item.clearance) - EPS).max(EPS)).max(drill_reach - EPS)
+                    };
                 match &item.shape {
                     Shape::Segment(c, d) => segment_sq(a, b, *c, *d) > threshold * threshold,
                     Shape::Area(poly) => !poly.touches(a, b, threshold),
@@ -77,6 +344,10 @@ pub struct World {
     outlines: Vec<Polygon>,
     cutouts: Vec<Polygon>,
     classes: HashMap<String, f64>,
+    selectors: HashMap<String, usize>,
+    drills: DrillIndex,
+    rules: ResolvedRule,
+    pub legacy_planes: bool,
     default_clearance: f64,
 }
 
@@ -84,6 +355,9 @@ impl World {
     /// Build static board geometry. The routing session adds its selected
     /// locked and frozen tracks/vias before making the first search.
     pub fn new(request: &Value) -> Self {
+        Self::with_fills(request, true)
+    }
+    pub(crate) fn with_fills(request: &Value, keep_derived: bool) -> Self {
         let board = &request["board"];
         let mut classes = HashMap::new();
         for class in list(&request["contract"]["net_classes"]) {
@@ -104,12 +378,72 @@ impl World {
             outlines: vec![],
             cutouts: vec![],
             classes,
+            selectors: HashMap::new(),
+            drills: DrillIndex::default(),
+            rules: ResolvedRule::new(request, &active),
+            legacy_planes: list(&board["layer_operation_policies"]).is_empty()
+                && list(&request["contract"]["layer_policies"]).is_empty(),
             default_clearance: board["default_clearance_mm"].as_f64().unwrap_or(0.15),
         };
+        for (id, layer) in &mut world.layers {
+            let spec = list(&board["layer_stack"])
+                .iter()
+                .find(|v| v["layer_id"] == *id);
+            layer.mask = match spec.map(|v| label(&v["side"])) {
+                Some("OUTER_TOP") => world.rules.mask[0],
+                Some("OUTER_BOTTOM") => world.rules.mask[1],
+                None if *id == 1 => world.rules.mask[0],
+                None if *id == 2 => world.rules.mask[1],
+                _ => None,
+            };
+            if world.legacy_planes {
+                layer.legacy_plane = board["plane_layer_nets"][id.to_string()]
+                    .as_str()
+                    .map(str::to_owned);
+            }
+            for op in list(&board["layer_operation_policies"])
+                .iter()
+                .chain(list(&request["contract"]["layer_policies"]))
+            {
+                if op["layer_id"] == *id {
+                    layer
+                        .policies
+                        .push(LayerOperationPolicy::compile(op, &mut world.selectors));
+                }
+            }
+        }
         for pad in transform_pads(request, false) {
-            world.insert(&pad.net, &pad.layers, pad.shape, pad.radius, None);
+            if let Some(shape) = pad.drill {
+                world.drills.0.insert(DrillItem {
+                    shape,
+                    physical_drill_span: active.clone(),
+                    net: pad.net.clone(),
+                    plated: pad.plated,
+                    approved_structure_id: String::new(),
+                    obj_id: format!("{}:{}", pad.comp, pad.id),
+                });
+            }
+            world.insert(
+                &pad.net,
+                &pad.layers,
+                pad.shape,
+                pad.radius,
+                None,
+                pad.smd.then_some(Smd {
+                    authorized: pad.via_in_pad,
+                    expansion: pad.mask,
+                }),
+            );
         }
         for (id, region) in list(&board["geometry_regions"]).iter().enumerate() {
+            if !keep_derived
+                && matches!(
+                    label(&region["feature_role"]),
+                    "derived_fill" | "derived_teardrop"
+                )
+            {
+                continue;
+            }
             let shape = Polygon::region(region);
             let mut layers = ids(&region["layer_ids"]);
             if layers.is_empty() || layers.contains(&12) {
@@ -118,13 +452,22 @@ impl World {
             match label(&region["kind"]) {
                 "board_outline" => world.outlines.push(shape),
                 "cutout" => world.cutouts.push(shape),
-                "copper_zone" if region["is_filled"] != false => world.insert(
-                    label(&region["net"]),
-                    &layers,
-                    Shape::Area(shape),
-                    0.0,
-                    Some(id),
-                ),
+                "copper_zone"
+                    if region["is_filled"] != false
+                        && region["feature_role"] != "pour_intent"
+                        && !matches!(label(&region["fill_validity"]), "stale" | "missing")
+                        && (region["feature_role"] != "derived_fill"
+                            || matches!(label(&region["fill_validity"]), "valid" | "rebuilt")) =>
+                {
+                    world.insert(
+                        label(&region["net"]),
+                        &layers,
+                        Shape::Area(shape),
+                        0.0,
+                        Some(id),
+                        None,
+                    )
+                }
                 "keepout" | "route_keepin" => {
                     let flags = list(&region["prohibit_types"]);
                     let prohibits = |kind: &str| {
@@ -169,21 +512,28 @@ impl World {
             .unwrap_or(self.default_clearance)
     }
 
-    pub fn zone(&self, net: &str, layer: i64, p: Pt) -> Option<usize> {
-        let (_, layer) = self.layers.iter().find(|(l, _)| *l == layer)?;
-        let area = AABB::from_point([p.0, p.1]);
-        layer
+    /// All filled regions intersecting a swept segment, including mid-span hits.
+    pub fn zones(&self, net: &str, layer: i64, a: Pt, b: Pt, radius: f64) -> Vec<usize> {
+        let Some((_, layer)) = self.layers.iter().find(|(l, _)| *l == layer) else {
+            return vec![];
+        };
+        let area = envelope(Bounds::around(a, b, radius));
+        let mut ids: Vec<_> = layer
             .copper
             .locate_in_envelope_intersecting(&area)
-            .find_map(|item| {
-                let id = item.zone?;
-                match &item.shape {
-                    Shape::Area(poly) if item.net == net && poly.contains(p) => Some(id),
-                    _ => None,
-                }
+            .filter_map(|item| match &item.shape {
+                Shape::Area(poly) if item.net == net && poly.touches(a, b, radius) => item.zone,
+                _ => None,
             })
+            .collect();
+        ids.sort_unstable();
+        ids
     }
 
+    /// Point lookup for legacy search heuristics. Connectivity uses full geometry.
+    pub fn zone(&self, net: &str, layer: i64, p: Pt) -> Option<usize> {
+        self.zones(net, layer, p, p, 0.).into_iter().next()
+    }
     fn insert(
         &mut self,
         net: &str,
@@ -191,11 +541,13 @@ impl World {
         shape: Shape,
         radius: f64,
         zone: Option<usize>,
+        smd: Option<Smd>,
     ) {
         let clearance = self.clearance(net);
+        let margin = clearance.max(smd.and_then(|pad| pad.expansion).unwrap_or_default());
         let bounds = match &shape {
-            Shape::Segment(a, b) => Bounds::around(*a, *b, radius + clearance),
-            Shape::Area(poly) => Bounds::around(poly.bounds.0, poly.bounds.1, radius + clearance),
+            Shape::Segment(a, b) => Bounds::around(*a, *b, radius + margin),
+            Shape::Area(poly) => Bounds::around(poly.bounds.0, poly.bounds.1, radius + margin),
         };
         let item = Copper {
             envelope: envelope(bounds),
@@ -204,6 +556,7 @@ impl World {
             net: net.into(),
             clearance,
             zone,
+            smd,
         };
         for (id, layer) in &mut self.layers {
             if layers.contains(id) {
@@ -219,22 +572,43 @@ impl World {
                 Shape::Segment(edge[0], edge[1]),
                 num(&t["width_mm"]) * 0.5,
                 None,
+                None,
             );
         }
     }
     pub fn add_via(&mut self, v: &Value) {
         let p = (num(&v["x_mm"]), num(&v["y_mm"]));
-        let mut layers = ids(&v["layer_ids"]);
-        if layers.is_empty() {
-            layers = self.layers.iter().map(|(n, _)| *n).collect();
+        let unknown = v["span_kind"] == "unknown_span";
+        let layers: Vec<_> = self
+            .layers
+            .iter()
+            .map(|(n, _)| *n)
+            .filter(|&l| unknown || via_land(v, l))
+            .collect();
+        let mut span = ids(&v["physical_drill_span"]);
+        if span.is_empty() {
+            span = ids(&v["layer_ids"]);
         }
-        let unused = ids(&v["unused_inner_layers"]);
-        layers.retain(|l| !unused.contains(l));
+        if unknown || span.is_empty() || span.contains(&12) {
+            span = self.layers.iter().map(|(n, _)| *n).collect();
+        }
+        let r = num(&v["drill_mm"]) * 0.5;
+        if r > 0. {
+            self.drills.0.insert(DrillItem {
+                shape: DrillShape::Circle(p, r),
+                physical_drill_span: span,
+                net: label(&v["net"]).to_owned(),
+                plated: v["plated"] != false && v["feature_role"] != "mounting_hole",
+                approved_structure_id: label(&v["approved_structure_id"]).to_owned(),
+                obj_id: label(&v["id"]).to_owned(),
+            })
+        }
         self.insert(
-            label(&v["net"]),
+            if unknown { "" } else { label(&v["net"]) },
             &layers,
             Shape::Segment(p, p),
             num(&v["diameter_mm"]) * 0.5,
+            None,
             None,
         );
     }
@@ -246,24 +620,118 @@ impl World {
             && (self.outlines.is_empty() || self.outlines.iter().any(|poly| poly.covers(a, b, r)))
             && !self.cutouts.iter().any(|poly| poly.touches(a, b, r + EPS))
     }
+    pub fn bind<'a>(&self, net: &'a str) -> Net<'a> {
+        Net {
+            name: net,
+            selector: self.selectors.get(net).copied().unwrap_or(0),
+            clearance: self.clearance(net),
+        }
+    }
+
+    pub fn route_layer(&self, name: &str, id: i64) -> bool {
+        let net = self.bind(name);
+        self.layers
+            .iter()
+            .find(|(l, _)| *l == id)
+            .is_some_and(|(_, layer)| {
+                if let Some(plane) = &layer.legacy_plane {
+                    return plane == name;
+                }
+                layer
+                    .policies
+                    .iter()
+                    .rev()
+                    .find(|op| op.matches(net.selector))
+                    .is_none_or(|op| op.area.is_some() || op.track.permits())
+            })
+    }
+
+    pub fn cost(&self, net: Net, id: i64, a: Pt, b: Pt, width: f64) -> f64 {
+        match self
+            .layers
+            .iter()
+            .find(|(l, _)| *l == id)
+            .map(|(_, layer)| layer.permission(net, a, b, width * 0.5, |op| op.track))
+        {
+            Some(Permission::Avoid(mult)) => mult,
+            _ => 1.,
+        }
+    }
+
+    #[cfg(test)]
     pub fn track(&self, net: &str, l: i64, a: Pt, b: Pt, width: f64) -> bool {
+        self.validate_track(self.bind(net), l, a, b, width)
+    }
+    pub fn validate_track(&self, net: Net, l: i64, a: Pt, b: Pt, width: f64) -> bool {
         let r = width * 0.5;
-        self.in_board(a, b, r)
+        self.in_board(a, b, r + self.rules.copper_edge)
             && self
                 .layers
                 .iter()
                 .find(|(id, _)| *id == l)
-                .is_some_and(|(_, layer)| layer.clear(net, a, b, r, self.clearance(net), false))
+                .is_some_and(|(_, layer)| layer.clear(net, a, b, r, None))
+            && self
+                .drills
+                .conflict(net.name, a, b, r, Probe::Trace(l), &self.rules)
+                .is_none()
     }
-    pub fn via(&self, net: &str, p: Pt, diameter: f64) -> bool {
-        let r = diameter * 0.5;
-        let clearance = self.clearance(net);
-        self.in_board(p, p, r)
+    /// Existing tests exercise a normal through via. Production callers always
+    /// pass the actual drill (including paired lanes and net-class overrides).
+    #[cfg(test)]
+    fn via(&self, net: &str, p: Pt, diameter: f64) -> bool {
+        self.validate_via(self.bind(net), p, diameter, 0.3)
+    }
+    pub fn validate_via(&self, net: Net, p: Pt, diameter: f64, drill: f64) -> bool {
+        let (r, d) = (diameter * 0.5, drill * 0.5);
+        let rules = &self.rules;
+        rules.expressible(diameter, drill)
+            && self.in_board(p, p, (r + rules.copper_edge).max(d + rules.drill_edge))
+            && self
+                .drills
+                .conflict(
+                    net.name,
+                    p,
+                    p,
+                    d,
+                    Probe::Through {
+                        land: r,
+                        structure: "",
+                    },
+                    rules,
+                )
+                .is_none()
             && !self.layers.is_empty()
             && self
                 .layers
                 .iter()
-                .all(|(_, layer)| layer.clear(net, p, p, r, clearance, true))
+                .all(|(_, layer)| layer.clear(net, p, p, r, Some((d, layer.mask, rules))))
+    }
+
+    pub fn hole_copper(&self) -> f64 {
+        self.rules.hole_copper
+    }
+
+    /// Self-interaction check for a proposed path, before any part is committed.
+    pub fn separated(&self, a: Pt, b: Pt, drill: f64, same: bool) -> bool {
+        let gap = if same {
+            self.rules.same
+        } else {
+            self.rules.diff
+        };
+        segment_distance(a, a, b, b) + 1e-12 >= drill + gap.max(self.rules.plated)
+    }
+
+    pub fn generated(&self, item: &mut Value, via: bool) {
+        item["ownership"] = "router_generated".into();
+        item["mutation_policy"] = "replaceable".into();
+        item["feature_role"] = if via { "routing_via" } else { "routing_track" }.into();
+        if via {
+            let span: Vec<_> = self.layers.iter().map(|(id, _)| *id).collect();
+            item["physical_drill_span"] = serde_json::json!(span);
+            item["conductive_span"] = serde_json::json!(span);
+            item["top_solder_expansion_mm"] = self.rules.mask[0].into();
+            item["bottom_solder_expansion_mm"] = self.rules.mask[1].into();
+        }
     }
 }
 
@@ -345,5 +813,154 @@ mod tests {
         assert!(!world.track("n", 2, (9.2, 7.8), (9.5, 7.8), 0.2));
         assert!(world.track("n", 2, (8., 8.4), (8., 9.), 0.2));
         assert!(!world.via("n", (9.4, 7.8), 0.6));
+    }
+
+    #[test]
+    fn f01_f02_same_net_drill_rules_and_qualified_stacks() {
+        let mut w = World::new(&json!({"resolved_rules":{"same_net_drill_clearance_mm":0.1,
+            "approved_via_structures":["stack"]}}));
+        w.add_via(&json!({"id":"base","net":"power","drill_mm":0.3,"diameter_mm":0.6,"approved_structure_id":"stack"}));
+        assert!(w.via("power", (0.4, 0.), 0.6));
+        assert!(!w.via("power", (0.39, 0.), 0.6));
+        w.rules.same = 0.;
+        assert!(w.via("power", (0.39, 0.), 0.6));
+        assert!(!w.via("power", (0.29, 0.), 0.6));
+        let probe = |structure| {
+            w.drills.conflict(
+                "power",
+                (0., 0.),
+                (0., 0.),
+                0.15,
+                Probe::Through {
+                    land: 0.3,
+                    structure,
+                },
+                &w.rules,
+            )
+        };
+        assert_eq!(probe("stack"), None);
+        assert_eq!(probe("other"), Some("base"));
+        assert!(!w.via("power", (0., 0.), 0.6));
+    }
+
+    #[test]
+    fn f03_f20_annulus_overlap_vs_mask_and_drill() {
+        let mut req = json!({"board":{"components":[{"pads":[{"net":"n","width_mm":1,"height_mm":1,
+            "solder_mask_expansion_mm":0.02}]}]},"resolved_rules":{"min_solder_mask_bridge_mm":0.1}});
+        let w = World::new(&req);
+        assert!(w.via("n", (0.7, 0.), 0.6));
+        assert!(!w.via("n", (0.6, 0.), 0.6));
+        assert!(!w.via("n", (0., 0.), 0.6));
+        req["resolved_rules"]["top_solder_expansion_mm"] = json!(0.);
+        assert!(!World::new(&req).via("n", (0.7, 0.), 0.6));
+        req["board"]["components"][0]["pads"][0]["allow_via_in_pad"] = json!(true);
+        assert!(World::new(&req).via("n", (0., 0.), 0.6));
+        req["resolved_rules"]["via_in_pad_policy"] = json!("allow");
+        req["board"]["components"][0]["pads"][0]["allow_via_in_pad"] = json!(false);
+        assert!(!World::new(&req).via("n", (0., 0.), 0.6));
+        req["board"]["components"][0]["pads"][0]["allow_via_in_pad"] = json!(true);
+        req["resolved_rules"]["via_in_pad_policy"] = json!("forbid");
+        assert!(!World::new(&req).via("n", (0., 0.), 0.6));
+    }
+
+    #[test]
+    fn f04_slot_end_caps_survive_mirror_and_rotation() {
+        // Four native profiles in mil. Omit the middle land to isolate the bore.
+        let mil = 0.0254;
+        for (length, dx, dy) in [
+            (55.118, 0.001, -0.003),
+            (55.118, -0.003, -0.003),
+            (66.929, -0.003, -0.006),
+            (66.929, 0.001, -0.006),
+        ] {
+            for bottom in [false, true] {
+                let side = if bottom { "BOTTOM" } else { "TOP" };
+                let req = json!({"board":{"active_copper_layers":[1,7,2],"components":[{"id":"socket",
+                    "pads":[{"net":"shell","shape":"OVAL","width_mm":1,"height_mm":2,"unused_inner_layers":[7],
+                    "hole_shape":"SLOT","hole_width_mm":length*mil,"hole_height_mm":23.622*mil,
+                    "hole_offset_x_mm":dx*mil,"hole_offset_y_mm":dy*mil,"hole_angle_deg":90}]}]},
+                    "placement":{"poses":[{"comp_id":"socket","layer":side,"angle_deg":90}]}});
+                let w = World::new(&req);
+                let DrillShape::Slot(a, b, r) = w.drills.0.iter().next().unwrap().shape else {
+                    panic!("missing slot")
+                };
+                let center = (-dx * mil, if bottom { dy * mil } else { -dy * mil });
+                assert!(((a.0 + b.0) * 0.5 - center.0).abs() < 1e-12);
+                assert!((a.1 - center.1).abs() < 1e-12 && (b.1 - center.1).abs() < 1e-12);
+                assert!((a.0 - b.0 + 2. * r - length * mil).abs() < 1e-12);
+                for sign in [-1., 1.] {
+                    let x = center.0 + sign * (length * mil * 0.5 - 0.03);
+                    assert!(!w.track("trace", 7, (x, -1.), (x, 1.), 0.04));
+                    assert!(!w.via("shell", (x, 0.), 0.6));
+                    assert!(w.track("trace", 7, (-1., x), (1., x), 0.04));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn f05_operation_scopes_and_writeback_spans() {
+        let mut req = json!({"board":{"active_copper_layers":[1,8,2],
+            "layer_operation_policies":[{"layer_id":8,"route_track":"forbid"},
+            {"layer_id":2,"route_track":"prefer_avoid","overflow_cost_multiplier":3}]},
+            "contract":{"layer_policies":[{"layer_id":1,"net_filter":["x"],
+                "region_bbox":{"min_x_mm":1,"max_x_mm":3,"min_y_mm":1,"max_y_mm":3},
+                "drill_through":"forbid","route_track":"forbid"}]}});
+        let w = World::new(&req);
+        assert!(!w.route_layer("n", 8));
+        assert!(w.via("n", (2., 2.), 0.6));
+        assert!(!w.via("x", (2., 2.), 0.6));
+        assert!(!w.track("x", 1, (0., 2.), (4., 2.), 0.2));
+        assert!(w.track("x", 1, (0., 4.), (4., 4.), 0.2));
+        assert_eq!(w.cost(w.bind("x"), 2, (0., 0.), (2., 2.), 0.2), 3.);
+        req["board"]["authorized_via_spans"] = json!([[1, 8]]);
+        assert!(!World::new(&req).via("n", (2., 2.), 0.6));
+    }
+
+    #[test]
+    fn f06_only_real_copper_conducts() {
+        for (role, state, conducts) in [
+            ("pour_intent", "valid", false),
+            ("derived_fill", "stale", false),
+            ("fixed_copper", "valid", true),
+            ("derived_fill", "rebuilt", true),
+        ] {
+            let w = World::new(
+                &json!({"board":{"geometry_regions":[{"kind":"copper_zone","net":"p","locked":true,
+                "is_filled":true,"feature_role":role,"fill_validity":state,"outer_ring_mm":[[0,0],[3,0],[3,3],[0,3]]}]}}),
+            );
+            assert_eq!(w.zone("p", 1, (1., 1.)).is_some(), conducts);
+        }
+    }
+
+    #[test]
+    fn preserved_objects_survive_previous_routing_and_report_timings() {
+        let via = json!({"net":"","id":"mount","drill_mm":2.4,"diameter_mm":2.4,"mutation_policy":"preserve"});
+        let track = json!({"net":"n","id":"fixed","layer_id":1,"mutation_policy":"preserve","width_mm":0.2,"end_x_mm":2});
+        let req = json!({"board":{"vias":[via],"tracks":[track]},"contract":{},"placement":{},"previous_routing":{}});
+        let out = crate::route(serde_json::from_value(req).unwrap()).unwrap();
+        assert_eq!(out["result"]["vias"], json!([via]));
+        assert_eq!(out["result"]["tracks"], json!([track]));
+        for k in [
+            "rust_parse_ms",
+            "world_build_ms",
+            "routing_search_ms",
+            "connectivity_ms",
+        ] {
+            assert!(out["result"]["metrics"][k].as_f64().unwrap() >= 0.);
+        }
+    }
+
+    #[test]
+    fn unused_land_does_not_remove_drill_or_clearance() {
+        let mut w = World::new(&json!({"board":{"active_copper_layers":[1,8,2]},
+        "resolved_rules":{"hole_to_copper_clearance_mm":0.4,"min_annular_ring_mm":0.1,"via_min_drill_mm":0.2}}));
+        w.add_via(&json!({"id":"a","net":"a","diameter_mm":0.6,"drill_mm":0.3,"physical_drill_span":[1,8,2],"unused_inner_layers":[8]}));
+        assert!(!w.track("b", 8, (-1., 0.6), (1., 0.6), 0.2));
+        assert!(w.track("b", 8, (-1., 0.66), (1., 0.66), 0.2));
+        assert!(!w.via("a", (0., 0.), 0.6));
+        assert!(!w.validate_via(w.bind("b"), (2., 0.), 0.45, 0.3));
+        assert!(!w.validate_via(w.bind("b"), (2., 0.), 0.6, 0.19));
+        assert!(w.validate_via(w.bind("b"), (2., 0.), 0.6, 0.3));
     }
 }

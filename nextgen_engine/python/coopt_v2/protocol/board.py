@@ -2,10 +2,13 @@
 
 from typing import Literal
 
-from pydantic import AliasChoices, BaseModel, ConfigDict, Field, model_validator
+from pydantic import AliasChoices, Field, model_validator
 from shapely import affinity
 from shapely.geometry import LineString, Point, Polygon, box
 from shapely.geometry.polygon import orient
+
+from .base import BBox2D, Point2D, ProtocolModel
+from .rules import LayerSpecV2, LayerOperationPolicyV2, NativeRuleInventory, SourceSnapshotV2
 
 XY = tuple[float, float]
 Ring = list[XY]
@@ -13,31 +16,16 @@ Side = Literal["TOP", "BOTTOM"]
 RegionKind = Literal["board_outline", "cutout", "keepout", "copper_zone", "route_keepin"]
 
 
-class ProtocolModel(BaseModel):
-    model_config = ConfigDict(allow_inf_nan=False)
+class PhysicalFeature(ProtocolModel):
+    ownership: Literal["imported", "router_generated"] = "imported"
+    feature_role: str = ""
+    mutation_policy: Literal["preserve", "replaceable", "derived_rebuildable"] = "replaceable"
 
 
-class Point2D(ProtocolModel):
-    x_mm: float
-    y_mm: float
-
-
-class BBox2D(ProtocolModel):
-    min_x_mm: float
-    min_y_mm: float
-    max_x_mm: float
-    max_y_mm: float
-
-    @classmethod
-    def from_bounds(cls, bounds) -> "BBox2D":
-        return cls(**dict(zip(cls.model_fields, bounds, strict=True)))
-
-    @property
-    def bounds(self) -> tuple[float, float, float, float]:
-        return self.min_x_mm, self.min_y_mm, self.max_x_mm, self.max_y_mm
-
-
-class GeometryRegion(ProtocolModel):
+class GeometryRegion(PhysicalFeature):
+    fill_validity: Literal["valid", "stale", "missing", "rebuilt"] | None = None
+    input_geometry_digest: str = ""
+    pour_parent_id: str = ""
     region_id: str
     kind: RegionKind
     layer_ids: list[int] = Field(default_factory=list)
@@ -90,6 +78,37 @@ class PadV2(ProtocolModel):
     layer_ids: list[int] = Field(default_factory=list)
     unused_inner_layers: list[int] = Field(default_factory=list)
     custom_outline_mm: Ring = Field(default_factory=list)
+
+    hole_shape: Literal["NONE", "ROUND", "SLOT", "POLY"] = "NONE"
+    hole_width_mm: float = Field(default=0, ge=0)
+    hole_height_mm: float = Field(default=0, ge=0)
+    hole_angle_deg: float = 0
+    hole_offset_x_mm: float = 0
+    hole_offset_y_mm: float = 0
+    hole_outline_mm: Ring = Field(default_factory=list)
+    allow_via_in_pad: bool | None = None
+    solder_mask_expansion_mm: float | None = None
+
+    def _hole_pose(self, shape):
+        shape = affinity.translate(shape, self.hole_offset_x_mm, self.hole_offset_y_mm)
+        shape = affinity.rotate(shape, self.hole_angle_deg + self.angle_deg, origin=(0, 0))
+        return affinity.translate(shape, self.rel_x_mm, self.rel_y_mm)
+
+    def local_hole_core(self):
+        """Analytic centre line and radius, before component reflection and placement."""
+        if self.hole_shape == "POLY" and self.hole_outline_mm:
+            return self._hole_pose(Polygon(self.hole_outline_mm)), 0.0
+        w = self.hole_width_mm or self.hole_mm
+        h = self.hole_height_mm if self.hole_shape == "SLOT" else w
+        if not w or not h:
+            return Point(), 0.0
+        dx, dy = max(0, (w - h) / 2), max(0, (h - w) / 2)
+        axis = LineString([(-dx, -dy), (dx, dy)]) if dx or dy else Point(0, 0)
+        return self._hole_pose(axis), min(w, h) / 2
+
+    def local_hole(self):
+        axis, radius = self.local_hole_core()
+        return axis.buffer(radius, quad_segs=128) if radius else axis
 
     def local_copper(self):
         """Copper envelope in the component's unmirrored footprint frame."""
@@ -168,7 +187,8 @@ def _bounds_union(bounds):
     return min(x0), min(y0), max(x1), max(y1)
 
 
-class TrackV2(ProtocolModel):
+class TrackV2(PhysicalFeature):
+    feature_role: str = "routing_track"
     id: str
     net: str
     layer_id: int
@@ -181,7 +201,16 @@ class TrackV2(ProtocolModel):
     arc_angle_deg: float | None = Field(default=None, gt=-360, lt=360)
 
 
-class ViaV2(ProtocolModel):
+class ViaV2(PhysicalFeature):
+    feature_role: str = "routing_via"
+    span_kind: Literal["known_through", "known_span", "unknown_span"] = "known_through"
+    physical_drill_span: list[int] = Field(default_factory=list)
+    conductive_span: list[int] = Field(default_factory=list)
+    process_step: str = "mechanical_through"
+    approved_structure_id: str = ""
+    top_solder_expansion_mm: float | None = None
+    bottom_solder_expansion_mm: float | None = None
+    via_rule_name: str = ""
     id: str
     net: str
     x_mm: float
@@ -211,6 +240,11 @@ class DiffPairV2(ProtocolModel):
 
 
 class BoardIRv2(ProtocolModel):
+    layer_stack: list[LayerSpecV2] = Field(default_factory=list)
+    layer_operation_policies: list[LayerOperationPolicyV2] = Field(default_factory=list)
+    native_rules: NativeRuleInventory | None = None
+    source_snapshot: SourceSnapshotV2 | None = None
+    authorized_via_spans: list[list[int]] | None = None
     schema_version: Literal["2.0"] = "2.0"
     project_name: str = ""
     project_path: str = ""

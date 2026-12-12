@@ -7,6 +7,9 @@ from contextlib import nullcontext
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Literal
+from time import perf_counter
+
+from .rules import ResolvedRuleSet, resolve_effective_rules
 
 from pydantic import Field, ValidationError, field_validator
 
@@ -16,6 +19,8 @@ from .feedback import BendersCut, ChannelEdgeLoad, EvidenceLevel, Feedbackv2, Ro
 
 
 class EngineCapabilities(ProtocolModel):
+    semantic_capabilities: list[str] = Field(default_factory=list)
+    optimization_capabilities: list[str] = Field(default_factory=list)
     engine_name: str = Field(min_length=1)
     engine_version: str = Field(min_length=1)
     protocol_version: str = "2.0"
@@ -96,6 +101,10 @@ class RoutingRequestV2(ProtocolModel):
     time_budget_s: float | None = Field(default=None, gt=0)
 
 
+class _ResolvedRequest(RoutingRequestV2):
+    resolved_rules: ResolvedRuleSet
+
+
 class PlacementEngineV2(ABC):
     @abstractmethod
     def describe(self) -> EngineCapabilities:
@@ -135,6 +144,26 @@ def assert_capabilities_compatible(capabilities: EngineCapabilities, board: Boar
         "supports_4layer_plane_fanout": routing and board.copper_layer_count >= 4 and bool(board.plane_layer_nets),
     }
     missing = [flag for flag, needed in required.items() if needed and not getattr(capabilities, flag)]
+    if routing:
+        tokens = set()
+        if board.native_rules or contract.manufacturing or contract.named_fab_preset:
+            tokens.add("manufacturing_rules.v1")
+        if any(p.hole_shape in ("SLOT", "POLY") for c in board.components for p in c.pads):
+            tokens.add("drill_geometry.slot.v1")
+        if any(item.mutation_policy == "preserve" or item.locked
+               for group in (board.tracks, board.vias, board.geometry_regions) for item in group) or (
+            board.source_snapshot and board.source_snapshot.preserved_feature_ids
+        ):
+            tokens.add("preserved_features.v1")
+        if board.layer_operation_policies or contract.layer_policies:
+            tokens.add("layer_operation_policy.v1")
+        if tokens or board.authorized_via_spans is not None or any(v.span_kind != "known_through" for v in board.vias):
+            tokens.add("writeback_expressibility.v1")
+        # Optimization capabilities are informational and never gate interoperability.
+        tokens.add("certain_connectivity.v1")
+        metric = "trace_2d" if contract.length_metric == "trace_centerline_2d" else contract.length_metric
+        tokens.add(f"length_metric.{metric}.v1")
+        missing.extend(sorted(tokens.difference(capabilities.semantic_capabilities)))
     if missing:
         raise ValueError(f"{capabilities.engine_name} lacks required capabilities: {', '.join(missing)}")
 
@@ -147,6 +176,7 @@ class SubprocessEngineV2(PlacementEngineV2, RoutingEngineV2):
     def __init__(self, cmd: list[str | os.PathLike], timeout: float = 60.0):
         if not cmd or not cmd[0] or timeout <= 0:
             raise ValueError("An engine command and positive timeout are required")
+        self.last_metrics = {}
         self.cmd = [os.fspath(arg) for arg in cmd]
         self.timeout = timeout
         self._capabilities: EngineCapabilities | None = None
@@ -183,7 +213,17 @@ class SubprocessEngineV2(PlacementEngineV2, RoutingEngineV2):
     def _run(self, request: ProtocolModel, response_type):
         file_input = any("{input}" in arg for arg in self.cmd)
         file_output = any("{output}" in arg for arg in self.cmd)
+        self.last_metrics = {}
+        if isinstance(request, RoutingRequestV2):
+            start = perf_counter()
+            rules = resolve_effective_rules(request.board, request.contract)
+            self.last_metrics["rule_resolve_ms"] = (perf_counter() - start) * 1000
+            if rules.rule_conflicts:
+                raise ValueError(", ".join(rules.rule_conflicts))
+            request = _ResolvedRequest(**dict(request), resolved_rules=rules)
+        start = perf_counter()
         data = request.model_dump_json().encode("utf-8")
+        self.last_metrics.update(request_bytes=len(data), python_encode_ms=(perf_counter() - start) * 1000)
         directory = TemporaryDirectory(prefix="coopt-v2-engine-") if file_input or file_output else nullcontext()
         with directory as folder:
             if folder is None:
@@ -196,12 +236,20 @@ class SubprocessEngineV2(PlacementEngineV2, RoutingEngineV2):
 
     def _exchange(self, cmd, response_type, data=b"", output_path=None):
         try:
+            start = perf_counter()
             result = subprocess.run(cmd, input=data, capture_output=True, timeout=self.timeout,
                                     env={**os.environ, "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"})
             if result.returncode:
                 detail = (result.stderr or result.stdout).decode("utf-8", errors="replace").strip()[:1000]
                 raise SubprocessEngineError(f"{cmd[0]} exited with status {result.returncode}: {detail}")
             output = output_path.read_bytes() if output_path else result.stdout
-            return response_type.model_validate_json(output.decode("utf-8-sig"))
+            received = perf_counter()
+            response = response_type.model_validate_json(output.decode("utf-8-sig"))
+            if response_type is not EngineCapabilities:
+                self.last_metrics.update(response_bytes=len(output), spawn_transport_ms=(received - start) * 1000,
+                                         python_decode_ms=(perf_counter() - received) * 1000)
+                if isinstance(response, RoutingOutputV2):
+                    response.result.metrics.update(self.last_metrics)
+            return response
         except (OSError, UnicodeError, ValidationError, subprocess.TimeoutExpired) as exc:
             raise SubprocessEngineError(f"Could not read {response_type.__name__} from {cmd[0]}: {exc}") from exc

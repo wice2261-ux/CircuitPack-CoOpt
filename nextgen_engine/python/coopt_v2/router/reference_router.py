@@ -45,6 +45,8 @@ class ReferenceRoutingEngineV2(RoutingEngineV2):
     def describe(self):
         return EngineCapabilities(
             engine_name="reference-v2", engine_version="0.2.0", role="routing",
+            semantic_capabilities=["certain_connectivity.v1", "length_metric.trace_2d.v1",
+                                   "preserved_features.v1", "writeback_expressibility.v1"],
             supports_polygon_regions=True, supports_typed_endpoints=True,
             supports_coupled_diff_pair=True, supports_4layer_plane_fanout=True, supports_local_window=True,
             supports_witness_levels=["HEURISTIC_CONGESTION", "OBSERVED_GEOM_VIOLATION", "CAPACITY_CUT_PROOF"],
@@ -53,6 +55,10 @@ class ReferenceRoutingEngineV2(RoutingEngineV2):
     def route(self, request):
         board = request.board
         assert_capabilities_compatible(self.describe(), board, request.contract)
+        if board.authorized_via_spans is not None and board.active_copper_layers not in board.authorized_via_spans:
+            raise ValueError("Reference router requires authorized through vias")
+        if any(v.span_kind != "known_through" for v in board.vias):
+            raise ValueError("Reference router only supports known through vias")
         contract, _ = resolve_contract_v2(board, request.contract)
         contract = effective_contract(board, contract)
         request = request.model_copy(update={"contract": contract})
@@ -149,12 +155,16 @@ class _RouteSession:
             terminal = ((pad.center.x, pad.center.y), pad.layers)
             self.endpoint_refs[key] = terminal
             self.groups[pad.net].append({terminal})
-        fixed_tracks = {track.id: track for track in self.board.tracks if track.locked}
-        fixed_vias = {via.id: via for via in self.board.vias if via.locked}
+        def fixed(item):
+            return (item.locked or item.mutation_policy == "preserve" or
+                    self.contract.run_policy.routing_retention == "preserve_existing")
+
+        fixed_tracks = {track.id: track for track in self.board.tracks if fixed(track)}
+        fixed_vias = {via.id: via for via in self.board.vias if fixed(via)}
         keep_outside = window is not None
-        self.tracks = list(({track.id: track for track in previous.tracks if track.locked or track.net not in self.active_nets
+        self.tracks = list(({track.id: track for track in previous.tracks if fixed(track) or track.net not in self.active_nets
                              or keep_outside and not window.covers(path_shape(_track_points(track)))} | fixed_tracks).values())
-        self.vias = list(({via.id: via for via in previous.vias if via.locked or via.net not in self.active_nets
+        self.vias = list(({via.id: via for via in previous.vias if fixed(via) or via.net not in self.active_nets
                            or keep_outside and not window.covers(Point(via.x_mm, via.y_mm))} | fixed_vias).values())
         if window is not None:
             for track in self.tracks:
@@ -225,10 +235,10 @@ class _RouteSession:
             for a, b in pairwise(points):
                 if dist(a, b) < 1e-8:
                     continue
-                tracks.append(TrackV2(id=self._id("line", net, (layer, a, b)), net=net, layer_id=layer,
+                tracks.append(TrackV2(ownership='router_generated', id=self._id("line", net, (layer, a, b)), net=net, layer_id=layer,
                                       start_x_mm=a[0], start_y_mm=a[1], end_x_mm=b[0], end_y_mm=b[1],
                                       width_mm=width))
-        vias = [ViaV2(id=self._id("via", net, point), net=net, x_mm=point[0], y_mm=point[1],
+        vias = [ViaV2(ownership='router_generated', id=self._id("via", net, point), net=net, x_mm=point[0], y_mm=point[1],
                       diameter_mm=diameter, drill_mm=drill) for point in path.vias]
         self.tracks.extend(tracks)
         self.vias.extend(vias)
@@ -410,7 +420,7 @@ class _RouteSession:
         for _, _, points, _ in self.failures:
             region = box(*_around(points, 0.7).bounds)
             forced.update(track.net for track in self.tracks
-                          if not track.locked and track.net in self.active_nets and track.net not in self.pair_nets
+                          if not track.locked and track.mutation_policy != 'preserve' and track.net in self.active_nets and track.net not in self.pair_nets
                           and region.intersects(path_shape(_track_points(track))))
         for load in self.request.channel_loads:
             if load.overflow_mm > 0:
@@ -499,8 +509,11 @@ class _RouteSession:
                 **witnesses[-1].model_dump(), "demand_mm": load.demand_mm, "capacity_mm": load.capacity_mm,
                 "overflow_mm": load.overflow_mm,
             })
+        converged = report.lexicographic_key()[:2] == (0, 0)
         feedback = Feedbackv2(
-            iteration=self.request.iteration, converged=report.lexicographic_key()[:2] == (0, 0),
+            solve_status=("unverified" if converged else "budget_exhausted"
+                          if monotonic() >= self.search.deadline else "search_exhausted"),
+            iteration=self.request.iteration, converged=converged,
             routed_ratio=report.net_routed_ratio, unrouted_nets=report.unrouted_nets, witnesses=witnesses,
             channel_loads=self.request.channel_loads, relocation_quotes=self._quotes(witnesses),
             connected_endpoints=report.connected_endpoints, total_endpoints=report.total_endpoints,

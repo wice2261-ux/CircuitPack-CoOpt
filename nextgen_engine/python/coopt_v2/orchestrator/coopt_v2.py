@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING
 from shapely.ops import unary_union
 
 from .._geometry import courtyard_world, pose_digest
+from .._timing import accumulate, measure
 from ..eval import AuditReportV2, audit_board_v2
 from ..planner.channel_graph import build_channel_graph, price_channel_congestion
 from ..planner.placement import (
@@ -54,16 +55,16 @@ def accepts_trial(best: AuditReportV2, trial: AuditReportV2, *, allow_equal=Fals
         return False
     if not allow_equal and trial.lexicographic_key() == best.lexicographic_key():
         return False
-    for name in ("component_keepout_violations", "copper_keepout_violations", "copper_clearance_violations",
-                 "copper_out_of_board_violations", "locked_copper_violations", "fixed_comp_violations"):
-        if len(getattr(trial, name)) > len(getattr(best, name)):
-            return False
+    changes = trial.compare_defects(best)
+    if changes.new or changes.worsened:
+        return False
     for old, new in zip(best.decoupling_reports, trial.decoupling_reports, strict=True):
         if (old.geom_pass and not new.geom_pass) or (old.routed_pass and not new.routed_pass):
             return False
     for old, new in zip(best.diff_pair_reports, trial.diff_pair_reports, strict=True):
         if (old.via_pass and not new.via_pass or old.flow_chain_pass and not new.flow_chain_pass
-                or len(new.polarity_crossings) > len(old.polarity_crossings)):
+                or set(new.polarity_crossings) - set(old.polarity_crossings)
+                or any(bypass not in old.bypass_violations for bypass in new.bypass_violations)):
             return False
     return True
 
@@ -134,7 +135,9 @@ def route_and_audit(router, board, contract, placement, target_nets=None, target
     )
     if time_budget_s is not None:
         request.time_budget_s = max(0.001, time_budget_s - (monotonic() - started))
+    assert_capabilities_compatible(router.describe(), board, contract)
     output = router.route(request)
+    accumulate(output.result.metrics)
     audit = audit_board_v2(board, placement, output.result, contract, target_nets=target_nets,
                            target_endpoints=target_endpoints, rigid_edge_unlocks=unlocks)
     _refresh_feedback(output, audit)
@@ -264,7 +267,10 @@ class CounterfactualOrchestratorV2:
                     advisor.decisions[-1].applied = True
         for engine, role in ((self.placer, "placement"), (self.router, "routing")):
             capabilities = engine.describe()
-            assert_capabilities_compatible(capabilities, board, contract)
+            # Frozen-route polishing may never request a route. Negotiate routing
+            # semantics at dispatch, including for external in-process engines.
+            if role == "placement":
+                assert_capabilities_compatible(capabilities.model_copy(update={"role": role}), board, contract)
             if capabilities.role not in (role, "both"):
                 raise ValueError(f"{capabilities.engine_name} does not provide {role}")
             if role == "routing" and not capabilities.supports_local_window:
@@ -451,7 +457,8 @@ class CounterfactualOrchestratorV2:
                      score=None, witness=witness.signature)
         best.trials.append(entry)
         try:
-            plan = CPSATPlacementEngineV2().place(local)
+            with measure("placement_ms"):
+                plan = CPSATPlacementEngineV2().place(local)
         except NoLegalPlacement:
             entry["reason"] = "no_legal_placement"
             return None
@@ -486,7 +493,13 @@ class CounterfactualOrchestratorV2:
         joint = self.placer.describe().supports_local_window
         if request.iteration == 1 and not (joint and request.benders_cuts):
             action = "cpsat_preview" if joint else "port_channel_preview"
-            candidates.append(Trial(action, self.placer.place(request), unlocks=unlocks))
+            with measure("placement_ms"):
+                candidates.append(Trial(action, self.placer.place(request), unlocks=unlocks))
+                # A global legal placement can still strand a pad when protected
+                # layers leave fewer escape directions. Compare a channel-aware seed.
+                if joint and best.audit.unconnected_endpoints and request.target_nets:
+                    proposal = PortChannelPlacerV2().place(request)
+                    candidates.append(Trial("port_channel_preview", proposal, unlocks=unlocks))
         if witness is None:
             return candidates
         nets = set(witness.object_refs) & active
@@ -516,7 +529,8 @@ class CounterfactualOrchestratorV2:
                 "rigid_edge_unlocks": sorted(allowed),
             })
             try:
-                proposal = self.placer.place(local)
+                with measure("placement_ms"):
+                    proposal = self.placer.place(local)
             except NoLegalPlacement:
                 # A hard no-good can exhaust a small window. Other trials still need evaluation.
                 proposal = None

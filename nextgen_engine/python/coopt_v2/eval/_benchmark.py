@@ -4,15 +4,40 @@ import json
 
 from cpco.eprj3.cli_bridge import LcedaCli, LcedaCliError
 
+from ..adapters.eprj3_v2 import infer_layer_operation_policies
 from ..protocol import DiffPairStageRef, DiffPairV2Constraint, TypedEndpointRef
+from ..protocol.rules import RunPolicyV2
 
 
-def clear_unlocked_routing(board):
+def clear_unlocked_routing(board, *, retention="replace_authorized", evidence_policy="use_source_evidence"):
+    """Build a working copy without erasing source evidence or protected identities."""
+    policy = RunPolicyV2(routing_retention=retention, evidence_policy=evidence_policy)
+    snapshot = board.source_snapshot
+    policies = board.layer_operation_policies or infer_layer_operation_policies(board.layer_stack, snapshot)
+    if policy.evidence_policy != "use_source_evidence":
+        if snapshot:
+            snapshot = snapshot.model_copy(update={"source_layer_track_counts": {},
+                                                   "source_layer_non_pour_nets": {}})
+        generated = {"source_pcb_evidence", "native_layer_type", "inferred_reference_preferred"}
+        explicit = [p for p in policies if p.provenance not in generated]
+        policies = infer_layer_operation_policies(
+            board.layer_stack, snapshot, explicit_only=policy.evidence_policy == "explicit_only",
+        ) + explicit
+
+    def retained(items):
+        for item in items:
+            if item.locked or item.mutation_policy == "preserve":
+                yield item
+            elif policy.routing_retention != "replace_authorized":
+                # Local repair needs a separately authorized window. Until one is
+                # supplied the whole board is protected, also at engine ingestion.
+                yield item.model_copy(update={"mutation_policy": "preserve"})
+
     return board.model_copy(update={
-        "tracks": [t for t in board.tracks if t.locked],
-        "vias": [v for v in board.vias if v.locked],
-        "geometry_regions": [r for r in board.geometry_regions
-                             if r.kind != "copper_zone" or r.locked or not r.is_filled],
+        "tracks": list(retained(board.tracks)), "vias": list(retained(board.vias)),
+        "geometry_regions": [r for r in board.geometry_regions if r.feature_role != "derived_fill"
+                             and (r.feature_role != "derived_teardrop" or r.locked)],
+        "source_snapshot": snapshot, "layer_operation_policies": policies,
     })
 
 

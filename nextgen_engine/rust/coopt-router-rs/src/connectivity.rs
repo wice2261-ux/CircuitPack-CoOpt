@@ -1,109 +1,30 @@
-//! Physical islands for scoring reroute passes. The separate Python auditor
-//! also checks artwork after the editor serialization round trip.
+//! Score and repair only certified islands of the visible routing.
 use crate::{
-    geometry::{segment_distance, track_points, Pad, Pt, Shape},
+    geometry::{segment_distance, Pad, Pt, Shape},
     protocol::*,
+    transaction::ImmutableBase,
+    views::{pad_key, ElectricalConnectivityView},
     Session,
 };
 use std::collections::BTreeMap;
-struct Span {
-    a: Pt,
-    b: Pt,
-    r: f64,
-    layer: i64,
-    id: usize,
-}
-fn root(parent: &mut [usize], mut i: usize) -> usize {
-    while parent[i] != i {
-        parent[i] = parent[parent[i]];
-        i = parent[i]
-    }
-    i
-}
-fn join(parent: &mut [usize], a: usize, b: usize) {
-    let x = root(parent, a);
-    parent[x] = root(parent, b)
-}
-
 pub(crate) fn disconnected<'a>(
     run: &mut Session,
     repair: bool,
     nets: &BTreeMap<&'a str, Vec<&Pad>>,
-) -> BTreeMap<&'a str, Vec<Pt>> {
+) -> (BTreeMap<&'a str, Vec<Pt>>, usize) {
+    let base = ImmutableBase::from_routing(run.req, &run.tracks, &run.vias);
+    let view = ElectricalConnectivityView::new(&base.view());
+    let terminals = view.terminals();
     let mut errors = BTreeMap::new();
     let mut changed = false;
     for (&n, pads) in nets {
         if pads.len() < 2 {
             continue;
         }
-        let mut spans = vec![];
-        let mut parent: Vec<_> = (0..pads.len()).collect();
-        for t in run.tracks.iter().filter(|t| t["net"] == n) {
-            let id = parent.len();
-            parent.push(id);
-            for e in track_points(t).windows(2) {
-                spans.push(Span {
-                    a: e[0],
-                    b: e[1],
-                    r: f(&t["width_mm"]) * 0.5,
-                    layer: t["layer_id"].as_i64().unwrap(),
-                    id,
-                })
-            }
-        }
-        for v in run.vias.iter().filter(|v| v["net"] == n) {
-            let id = parent.len();
-            parent.push(id);
-            for &layer in &run.layers {
-                if !arr(&v["unused_inner_layers"]).iter().any(|x| x == layer)
-                    && (arr(&v["layer_ids"]).is_empty()
-                        || arr(&v["layer_ids"]).iter().any(|x| x == layer || x == 12))
-                {
-                    spans.push(Span {
-                        a: xy(v),
-                        b: xy(v),
-                        r: f(&v["diameter_mm"]) * 0.5,
-                        layer,
-                        id,
-                    })
-                }
-            }
-        }
-        let mut zones = BTreeMap::new();
-        let mut touch_zone = |parent: &mut Vec<usize>, id, l, p| {
-            if let Some(z) = run.world.zone(n, l, p) {
-                join(parent, id, *zones.entry((l, z)).or_insert(id))
-            }
-        };
-        for (i, p) in pads.iter().enumerate() {
-            for &l in &p.layers {
-                touch_zone(&mut parent, i, l, p.p)
-            }
-        }
-        for (i, s) in spans.iter().enumerate() {
-            touch_zone(&mut parent, s.id, s.layer, s.a);
-            touch_zone(&mut parent, s.id, s.layer, s.b);
-            for (j, p) in pads.iter().enumerate() {
-                if p.layers.contains(&s.layer)
-                    && match &p.shape {
-                        Shape::Segment(a, b) => {
-                            segment_distance(s.a, s.b, *a, *b) <= p.radius + s.r
-                        }
-                        Shape::Area(poly) => poly.touches(s.a, s.b, s.r),
-                    }
-                {
-                    join(&mut parent, s.id, j)
-                }
-            }
-            for t in &spans[..i] {
-                if t.layer == s.layer && segment_distance(s.a, s.b, t.a, t.b) <= s.r + t.r {
-                    join(&mut parent, s.id, t.id)
-                }
-            }
-        }
+        let roots: Vec<_> = pads.iter().map(|p| terminals[&pad_key(p)]).collect();
         let mut islands = BTreeMap::new();
         for i in 0..pads.len() {
-            *islands.entry(root(&mut parent, i)).or_insert(0) += 1
+            *islands.entry(roots[i]).or_insert(0) += 1
         }
         let (&best, &size) = islands.iter().max_by_key(|(_, v)| *v).unwrap();
         if size < pads.len() {
@@ -115,14 +36,10 @@ pub(crate) fn disconnected<'a>(
                     .any(|v| v["positive_net"] == n || v["negative_net"] == n)
             {
                 let rule = rule(run.req, n);
-                let mut taps: BTreeMap<usize, crate::Group> = BTreeMap::new();
-                for span in &spans {
-                    let group = taps.entry(root(&mut parent, span.id)).or_default();
-                    crate::sample(group, span.a, span.b, span.layer);
-                }
+                let mut taps = view.taps(n);
                 for (i, p) in pads.iter().enumerate() {
-                    let g = taps.entry(root(&mut parent, i)).or_default();
-                    if root(&mut parent, i) == best && size > 1 {
+                    let g = taps.entry(roots[i]).or_default();
+                    if roots[i] == best && size > 1 {
                         g.extend(crate::terminal(p));
                     } else {
                         g.extend(land_contacts(run, p, rule))
@@ -145,7 +62,7 @@ pub(crate) fn disconnected<'a>(
                 n,
                 pads.iter()
                     .enumerate()
-                    .filter_map(|(i, p)| (size < 2 || root(&mut parent, i) != best).then_some(p.p))
+                    .filter_map(|(i, p)| (size < 2 || roots[i] != best).then_some(p.p))
                     .collect(),
             );
         }
@@ -153,12 +70,21 @@ pub(crate) fn disconnected<'a>(
     if changed {
         disconnected(run, false, nets)
     } else {
-        errors
+        let failed = view
+            .constraints
+            .iter()
+            .filter(|(id, state)| {
+                (id.starts_with("diff_pair:") || id.starts_with("decoupling:"))
+                    && state.as_str() != "ok"
+            })
+            .count();
+        (errors, failed)
     }
 }
 
 fn land_contacts(run: &Session, p: &Pad, rule: Rule) -> crate::Group {
     let mut contacts = crate::terminal(p);
+    let net = run.world.bind(&p.net);
     for d in 0..16 {
         let angle = d as f64 * std::f64::consts::PI / 8.;
         for i in (1..=24).rev() {
@@ -173,7 +99,7 @@ fn land_contacts(run: &Session, p: &Pad, rule: Rule) -> crate::Group {
             };
             if hits {
                 for &l in &p.layers {
-                    if run.world.track(&p.net, l, a, a, rule.width) {
+                    if run.world.validate_track(net, l, a, a, rule.width) {
                         contacts.push((a, l))
                     }
                 }

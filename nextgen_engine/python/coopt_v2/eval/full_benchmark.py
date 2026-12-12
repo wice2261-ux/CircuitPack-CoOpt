@@ -5,12 +5,13 @@ from math import isfinite
 from pathlib import Path
 from time import monotonic
 
+from .._timing import measure, profile_run
 from ..adapters import load_board_v2, writeback_v2
 from ..adapters.eprj3_v2 import resolve_project_files
 from ..orchestrator.coopt_v2 import CounterfactualOrchestratorV2
 from ..placer.alignment import apply_tex_box_glue_alignment
 from ..planner.placement import HPWLOnlyPlacerV2, PlacementScorer, PortChannelPlacerV2
-from ..protocol import assert_capabilities_compatible
+from ..protocol import assert_capabilities_compatible, resolve_effective_rules
 from ..router import resolve_routing_engine
 from ._benchmark import validate_output
 from .auditor import audit_board_v2
@@ -31,12 +32,25 @@ def _placer(name):
 
 def run_full_benchmark(project, *, placer="cpsat", router="auto", mode="optimize", rounds=3,
                        time_budget_s=30.0, out_dir=None, validate=False, advisor="off", intents=(), emit_html=False):
+    with profile_run() as timing:
+        return _run(project, placer, router, mode, rounds, time_budget_s, out_dir,
+                    validate, advisor, intents, emit_html, timing)
+
+
+def _run(project, placer, router, mode, rounds, time_budget_s, out_dir, validate, advisor, intents, emit_html, timing):
+    wall_start = monotonic()
     if rounds < 0 or not isfinite(time_budget_s) or time_budget_s <= 0:
         raise ValueError("Expected non-negative rounds and a positive finite time budget")
     project = Path(project)
     placement_engine, routing_engine = _placer(placer), resolve_routing_engine(router)
-    request = build_placement_request(project, mode=mode)
-    board, contract = request.board, request.contract
+    with measure("source_load_ms"):
+        source_board = load_board_v2(project)
+    with measure("rule_resolve_ms"):
+        request = build_placement_request(source_board, mode=mode)
+        board, contract = request.board, request.contract
+        rules = resolve_effective_rules(board, contract)
+        if rules.rule_conflicts:
+            raise ValueError(", ".join(rules.rule_conflicts))
     for engine in (placement_engine, routing_engine):
         assert_capabilities_compatible(engine.describe(), board, contract)
 
@@ -68,6 +82,7 @@ def run_full_benchmark(project, *, placer="cpsat", router="auto", mode="optimize
         scorer = PlacementScorer(request)
         placed = placement_engine.place(request)
     aligned = apply_tex_box_glue_alignment(board, placed, contract, scorer=scorer)
+    timing["placement_ms"] = (monotonic() - start) * 1000
     loop = CounterfactualOrchestratorV2(routing_engine, placement_engine, rounds=rounds, polish=True)
     agent = None
     if advisor != "off":
@@ -78,27 +93,45 @@ def run_full_benchmark(project, *, placer="cpsat", router="auto", mode="optimize
                       time_budget_s=max(0.001, time_budget_s - (monotonic() - start)))
     contract = winner.contract
     elapsed = round((monotonic() - start) * 1000)
-    if winner.audit.lexicographic_key()[0]:
-        raise ValueError(f"Tier 0 failures prevent PCB writeback: {winner.audit.lexicographic_key()}")
+    # Compare against the retained source, before routing cleanup. A known
+    # defect can survive a partial solution only at its original identity.
+    source_audit = audit_board_v2(source_board, contract=contract)
+    changes = winner.audit.compare_defects(source_audit)
+    if (changes.new or changes.worsened or not winner.audit.pin_net_invariant
+            or winner.audit.preserved_feature_violations or winner.audit.locked_copper_violations):
+        raise ValueError(f"Unsafe PCB writeback: {len(changes.new)} new, {len(changes.worsened)} worsened defects")
 
     folder = Path(out_dir or Path("outputs/coopt-v2") / project.stem)
     folder.mkdir(parents=True, exist_ok=True)
     source = resolve_project_files(project)["pcb_path"] if project.suffix.lower() == ".eprj3" else project
     output = folder / "winner.epcb2"
-    if output.resolve() == source.resolve():
+    candidate = folder / "winner.candidate.epcb2"
+    if source.resolve() in {output.resolve(), candidate.resolve()} or candidate.is_symlink():
         raise ValueError("Choose a different output directory to preserve the input PCB")
-    writeback_v2(source, winner.placement, winner.routing.result, output, clear_unlocked_fills=True)
-    audit = audit_board_v2(load_board_v2(output), contract=contract, baseline_board=board,
+    with measure("writeback_reload_ms"):
+        writeback_v2(source, winner.placement, winner.routing.result, candidate, clear_unlocked_fills=True)
+        reloaded = load_board_v2(candidate)
+    audit = audit_board_v2(reloaded, contract=contract, baseline_board=board,
                            rigid_edge_unlocks=winner.rigid_edge_unlocks)
     score = audit.lexicographic_key()
-    if (score[:4] != winner.audit.lexicographic_key()[:4]
-            or audit.unconnected_endpoints != winner.audit.unconnected_endpoints):
-        raise ValueError("Serialized PCB changed hard constraints or connectivity")
+    expected, observed = winner.audit.semantic_digest(), audit.semantic_digest()
+    if expected != observed:
+        changed = sorted(key for key in expected if expected[key] != observed.get(key))
+        raise ValueError(f"Serialized PCB failed semantic verification: {changed}")
+    complete = (score[:2] == (0, 0) and audit.certain_connected_endpoints == audit.total_endpoints
+                and audit.manufacturing_status != "unresolved" and not audit.unverified_manufacturing_checks)
+    if complete:
+        winner.routing.feedback.solve_status = "feasible"
+    candidate.replace(output)
+    # The standalone adapter derives this display label from the file name.
+    audit.project_name = output.stem
 
     report = dict(
         project=board.project_name, components=len(board.components), nets=len(board.nets),
         layers=board.copper_layer_count, mode=mode, rounds=rounds, time_budget_s=time_budget_s,
         placer=placer, router=routing_engine.describe().engine_name, elapsed_ms=elapsed,
+        defect_diff=changes.model_dump(mode="json"),
+        solution_class="BestComplete" if complete else "BestSafePartial",
         tier0=score[0], tier1=score[1], score=score, pin_net_invariant=audit.pin_net_invariant,
         connected_endpoints=audit.connected_endpoints, total_endpoints=audit.total_endpoints,
         net_routed_ratio=audit.net_routed_ratio, track_length_mm=audit.total_track_length_mm, vias=audit.via_count,
@@ -120,6 +153,8 @@ def run_full_benchmark(project, *, placer="cpsat", router="auto", mode="optimize
     if validate:
         validate_output(output, report)
     (folder / "audit.json").write_text(audit.model_dump_json(indent=2), encoding="utf-8")
+    timing["total_wall_ms"] = (monotonic() - wall_start) * 1000
+    report["timing_profile_ms"] = timing
     (folder / "coopt_v2_report.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
     return report
 

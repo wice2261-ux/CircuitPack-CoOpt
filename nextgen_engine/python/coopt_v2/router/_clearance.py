@@ -44,6 +44,8 @@ class ClearanceIndex:
                             self.constraints[kind, layer].append(region.polygon)
         self.keepins = {layer: unary_union(areas) for layer, areas in self.keepins.items()}
         routing = RoutingResultV2(tracks=tracks, vias=vias)
+        self.vip_allowed = {(c.id, p.pad_number, p.pad_id, p.net)
+                            for c in board.components for p in c.pads if p.allow_via_in_pad}
         self.items = defaultdict(list)
         for item in copper_primitives(board, poses, routing):
             for layer in item.layers:
@@ -102,6 +104,8 @@ class ClearanceIndex:
                 reach = radius + self.max_clearance
                 for i in self.trees[layer].query(box(x0 - reach, y0 - reach, x1 + reach, y1 + reach)):
                     item = self.items[layer][i]
+                    if kind == "VIA" and item.kind == "PAD" and item.endpoint not in self.vip_allowed:
+                        forbidden.append(item.geometry.buffer(self.rule(net)[2] / 2 + MARGIN))
                     if item.net != net:
                         forbidden.append(item.geometry.buffer(radius + max(own, self.clearance(item.net)) +
                                                               MARGIN, quad_segs=12))
@@ -125,6 +129,9 @@ class ClearanceIndex:
             for index in self.trees[layer].query(shape, predicate="dwithin",
                                                  distance=radius + self.max_clearance + MARGIN):
                 item = self.items[layer][index]
+                if (kind == "VIA" and item.kind == "PAD" and item.endpoint not in self.vip_allowed
+                        and shape.distance(item.geometry) <= self.rule(net)[2] / 2 + MARGIN):
+                    return False
                 minimum = radius + max(own, self.clearance(item.net)) + MARGIN
                 if item.net != net and shape.distance(item.geometry) < minimum:
                     return False

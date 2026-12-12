@@ -10,16 +10,27 @@ from ..adapters.eprj3_v2 import resolve_project_files
 from ..planner.placement import PlacementScorer, movable_blocks, translate
 from ..planner.topology import evaluate_port_inversions
 from ..protocol import BoardIRv2, PlacementPlanV2, PlacementRequestV2, RoutingResultV2, assert_capabilities_compatible
+from ..protocol.rules import RunPolicyV2
 from ._benchmark import clear_unlocked_routing, usb_pair, validate_output
 from .auditor import audit_board_v2
 
 
-def build_placement_request(project, *, mode="optimize", scramble=False):
+def build_placement_request(project, *, mode=None, scramble=False, run_policy=None, retention=None,
+                            evidence_policy=None):
     """Use rigid sensor packs, elastic functional groups and explicit USB pin assignments."""
+    source = project if isinstance(project, BoardIRv2) else load_board_v2(project)
+    contract, _ = resolve_contract_v2(source)
+    defaults = RunPolicyV2.model_validate(run_policy) if run_policy is not None else contract.run_policy
+    mode = defaults.placement_mode if mode is None else mode
+    contract.run_policy = RunPolicyV2(
+        placement_mode=mode,
+        routing_retention=defaults.routing_retention if retention is None else retention,
+        evidence_policy=defaults.evidence_policy if evidence_policy is None else evidence_policy,
+    )
     if scramble and mode != "fresh":
         raise ValueError("--scramble requires --mode fresh")
-    board = clear_unlocked_routing(project if isinstance(project, BoardIRv2) else load_board_v2(project))
-    contract, _ = resolve_contract_v2(board)
+    board = clear_unlocked_routing(source, retention=contract.run_policy.routing_retention,
+                                   evidence_policy=contract.run_policy.evidence_policy)
     # The legacy grouping heuristic puts all of BoardB in a single pack with H2
     # and groups overlapping USB1/U9 on BoardA. Only sensor packs are templates
     # in this benchmark. Retain the other groups for floorplanning hints.

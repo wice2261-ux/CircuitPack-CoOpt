@@ -143,6 +143,8 @@ def test_local_window_preserves_frozen_copper(router):
     via = ViaV2(id="outside", net="SIG", x_mm=1, y_mm=2, diameter_mm=0.6, drill_mm=0.3)
     frozen = prior.model_copy(update=dict(net="OTHER", id="other", start_y_mm=3, end_y_mm=3))
     board = _board(_comp("A", 1, 2, "SIG"), _comp("B", 9, 2, "SIG"))
+    # The frozen via is intentionally centred on the SMD land.
+    board.components[0].pads[0].allow_via_in_pad = True
     result, _ = _route(router, board, target_nets=["SIG"], local_window=BBox2D.from_bounds((3, 1, 10, 4)),
                        previous_routing=RoutingResultV2(tracks=[prior, frozen], vias=[via]))
     assert prior in result.tracks and frozen in result.tracks and via in result.vias

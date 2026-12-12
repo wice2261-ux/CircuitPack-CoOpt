@@ -7,6 +7,7 @@ from typing import Literal
 
 from pydantic import Field, model_validator
 
+from .consistency import SolveStatus
 from .board import BBox2D, BoardIRv2, ProtocolModel, TrackV2, ViaV2
 
 EvidenceLevel = Literal["HEURISTIC_CONGESTION", "OBSERVED_GEOM_VIOLATION", "CAPACITY_CUT_PROOF"]
@@ -79,6 +80,7 @@ class DecouplingFeedback(ProtocolModel):
 
 
 class Feedbackv2(ProtocolModel):
+    solve_status: SolveStatus = "unverified"
     iteration: int = 0
     converged: bool = False
     routed_ratio: float = Field(default=0, ge=0, le=1)

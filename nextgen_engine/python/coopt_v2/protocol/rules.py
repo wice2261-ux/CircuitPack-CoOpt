@@ -1,0 +1,191 @@
+"""Physical evidence and deterministic intersection of independent constraints (mm)."""
+
+import hashlib
+import json
+from typing import Any, Literal
+
+from pydantic import Field, model_validator
+
+from .base import BBox2D, ProtocolModel
+
+
+class RuleValue(ProtocolModel):
+    status: Literal["enforced", "disabled", "unknown"] = "unknown"
+    value: float | None = Field(default=None, ge=0)
+    reason: str = ""
+    provenance: str = ""
+
+    @model_validator(mode="after")
+    def check_value(self):
+        if self.status == "enforced" and self.value is None:
+            raise ValueError("An enforced rule needs a value")
+        return self
+
+
+class NativeRuleInventory(ProtocolModel):
+    edit_version: str = ""
+    safe_matrix_status: Literal["resolved", "unknown_layout"] = "unknown_layout"
+    safe_matrix_row_lengths: list[int] = []
+    safe_layout_fingerprint: str = ""
+    safe_matrix_raw: dict[str, Any] = {}
+    hole_to_hole_plated: RuleValue = RuleValue()
+    via_min_diameter_mm: RuleValue = RuleValue()
+    via_def_diameter_mm: RuleValue = RuleValue()
+    via_max_diameter_mm: RuleValue = RuleValue()
+    via_min_drill_mm: RuleValue = RuleValue()
+    via_def_drill_mm: RuleValue = RuleValue()
+    via_max_drill_mm: RuleValue = RuleValue()
+    solder_mask_status: Literal["resolved", "unknown_sentinel", "missing"] = "missing"
+    solder_mask_sentinels: dict[str, Any] = {}
+    authorized_blind_spans: dict[str, list[int]] = {}
+
+
+class LayerSpecV2(ProtocolModel):
+    layer_id: int
+    z_index: int
+    native_layer_type: str
+    side: Literal["OUTER_TOP", "INNER", "OUTER_BOTTOM"]
+    pour_nets: list[str] = []
+
+
+Permission = Literal["allow", "prefer_avoid", "forbid", "requires_validation"]
+
+
+class LayerOperationPolicyV2(ProtocolModel):
+    layer_id: int
+    region_bbox: BBox2D | None = None
+    net_filter: list[str] = []
+    route_track: Permission = "allow"
+    place_via_land: Permission = "allow"
+    drill_through: Permission = "allow"
+    attach_to_copper: Permission = "allow"
+    reserve_reference_corridor: Permission = "allow"
+    preferred_nets: list[str] = []
+    overflow_cost_multiplier: float = Field(default=1, ge=1)
+    provenance: str = ""
+
+
+class SourceSnapshotV2(ProtocolModel):
+    source_layer_track_counts: dict[int, int] = {}
+    source_layer_non_pour_nets: dict[int, list[str]] = {}
+    preserved_feature_ids: list[str] = []
+    preserved_feature_fingerprints: dict[str, str] = {}
+    native_rules: NativeRuleInventory | None = None
+    source_defects: list[dict] = []
+
+
+class RunPolicyV2(ProtocolModel):
+    placement_mode: Literal["fresh", "optimize"] = "optimize"
+    routing_retention: Literal["replace_authorized", "preserve_existing", "local_repair"] = "replace_authorized"
+    evidence_policy: Literal["use_source_evidence", "ignore_source_routing_evidence", "explicit_only"] = "use_source_evidence"
+
+
+class ManufacturingProfileV2(ProtocolModel):
+    profile_name: str
+    enforcement_mode: Literal["fallback", "mandatory"] = "fallback"
+    same_net_drill_clearance_mm: float | None = Field(default=None, ge=0)
+    diff_net_drill_clearance_mm: float | None = Field(default=None, ge=0)
+    hole_to_copper_clearance_mm: float | None = Field(default=None, ge=0)
+    drill_to_edge_mm: float = Field(default=0, ge=0)
+    copper_to_edge_mm: float = Field(default=0, ge=0)
+    min_annular_ring_mm: float | None = Field(default=None, ge=0)
+    min_solder_mask_bridge_mm: float | None = Field(default=None, ge=0)
+    via_in_pad_policy: Literal["forbid", "authorized_only", "allow"] = "authorized_only"
+    approved_via_structures: list[str] = []
+    via_min_diameter_mm: float | None = Field(default=None, ge=0)
+    via_max_diameter_mm: float | None = Field(default=None, ge=0)
+    via_min_drill_mm: float | None = Field(default=None, ge=0)
+    via_max_drill_mm: float | None = Field(default=None, ge=0)
+    authorized_via_spans: list[list[int]] | None = None
+    top_solder_expansion_mm: float | None = None
+    bottom_solder_expansion_mm: float | None = None
+
+
+class ResolvedRuleSet(ManufacturingProfileV2):
+    profile_name: str = "effective"
+    hole_to_hole_plated_mm: float | None = None
+    physical_drill_overlap_forbidden: Literal[True] = True
+    manufacturing_status: Literal["resolved", "fallback_used", "unresolved"] = "resolved"
+    unverified_rules: list[str] = []
+    rule_conflicts: list[str] = []
+    effective_rule_digest: str = ""
+
+
+def _digest(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def feature_fingerprint(item) -> str:
+    """Exclude working-copy permissions, which can tighten under preserve_existing."""
+    return _digest(item.model_dump(mode="json", exclude={"mutation_policy", "ownership", "bbox"}))
+
+
+def resolve_effective_rules(board, contract) -> ResolvedRuleSet:
+    native = board.native_rules
+    result = ResolvedRuleSet()
+    bounds = [f"via_{limit}_{quantity}_mm" for quantity in ("diameter", "drill") for limit in ("min", "max")]
+    if native:
+        for name in ("hole_to_hole_plated", *bounds):
+            rule = getattr(native, name)
+            if rule.status == "unknown":
+                result.unverified_rules.append(name)
+            elif rule.status == "enforced":
+                setattr(result, name if name in bounds else name + "_mm", rule.value)
+        if native.safe_matrix_status != "resolved":
+            result.unverified_rules.append("SAFE.unknown_layout")
+        if native.solder_mask_status != "resolved":
+            result.unverified_rules.append("SOLDER." + native.solder_mask_status)
+
+    spans = board.authorized_via_spans
+    allowed = None if spans is None else set(map(tuple, spans))
+    if native:
+        expressible = {tuple(board.active_copper_layers), *map(tuple, native.authorized_blind_spans.values())}
+        allowed = expressible if allowed is None else allowed & expressible
+    fallback_used = False
+    policies, structures = [], None
+    assigned = {name for name in bounds if getattr(result, name) is not None}
+    profiles = [p for p in (contract.manufacturing, contract.named_fab_preset) if p]
+    for profile in sorted(profiles, key=lambda p: p.enforcement_mode == "fallback"):
+        fallback = profile.enforcement_mode == "fallback"
+        for name in ManufacturingProfileV2.model_fields:
+            if not name.endswith("_mm"):
+                continue
+            value, old = getattr(profile, name), getattr(result, name)
+            if value is None or (value == 0 and name.endswith("_to_edge_mm")):
+                continue
+            if fallback and name in assigned:
+                continue
+            if old is not None:
+                value = (min if "_max_" in name else max)(old, value)
+            assigned.add(name)
+            setattr(result, name, value)
+            fallback_used |= fallback
+        if profile.authorized_via_spans is not None and (not fallback or allowed is None):
+            proposed = set(map(tuple, profile.authorized_via_spans))
+            allowed = proposed if allowed is None else allowed & proposed
+            fallback_used |= fallback
+        if not fallback or not policies:
+            policies.append(profile.via_in_pad_policy)
+            approved = set(profile.approved_via_structures)
+            structures = approved if structures is None else structures & approved
+            fallback_used |= fallback and bool(approved or profile.via_in_pad_policy != "authorized_only")
+    if policies:
+        result.via_in_pad_policy = min(policies, key=("forbid", "authorized_only", "allow").index)
+    result.approved_via_structures = sorted(structures or ())
+    if allowed is not None:
+        result.authorized_via_spans = [list(span) for span in sorted(allowed)]
+        if not allowed:
+            result.rule_conflicts.append("RULE_CONFLICT: authorized_via_spans")
+    for quantity in ("diameter", "drill"):
+        lower, upper = (getattr(result, f"via_{key}_{quantity}_mm") for key in ("min", "max"))
+        if lower is not None and upper is not None and lower > upper:
+            result.rule_conflicts.append(f"RULE_CONFLICT: via_{quantity}_mm")
+    if result.via_min_drill_mm is not None and result.via_max_diameter_mm is not None:
+        if result.via_min_drill_mm + 2 * (result.min_annular_ring_mm or 0) > result.via_max_diameter_mm:
+            result.rule_conflicts.append("RULE_CONFLICT: annular_ring")
+    if result.rule_conflicts or result.unverified_rules:
+        result.manufacturing_status = "unresolved"
+    elif fallback_used:
+        result.manufacturing_status = "fallback_used"
+    result.effective_rule_digest = _digest(result.model_dump(exclude={"effective_rule_digest"}))
+    return result

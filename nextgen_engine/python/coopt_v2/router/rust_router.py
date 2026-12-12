@@ -46,6 +46,8 @@ def resolve_routing_engine(name: str = "auto") -> RoutingEngineV2:
     if name == "rust":
         return RustRoutingEngineV2()
     if name == "auto":
+        # Both drivers negotiate the actual request before starting search.
+        # In particular, an unavailable Rust binary cannot bypass semantic checks.
         path = find_rust_router()
         return RustRoutingEngineV2(path) if path is not None else ReferenceRoutingEngineV2()
     raise ValueError(f"Unknown router {name!r}")

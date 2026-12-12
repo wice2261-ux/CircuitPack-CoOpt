@@ -5,6 +5,8 @@ from typing import Any, Literal
 
 from pydantic import Field
 
+from .consistency import LengthMetricKind
+from .rules import LayerOperationPolicyV2, ManufacturingProfileV2, RunPolicyV2
 from .board import BBox2D, ProtocolModel, Side
 
 EndpointRole = Literal[
@@ -122,6 +124,11 @@ class ConstraintTier(IntEnum):
 
 
 class Contractv2(ProtocolModel):
+    length_metric: LengthMetricKind = "trace_centerline_2d"
+    manufacturing: ManufacturingProfileV2 | None = None
+    named_fab_preset: ManufacturingProfileV2 | None = None
+    layer_policies: list[LayerOperationPolicyV2] = Field(default_factory=list)
+    run_policy: RunPolicyV2 = Field(default_factory=RunPolicyV2)
     schema_version: Literal["2.0"] = "2.0"
     name: str = "default"
     preserve_schematic_pins: Literal[True] = Field(default=True, frozen=True)

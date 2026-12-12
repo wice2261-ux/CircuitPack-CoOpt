@@ -1,6 +1,67 @@
 use crate::geometry::{Pad, Pt};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SolveStatus {
+    Feasible,
+    InfeasibleProven,
+    SearchExhausted,
+    BudgetExhausted,
+    CandidateTruncated,
+    Unsupported,
+    #[default]
+    Unverified,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LengthMetricKind {
+    #[default]
+    #[serde(rename = "trace_centerline_2d")]
+    TraceCenterline2d,
+    TracePlusVertical,
+    DelayWeighted,
+    CustomPathMetric,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct DefectKey {
+    pub rule_id: String,
+    pub feature_ids: Vec<String>,
+    pub layer_id: Option<i64>,
+    pub geometry_fingerprint: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DefectDiff {
+    pub inherited: Vec<DefectKey>,
+    pub new: Vec<DefectKey>,
+    pub worsened: Vec<DefectKey>,
+    pub resolved: Vec<DefectKey>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PhysicalState {
+    CertainContact,
+    NumericallyAmbiguous,
+    CertainSeparation,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ContactEvidence {
+    pub a_id: String,
+    pub b_id: String,
+    pub layer_id: i64,
+    pub physical_state: PhysicalState,
+    pub distance_mm: f64,
+    pub uncertainty_bound_mm: f64,
+    pub overlap_width_mm: f64,
+    pub baseline_contact_id: Option<String>,
+}
 
 #[derive(Deserialize)]
 pub struct Request {
@@ -21,7 +82,8 @@ impl Request {
 }
 pub fn describe() -> String {
     json!({"engine_name":env!("CARGO_PKG_NAME"),"engine_version":env!("CARGO_PKG_VERSION"),"protocol_version":"2.0","role":"routing",
-"supports_polygon_regions":true,"supports_typed_endpoints":true,"supports_rigid_rotation":false,"supports_benders_cuts":false,"supports_coupled_diff_pair":true,"supports_4layer_plane_fanout":true,"supports_local_window":true,"supports_witness_levels":["HEURISTIC_CONGESTION","OBSERVED_GEOM_VIOLATION","CAPACITY_CUT_PROOF"]}).to_string()
+"semantic_capabilities":["certain_connectivity.v1","length_metric.trace_2d.v1","manufacturing_rules.v1","drill_geometry.slot.v1","layer_operation_policy.v1","preserved_features.v1","writeback_expressibility.v1"],
+"optimization_capabilities":["delta_transactions.v1"], "supports_polygon_regions":true,"supports_typed_endpoints":true,"supports_rigid_rotation":false,"supports_benders_cuts":false,"supports_coupled_diff_pair":true,"supports_4layer_plane_fanout":true,"supports_local_window":true,"supports_witness_levels":["HEURISTIC_CONGESTION","OBSERVED_GEOM_VIOLATION","CAPACITY_CUT_PROOF"]}).to_string()
 }
 pub fn arr(v: &Value) -> &[Value] {
     v.as_array().map(Vec::as_slice).unwrap_or_default()
@@ -78,4 +140,161 @@ pub fn rule(r: &Value, n: &str) -> Rule {
             diameter: b["default_via_diameter_mm"].as_f64().unwrap_or(0.6),
         }
     }
+}
+
+use crate::geometry::{ids, Bounds};
+use std::collections::HashMap;
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Vip {
+    Forbidden,
+    AuthorizedOnly,
+    Allow,
+}
+
+/// Only through vias are generated. Resolve writeback feasibility once per world.
+#[derive(Clone)]
+pub struct ResolvedRule {
+    pub same: f64,
+    pub diff: f64,
+    pub plated: f64,
+    pub hole_copper: f64,
+    pub drill_edge: f64,
+    pub copper_edge: f64,
+    pub ring: f64,
+    pub mask_bridge: f64,
+    pub mask: [Option<f64>; 2],
+    pub vip: Vip,
+    pub approved: Vec<String>,
+    diameter: (f64, f64),
+    drill: (f64, f64),
+    through: bool,
+}
+impl ResolvedRule {
+    pub fn new(req: &Value, active: &[i64]) -> Self {
+        let r = if req["resolved_rules"].is_object() {
+            &req["resolved_rules"]
+        } else {
+            &req["contract"]["manufacturing"]
+        };
+        let spans = if r["authorized_via_spans"].is_array() {
+            &r["authorized_via_spans"]
+        } else {
+            &req["board"]["authorized_via_spans"]
+        };
+        let through = arr(&r["rule_conflicts"]).is_empty()
+            && (!spans.is_array()
+                || arr(spans).iter().any(|s| {
+                    let layers = ids(s);
+                    layers == active
+                }));
+        Self {
+            same: f(&r["same_net_drill_clearance_mm"]),
+            diff: f(&r["diff_net_drill_clearance_mm"]),
+            plated: f(&r["hole_to_hole_plated_mm"]),
+            hole_copper: f(&r["hole_to_copper_clearance_mm"]),
+            drill_edge: f(&r["drill_to_edge_mm"]),
+            copper_edge: f(&r["copper_to_edge_mm"]),
+            ring: f(&r["min_annular_ring_mm"]),
+            mask_bridge: f(&r["min_solder_mask_bridge_mm"]),
+            mask: [
+                r["top_solder_expansion_mm"].as_f64(),
+                r["bottom_solder_expansion_mm"].as_f64(),
+            ],
+            vip: match s(&r["via_in_pad_policy"]) {
+                "forbid" => Vip::Forbidden,
+                "allow" => Vip::Allow,
+                _ => Vip::AuthorizedOnly,
+            },
+            approved: arr(&r["approved_via_structures"])
+                .iter()
+                .map(|v| s(v).to_owned())
+                .collect(),
+            diameter: (
+                f(&r["via_min_diameter_mm"]),
+                r["via_max_diameter_mm"].as_f64().unwrap_or(f64::INFINITY),
+            ),
+            drill: (
+                f(&r["via_min_drill_mm"]),
+                r["via_max_drill_mm"].as_f64().unwrap_or(f64::INFINITY),
+            ),
+            through,
+        }
+    }
+    pub fn expressible(&self, diameter: f64, drill: f64) -> bool {
+        let fits = |v: f64, (a, b): (f64, f64)| v + 1e-9 >= a && v <= b + 1e-9;
+        self.through
+            && drill > 0.
+            && diameter > drill
+            && fits(diameter, self.diameter)
+            && fits(drill, self.drill)
+            && diameter - drill + 1e-9 >= self.ring * 2.
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Permission {
+    Allow,
+    Avoid(f64),
+    Deny,
+    Validate,
+}
+impl Permission {
+    fn from(v: &Value, mult: f64) -> Self {
+        match s(v) {
+            "forbid" => Self::Deny,
+            "requires_validation" => Self::Validate,
+            "prefer_avoid" => Self::Avoid(mult.max(1.)),
+            _ => Self::Allow,
+        }
+    }
+    pub fn permits(self) -> bool {
+        matches!(self, Self::Allow | Self::Avoid(_))
+    }
+}
+#[derive(Clone)]
+pub struct LayerOperationPolicy {
+    pub area: Option<Bounds>,
+    filter: Vec<usize>,
+    pub track: Permission,
+    pub drill: Permission,
+    pub land: Permission,
+    pub attach: Permission,
+}
+impl LayerOperationPolicy {
+    pub fn compile(v: &Value, names: &mut HashMap<String, usize>) -> Self {
+        let op = |k: &str| Permission::from(&v[k], f(&v["overflow_cost_multiplier"]));
+        let filter = arr(&v["net_filter"])
+            .iter()
+            .map(|n| {
+                let next = names.len() + 1;
+                *names.entry(s(n).to_owned()).or_insert(next)
+            })
+            .collect();
+        Self {
+            area: v["region_bbox"]
+                .as_object()
+                .map(|_| Bounds::parse(&v["region_bbox"])),
+            filter,
+            track: op("route_track"),
+            drill: op("drill_through"),
+            land: op("place_via_land"),
+            attach: op("attach_to_copper"),
+        }
+    }
+    pub fn matches(&self, id: usize) -> bool {
+        self.filter.is_empty() || self.filter.contains(&id)
+    }
+}
+
+pub fn via_land(v: &Value, l: i64) -> bool {
+    let contains =
+        |key: &str| arr(&v[key]).is_empty() || arr(&v[key]).iter().any(|x| x == l || x == 12);
+    v["span_kind"] != "unknown_span"
+        && contains("layer_ids")
+        && contains("conductive_span")
+        && !arr(&v["unused_inner_layers"]).iter().any(|x| x == l)
+}
+pub fn preserved(v: &Value) -> bool {
+    v["locked"] == true || v["mutation_policy"] == "preserve" || v["span_kind"] == "unknown_span"
 }

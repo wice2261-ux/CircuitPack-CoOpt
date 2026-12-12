@@ -189,11 +189,12 @@ In `rust/coopt-router-rs`, run `cargo test --offline` and
 UTF-8 JSON on standard input/output, and optional `--input` and `--output`
 file paths. Both routing CLI commands accept `--router auto|rust|reference`.
 Auto checks the release and debug builds in that order, then uses the Python
-reference engine if neither is available. Explicit Rust selection fails
+reference engine if neither is available and the request passes capability
+negotiation. Explicit Rust selection fails
 when the binary is missing. Subprocess errors propagate to the caller.
 
 `coopt-v2 run PROJECT --placer cpsat --router rust --out-dir DIR --validate`
-starts from the Phase 3 benchmark contract, clears unlocked routing and fills,
+starts from the Phase 3 benchmark contract, clears replaceable routes and derived fills,
 and proposes a placement that avoids stranding pads inside copper exclusions.
 The original board geometry and net rules govern routing and independent
 audit. Local placers can use a CP-SAT seed for fresh or illegal layouts.
@@ -208,3 +209,75 @@ connectivity. Routing metrics describe the winning routing invocation, which
 may cover only a local trial. Use the reloaded audit for board-wide metrics.
 Compare the same arm's `elapsed_ms` in both slice `comparison.json` files
 for end-to-end speedups.
+
+
+## 8. P0-A physical rules and release checks
+
+The schema remains 2.0. Python resolves the native inventory, contract and
+optional named fabrication preset into the routing message's top-level
+`resolved_rules`. Native ranges and mandatory limits intersect. Fallback
+values fill gaps. The plated-hole clearance applies to both same-net and
+different-net plated holes in addition to their respective process rules.
+A disabled spacing check never authorizes intersecting drill solids.
+An unknown SAFE layout or solder-mask sentinel leaves the audit unresolved.
+An empty authorized span list permits no new vias. A missing span list on
+a legacy request leaves through vias available. Rust generates only through
+vias and requires resolved rules for requests containing native rules or a preset.
+
+Source snapshots precede route cleanup. Placement mode, retention and
+evidence policy are independent. Removing source routing evidence keeps
+protected fingerprints. Without a repair window, local repair conservatively
+retains existing routes. Unused inner lands never shorten the drill span.
+Layer policies are matched by operation, net and region, with contract
+entries following and overriding board entries. Legacy plane assignments
+apply only when there are no operation policies.
+
+Routing engines advertise semantic tokens separately from optimization
+capabilities. The Rust driver supports `manufacturing_rules.v1`,
+`drill_geometry.slot.v1`, `layer_operation_policy.v1`,
+`preserved_features.v1` and `writeback_expressibility.v1`. The reference
+engine supports protected objects and ordinary through-via writeback.
+Both routers also require and advertise `certain_connectivity.v1` and
+`length_metric.trace_2d.v1`. The Rust optimization token `delta_transactions.v1`
+is informational.
+Requests needing missing semantics fail before search.
+
+The full benchmark writes `winner.candidate.epcb2`, independently reloads
+and audits it, then atomically replaces `winner.epcb2` after semantic
+comparison. A failed check leaves the prior winner intact. A partial
+result with unresolved manufacturing checks carries no manufacturing
+certification.
+
+In `coopt_v2_report.json`, `timing_profile_ms` aggregates route calls,
+including rejected trials. The two byte counts are payload sizes.
+`spawn_transport_ms` measures the subprocess round trip and includes Rust
+parse, world construction, search and connectivity. The phases overlap.
+Use `total_wall_ms` for overall elapsed time through report preparation.
+
+## P0-B consistency
+
+`Contractv2.length_metric` defaults to `trace_centerline_2d`. Other metric
+names are reserved for engines advertising their corresponding semantic token.
+The distance graph projects pad and via centres onto traces, splits trace
+crossings and T junctions, and propagates taps through parallel contact
+intervals. Arc offsets use analytic arc length. Offsets are rounded to
+1e-9 mm before summation. Height and internal pad travel have zero cost.
+Pours can connect islands electrically but cannot shortcut a measured path.
+
+`connected_endpoints` counts the strict graph. Historical ambiguous contacts
+contribute only to `compat_connected_endpoints` when both original geometries
+and poses match. The audit separately reports layer clearance failures,
+cross-layer trace projection events, typed polarity errors and bypasses
+that survive removal of a required stage. Projection events incur no penalty.
+
+Run the routing binary with `--inspect` and a routing request over stdin to
+inspect the supplied previous routing, or board copper if omitted, without
+running search. The response contains canonical pad partitions, physical
+islands, evidence, constraint results, trace distances and uncertainty flags.
+
+`Feedbackv2.solve_status` defaults to `unverified`. A search may exhaust
+its budget or candidates without proving infeasibility. The full benchmark
+checks defect keys against the source and verifies the serialized candidate
+against the in-memory solution. Only a reloaded, strictly connected solution
+with verified manufacturing and passing constraints receives `BestComplete`.
+A safe partial solution reports its inherited and resolved defects.

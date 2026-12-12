@@ -40,7 +40,8 @@ pub fn prices(req: &Value) -> Vec<([f64; 4], f64)> {
 }
 impl Search<'_> {
     pub fn wire(&self, from: &[Vertex], to: &[Vertex]) -> Option<Vec<Vertex>> {
-        let legal = |l, a, b| self.world.track(self.net, l, a, b, self.rule.width);
+        let net = self.world.bind(self.net);
+        let legal = |l, a, b| self.world.validate_track(net, l, a, b, self.rule.width);
         let pitch = self.pitch;
         let origin = to[0].0;
         let point = |(x, y, _): Node| (origin.0 + x as f64 * pitch, origin.1 + y as f64 * pitch);
@@ -83,7 +84,7 @@ impl Search<'_> {
                 for j in -radius..=radius {
                     let k = (x + i, y + j, l);
                     let a = point(k);
-                    let g = distance(a, v.0);
+                    let g = distance(a, v.0) * self.world.cost(net, l, a, v.0, self.rule.width);
                     if costs.get(&k).is_some_and(|&c| c <= g) || !legal(l, v.0, a) {
                         continue;
                     }
@@ -116,7 +117,19 @@ impl Search<'_> {
                 }
                 path.push(seeds[&cur]);
                 path.reverse();
-                return Some(smooth(&path, legal));
+                let path = smooth(&path, legal);
+                let vias: Vec<_> = path
+                    .windows(2)
+                    .filter(|e| e[0].1 != e[1].1)
+                    .map(|e| e[0].0)
+                    .collect();
+                if vias.iter().enumerate().all(|(i, &a)| {
+                    vias[..i]
+                        .iter()
+                        .all(|&b| self.world.separated(a, b, self.rule.drill, true))
+                }) {
+                    return Some(path);
+                }
             }
             let g = costs[&k];
             let bias =
@@ -138,7 +151,10 @@ impl Search<'_> {
                     if !legal(l, a, point(next)) {
                         return;
                     }
-                } else if !self.world.via(self.net, a, self.rule.diameter) {
+                } else if !self
+                    .world
+                    .validate_via(net, a, self.rule.diameter, self.rule.drill)
+                {
                     return;
                 }
                 parents.insert(next, k);
@@ -153,7 +169,11 @@ impl Search<'_> {
                 };
                 relax(
                     (x + dx, y + dy, l),
-                    g + step * bias
+                    g + step
+                        * bias
+                        * self
+                            .world
+                            .cost(net, l, a, point((x + dx, y + dy, l)), self.rule.width)
                         + if heading != 8 && heading != d {
                             0.07
                         } else {

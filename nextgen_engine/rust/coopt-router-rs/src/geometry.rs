@@ -71,7 +71,7 @@ fn points(ring: &Value) -> Vec<Pt> {
 }
 
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct Bounds(pub Pt, pub Pt);
+pub struct Bounds(pub Pt, pub Pt);
 
 impl Bounds {
     pub fn parse(v: &Value) -> Self {
@@ -101,12 +101,12 @@ impl Bounds {
 #[derive(Debug, Clone)]
 pub(crate) struct Polygon {
     pub bounds: Bounds,
-    edges: Vec<(Pt, Pt)>,
+    pub(crate) edges: Vec<(Pt, Pt)>,
     interior: Option<Bounds>,
 }
 
 impl Polygon {
-    fn new(rings: impl IntoIterator<Item = Vec<Pt>>) -> Self {
+    pub(crate) fn new(rings: impl IntoIterator<Item = Vec<Pt>>) -> Self {
         let mut edges = vec![];
         let (mut x, mut y, mut u, mut v) = (
             f64::INFINITY,
@@ -155,6 +155,19 @@ impl Polygon {
         }
         poly
     }
+    pub fn signed_distance(&self, p: Pt) -> f64 {
+        let d = self
+            .edges
+            .iter()
+            .map(|&(a, b)| point_segment_sq(p, a, b))
+            .fold(f64::INFINITY, f64::min)
+            .sqrt();
+        if self.contains(p) {
+            -d
+        } else {
+            d
+        }
+    }
     pub fn contains(&self, p: Pt) -> bool {
         let mut inside = false;
         for &(a, b) in &self.edges {
@@ -191,7 +204,36 @@ pub(crate) enum Shape {
 }
 
 #[derive(Debug, Clone)]
+pub(crate) enum DrillShape {
+    Circle(Pt, f64),
+    Slot(Pt, Pt, f64),
+    Profile(Polygon),
+}
+
+impl DrillShape {
+    pub fn bounds(&self) -> Bounds {
+        match *self {
+            Self::Circle(a, r) => Bounds::around(a, a, r),
+            Self::Slot(a, b, r) => Bounds::around(a, b, r),
+            Self::Profile(ref poly) => poly.bounds,
+        }
+    }
+    pub fn violates(&self, a: Pt, b: Pt, r: f64) -> bool {
+        match *self {
+            Self::Circle(p, d) => segment_sq(a, b, p, p) < (r + d - 1e-12).powi(2),
+            Self::Slot(u, v, d) => segment_sq(a, b, u, v) < (r + d - 1e-12).powi(2),
+            Self::Profile(ref poly) => poly.touches(a, b, (r - 1e-12).max(0.)),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct Pad {
+    pub(crate) drill: Option<DrillShape>,
+    pub plated: bool,
+    pub smd: bool,
+    pub mask: Option<f64>,
+    pub via_in_pad: Option<bool>,
     pub id: String,
     pub number: String,
     pub comp: String,
@@ -201,6 +243,7 @@ pub struct Pad {
     pub layers: Vec<i64>,
     pub(crate) shape: Shape,
     pub(crate) radius: f64,
+    pub(crate) tessellation_radius: f64,
 }
 
 fn rotate((x, y): Pt, (sin, cos): Pt) -> Pt {
@@ -238,17 +281,56 @@ pub(crate) fn transform_pads(req: &Value, terminals: bool) -> Vec<Pad> {
                 let (x, y) = rotate(q, alpha);
                 world((offset.0 + x, offset.1 + y))
             };
+            // Hole offsets are in hole-local coordinates, independent of copper offsets.
+            let beta = num(&pad["hole_angle_deg"]).to_radians().sin_cos();
+            let hole_point = |x: f64, y: f64| {
+                let (dx, dy) = rotate(
+                    rotate(
+                        (
+                            x + num(&pad["hole_offset_x_mm"]),
+                            y + num(&pad["hole_offset_y_mm"]),
+                        ),
+                        beta,
+                    ),
+                    alpha,
+                );
+                world((num(&pad["rel_x_mm"]) + dx, num(&pad["rel_y_mm"]) + dy))
+            };
+            let mut width = num(&pad["hole_width_mm"]);
+            if width <= 0. {
+                width = num(&pad["hole_mm"]);
+            }
+            let height = num(&pad["hole_height_mm"]);
+            let drill = if pad["hole_shape"] == "POLY" && list(&pad["hole_outline_mm"]).len() >= 3 {
+                Some(DrillShape::Profile(Polygon::new([points(
+                    &pad["hole_outline_mm"],
+                )
+                .into_iter()
+                .map(|(x, y)| hole_point(x, y))
+                .collect()])))
+            } else if pad["hole_shape"] == "SLOT" {
+                if width <= 0. || height <= 0. {
+                    None
+                } else {
+                    let r = width.min(height) * 0.5;
+                    let (x, y) = (width * 0.5 - r, height * 0.5 - r);
+                    Some(DrillShape::Slot(hole_point(-x, -y), hole_point(x, y), r))
+                }
+            } else if width > 0. {
+                Some(DrillShape::Circle(hole_point(0., 0.), width * 0.5))
+            } else {
+                None
+            };
             let mut layers = ids(&pad["layer_ids"]);
             if layers.is_empty() {
                 let layer = pad["layer_id"].as_i64().unwrap_or(1);
-                layers = if pad["is_through_hole"] == true
-                    || matches!(layer, 0 | 12)
-                    || num(&pad["hole_mm"]) > 0.0
-                {
-                    active.clone()
-                } else {
-                    vec![layer]
-                };
+                layers =
+                    if pad["is_through_hole"] == true || matches!(layer, 0 | 12) || drill.is_some()
+                    {
+                        active.clone()
+                    } else {
+                        vec![layer]
+                    };
             }
             if flip {
                 for l in &mut layers {
@@ -311,6 +393,19 @@ pub(crate) fn transform_pads(req: &Value, terminals: bool) -> Vec<Pad> {
                 }
             };
             result.push(Pad {
+                tessellation_radius: if matches!(
+                    label(&pad["shape"]).to_ascii_uppercase().as_str(),
+                    "ELLIPSE" | "CIRCLE" | "OVAL" | "ROUND" | "CAPSULE" | "OBLONG"
+                ) {
+                    w.max(h)
+                } else {
+                    radius
+                },
+                smd: drill.is_none() && pad["is_through_hole"] != true,
+                drill,
+                plated: pad["plated"] != false,
+                mask: pad["solder_mask_expansion_mm"].as_f64(),
+                via_in_pad: pad["allow_via_in_pad"].as_bool(),
                 id: label(&pad["pad_id"]).into(),
                 number: label(&pad["pad_number"]).into(),
                 comp: label(&comp["id"]).into(),
