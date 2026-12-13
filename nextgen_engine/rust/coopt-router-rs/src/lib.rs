@@ -1,3 +1,4 @@
+pub mod boundary;
 mod clearance;
 mod connectivity;
 mod contact;
@@ -9,6 +10,7 @@ mod length_budget;
 mod overlay;
 mod pathfinder;
 pub mod protocol;
+pub mod ripup;
 mod signature;
 mod smooth;
 pub mod transaction;
@@ -197,7 +199,9 @@ impl Session<'_> {
         let mut groups = Vec::new();
         // An off-grid tap or midspan contact need not coincide with a sample.
         // Grow from the certified islands when a pre-routed trunk is present.
-        let certified = length_budget::constrained(self.req, n).then(|| {
+        let certified = (length_budget::constrained(self.req, n)
+            || self.req["local_window"].is_object())
+        .then(|| {
             let base = transaction::ImmutableBase::from_routing(self.req, &self.tracks, &self.vias);
             let view = views::ElectricalConnectivityView::on_net(&base.view(), n);
             (view.terminals(), view.taps(n))
@@ -249,19 +253,11 @@ impl Session<'_> {
                 for e in geometry::track_points(t).windows(2) {
                     sample(&mut g, e[0], e[1], t["layer_id"].as_i64().unwrap())
                 }
-                if self.req["local_window"].is_object() {
-                    g.retain(|v| inside(v.0, bbox(&self.req["local_window"])))
-                }
                 if !g.is_empty() {
                     attach(&mut groups, g)
                 }
             }
             for v in self.vias.iter().filter(|v| v["net"] == n) {
-                if self.req["local_window"].is_object()
-                    && !inside(xy(v), bbox(&self.req["local_window"]))
-                {
-                    continue;
-                }
                 attach(
                     &mut groups,
                     self.layers
@@ -363,6 +359,7 @@ pub fn inspect(request: Request) -> Value {
 }
 
 pub fn route(request: Request) -> Result<Value, &'static str> {
+    pathfinder::take_s2_invocations();
     let started = Instant::now();
     let mut req = request.into_json();
     if req["contract"]
@@ -459,6 +456,64 @@ pub fn route(request: Request) -> Result<Value, &'static str> {
         escapes: Default::default(),
     };
     let preserve_all = req["contract"]["run_policy"]["routing_retention"] == "preserve_existing";
+    let moved_nets: BTreeSet<String> = if window.is_some() && !preserve_all {
+        let poses: BTreeMap<_, _> = arr(&req["placement"]["poses"])
+            .iter()
+            .map(|p| (s(&p["comp_id"]), p))
+            .collect();
+        arr(&board["components"])
+            .iter()
+            .filter(|c| {
+                poses.get(s(&c["id"])).is_some_and(|p| {
+                    ["x_mm", "y_mm", "angle_deg"]
+                        .iter()
+                        .any(|&k| (f(&c[k]) - f(&p[k])).abs() > 1e-6)
+                        || s(&c["layer"]) != s(&p["layer"])
+                })
+            })
+            .flat_map(|c| arr(&c["pads"]).iter().map(|p| s(&p["net"]).to_owned()))
+            .filter(|n| !n.is_empty())
+            .collect()
+    } else {
+        BTreeSet::new()
+    };
+    let interior = |v: &Value, via: bool, b: [f64; 4]| {
+        if via {
+            inside(xy(v), b)
+        } else {
+            geometry::track_points(v).iter().all(|&p| inside(p, b))
+        }
+    };
+    let legal_in_world = |w: &World, v: &Value, via: bool| {
+        let net = w.bind(s(&v["net"]));
+        if via {
+            w.validate_via_global(net, xy(v), f(&v["diameter_mm"]), f(&v["drill_mm"]))
+        } else {
+            let layer = v["layer_id"].as_i64().unwrap_or(1);
+            let width = f(&v["width_mm"]);
+            geometry::track_points(v)
+                .windows(2)
+                .all(|e| w.validate_track_global(net, layer, e[0], e[1], width))
+        }
+    };
+    let mut invalid_interior_nets: BTreeSet<String> = BTreeSet::new();
+    let mut full_rip_nets: BTreeSet<String> = BTreeSet::new();
+    if let Some(b) = window.filter(|_| !preserve_all) {
+        for (key, via) in [("tracks", false), ("vias", true)] {
+            for v in arr(&prev[key]) {
+                let net = s(&v["net"]);
+                if !preserved(v)
+                    && nets.contains_key(net)
+                    && !legal_in_world(&base.world, v, via)
+                {
+                    invalid_interior_nets.insert(net.to_owned());
+                    if !interior(v, via, b) {
+                        full_rip_nets.insert(net.to_owned());
+                    }
+                }
+            }
+        }
+    }
     for (key, via) in [("tracks", false), ("vias", true)] {
         for v in arr(&board[key])
             .iter()
@@ -468,17 +523,13 @@ pub fn route(request: Request) -> Result<Value, &'static str> {
             if base.ids.contains(s(&v["id"])) {
                 continue;
             }
-            if preserved(v)
-                || preserve_all
-                || !nets.contains_key(s(&v["net"]))
-                || window.is_some_and(|b| {
-                    if via {
-                        !inside(xy(v), b)
-                    } else {
-                        geometry::track_points(v).iter().any(|&p| !inside(p, b))
-                    }
-                })
-            {
+            let net = s(&v["net"]);
+            let keep_in_window = window.is_some_and(|b| {
+                !full_rip_nets.contains(net)
+                    && (!interior(v, via, b)
+                        || (!moved_nets.contains(net) && !invalid_interior_nets.contains(net)))
+            });
+            if preserved(v) || preserve_all || !nets.contains_key(net) || keep_in_window {
                 base.add(v.clone(), via)
             }
         }
@@ -490,14 +541,24 @@ pub fn route(request: Request) -> Result<Value, &'static str> {
         .iter()
         .flat_map(|p| [s(&p["positive_net"]), s(&p["negative_net"])])
         .collect();
+    if window.is_some() && !preserve_all {
+        ripup::repair_window(&mut base, &targets, &paired);
+    }
     length_budget::route(&mut base, &pads, &paired);
+    let has_other_nets = nets.keys().any(|n| !paired.contains(n));
+    let dp_rem = deadline.saturating_duration_since(Instant::now());
+    let dp_cap = if has_other_nets {
+        (dp_rem / 2).min(Duration::from_millis(1200))
+    } else {
+        dp_rem.min(Duration::from_millis(1200))
+    };
     let (tracks, vias) = diff_pair::route(
         &req,
         &base.world,
         &pads,
         &base.tracks,
         &base.vias,
-        deadline.min(Instant::now() + Duration::from_secs(1)),
+        Instant::now() + dp_cap,
     );
     for t in tracks {
         base.add(t, false)
@@ -628,6 +689,13 @@ pub fn route(request: Request) -> Result<Value, &'static str> {
     let (mut run, mut errors) = best.unwrap();
     run.metrics = totals;
     let mut failed_constraints = score.3;
+    if !errors.is_empty()
+        && !preserve_all
+        && Instant::now() < deadline
+        && ripup::repair_blocked_endpoints(&mut run, &errors, endpoints, &targets)
+    {
+        (errors, failed_constraints) = connectivity::disconnected(&mut run, false, endpoints);
+    }
     if !errors.is_empty() && Instant::now() < deadline {
         let pitch = run.pitch;
         run.pitch = 0.1;
@@ -654,6 +722,7 @@ pub fn route(request: Request) -> Result<Value, &'static str> {
     }
     let routing_search_ms =
         started.elapsed().as_secs_f64() * 1000. - world_build_ms - connectivity_ms;
+    run.metrics.s2_invocations = pathfinder::take_s2_invocations();
     let mut feedback = feedback::make(
         &req,
         &all,

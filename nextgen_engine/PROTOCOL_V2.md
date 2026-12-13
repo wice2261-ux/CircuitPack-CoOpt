@@ -312,6 +312,38 @@ and unknown rules report `unverified`. Search failures never authorize
 permanent cuts. The router only issues a geometric seal witness after
 an independent keepout check and evidence screening.
 
+## P1-A local edits and search
+
+The Rust engine advertises three optional optimization capabilities.
+Existing requests and the routing result schema remain valid.
+
+- `boundary_ports.v1` allows an authorized straight track to be clipped at
+  the edges of `local_window`, including a track with both ends outside.
+  The result contains ordinary tracks with new IDs for the exterior stubs.
+  The router records the surviving certain components before staging a
+  cut and reconnects distinct islands of the original branch. Ports stay
+  internal to the transaction. Arcs, body-only overlaps, boundary vias,
+  protected copper and untargeted nets retain their original geometry.
+- `leaf_ripup.v1` permits bounded retries of unresolved endpoints after
+  negotiation. A retry considers up to two blocking nets, one at a time.
+  The victim path and the displaced branch commit together after DFM,
+  endpoint partition, shared-resource and constraint checks. The phase
+  uses at most half the remaining search budget, capped at two seconds,
+  with a 200 ms deadline per attempt. Existing copper remains protected
+  under `preserve_existing`.
+- `pareto_s2.v1` enables a local retry for difficult repairs and constrained
+  lengths. Each node and incoming heading retains up to four alternatives
+  trading cost, via count and planar length. The limits are 4,000 expansions,
+  24,000 labels and 250 ms or the remaining caller budget, whichever is
+  shorter. An unsuccessful search that discarded a nondominated label
+  reports `LabelTruncated` with `candidate_truncated`.
+
+The optional integer counters in `feedback.search_metrics` include
+`leaf_ripup_attempts`, `leaf_ripup_commits`, `leaf_ripup_rollbacks` and
+`s2_invocations`. Attempts include candidates rejected by the impact
+check. Every attempt counts as one commit or one rollback. S2 invocations
+include length retries and local searches even when the result is discarded.
+
 ## P0-D routing and solution selection
 
 `Contractv2.with_length_budget(source, target, max_routed_len_mm, max_dist_mm=...)`
@@ -339,3 +371,70 @@ and severity. A working branch is private. A safe partial solution can
 inherit defects. Complete publication also requires strict connectivity,
 zero Tier 0 and Tier 1 violations, verified manufacturing checks and matching
 semantic digests after serialization and reload.
+## P1-B local placement and private trials
+
+`Contractv2.mobility_policies` defaults to an empty list. Each `MobilityPolicy`
+identifies a component by `comp_ref` or resolved `comp_id`. A fixed component
+keeps its source pose. A rigid member follows its template. An elastic member
+can be individually unlocked without a passive prefix or hull test. A free
+component can move independently. Physical locks still apply. Unspecified
+members retain the existing edge fallback rules. The inclusive
+`allowed_translation_region` constrains the component origin, `max_drift_mm`
+bounds Euclidean displacement from the source and `allowed_rotation=false`
+preserves the source angle. `electrical_dependencies` adds affected net names.
+
+Local scoring shares one padded witness window across proposals and the
+incumbent. The lattice retains its board origin. Window boundaries cannot
+certify permanent capacity cuts. Diagnosis selects routing only, an elastic
+`micro_perturb_2d` translation, or structural repacking. Micro moves minimize
+squared displacement over clearance and mobility half-spaces within a disk.
+Placement legality and circular proximity bounds are checked before routing.
+
+A rejected safe placement can seed a private `WorkingBranch` after a reduction
+in crossings, boundary or keepout defects, decoupling excess, or local overflow
+(over 0.05 mm). At most two follow-ups share the slice and trial budgets.
+Each depth-two log records `working_branch_depth=2` and a zero-based
+`parent_trial_index`. Only a combined improvement over the unchanged
+`BestSafePartial` passing source-relative checks can be promoted.
+`solution_states.depth_two_trials` counts these attempts. After promotion or
+rollback, `working_branch` is null.
+
+## P2 benchmark entry points and B-class extensions
+
+`build_placement_request` and `run_full_benchmark` take a keyword
+`contract_mode` and an optional `explicit_contract` of type `Contractv2`.
+The full benchmark records `contract_mode` alongside the resolved contract
+in its JSON report. Existing CLI invocations retain the default mode.
+
+- **Fixture-Assisted** (`fixture_assisted`, default) applies the historical
+  pack, pin assignment and edge overhang corrections to the resolved copy.
+  Use this entry for comparisons with previous benchmark runs.
+- **Generic Contract Benchmark** (`generic`) resolves the supplied contract
+  against board identities. When omitted, the source board goes through
+  `resolve_contract_v2(source)`. Neither path invokes fixture corrections.
+  Use explicit typed endpoints and `MobilityPolicy` entries to express
+  design intent for cross-board tests. An explicit contract replaces default
+  extraction and remains unchanged in the caller.
+
+Both modes use the same routing retention, evidence and audit rules.
+Under designator or net renaming, rigid transforms and record shuffles,
+compare native rule interpretation, constraints, protected geometry,
+certain connectivity and constructed defect detection. Compare search
+outcomes under equal budgets. Route geometry may differ.
+
+`contract_mode` belongs to benchmark preparation. Engines consume the
+resolved `Contractv2.mobility_policies` under the P1-B rules above.
+`scoped_master_slave` is an optional local optimization. The master varies
+two to four movable blocks within a hard window. The slave routes affected
+nets within that window. Both use the current request types. A failed pose
+can be excluded for the remaining local iterations. Only
+`CAPACITY_CUT_PROOF` evidence can promote a persistent cut. A candidate
+must improve the independent audit without new or worsened source defects.
+These extensions add no mandatory semantic capability.
+
+The v2.0 subprocess exchange continues to send full JSON requests.
+The future session boundary reserves `session_id`, `base_digest`,
+`world_revision` and `rule_digest` for responses and `expected_revision`
+for delta, evaluation, commit and rollback requests. No engine sends or
+requires these fields today. Persistent sessions, shared memory and
+binary transport remain deferred pending profiling.

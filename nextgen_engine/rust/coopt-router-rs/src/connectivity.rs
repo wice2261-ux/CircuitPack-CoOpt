@@ -8,6 +8,23 @@ use crate::{
 };
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
+
+/// Require a strict gain in the victim's original certain island. Other
+/// islands may already be joined on an incomplete net.
+pub(crate) fn gained_endpoint(
+    before: &ElectricalConnectivityView,
+    after: &ElectricalConnectivityView,
+    victim: &Pad,
+    pads: &[&Pad],
+) -> bool {
+    let (old, new) = (before.terminals(), after.terminals());
+    let key = pad_key(victim);
+    pads.iter().any(|p| {
+        let other = pad_key(p);
+        old[&key] != old[&other] && new[&key] == new[&other]
+    })
+}
+
 pub(crate) fn disconnected<'a>(
     run: &mut Session,
     repair: bool,

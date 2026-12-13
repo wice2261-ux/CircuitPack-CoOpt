@@ -11,7 +11,8 @@ from ..adapters.eprj3_v2 import resolve_project_files
 from ..orchestrator.coopt_v2 import CounterfactualOrchestratorV2, complete as is_complete
 from ..placer.alignment import apply_tex_box_glue_alignment
 from ..planner.placement import HPWLOnlyPlacerV2, PlacementScorer, PortChannelPlacerV2
-from ..protocol import assert_capabilities_compatible, resolve_effective_rules
+from ..protocol import Contractv2, assert_capabilities_compatible, resolve_effective_rules
+from ..protocol.spi import ContractMode
 from ..router import resolve_routing_engine
 from ._benchmark import validate_output
 from .auditor import audit_board_v2
@@ -31,13 +32,15 @@ def _placer(name):
 
 
 def run_full_benchmark(project, *, placer="cpsat", router="auto", mode="optimize", rounds=3,
-                       time_budget_s=30.0, out_dir=None, validate=False, advisor="off", intents=(), emit_html=False):
+                       time_budget_s=30.0, out_dir=None, validate=False, advisor="off", intents=(), emit_html=False,
+                       contract_mode: ContractMode = "fixture_assisted", explicit_contract: Contractv2 | None = None):
     with profile_run() as timing:
         return _run(project, placer, router, mode, rounds, time_budget_s, out_dir,
-                    validate, advisor, intents, emit_html, timing)
+                    validate, advisor, intents, emit_html, timing, contract_mode, explicit_contract)
 
 
-def _run(project, placer, router, mode, rounds, time_budget_s, out_dir, validate, advisor, intents, emit_html, timing):
+def _run(project, placer, router, mode, rounds, time_budget_s, out_dir, validate, advisor, intents, emit_html, timing,
+         contract_mode, explicit_contract):
     wall_start = monotonic()
     if rounds < 0 or not isfinite(time_budget_s) or time_budget_s <= 0:
         raise ValueError("Expected non-negative rounds and a positive finite time budget")
@@ -46,7 +49,8 @@ def _run(project, placer, router, mode, rounds, time_budget_s, out_dir, validate
     with measure("source_load_ms"):
         source_board = load_board_v2(project)
     with measure("rule_resolve_ms"):
-        request = build_placement_request(source_board, mode=mode)
+        request = build_placement_request(source_board, mode=mode, contract_mode=contract_mode,
+                                          explicit_contract=explicit_contract)
         board, contract = request.board, request.contract
         rules = resolve_effective_rules(board, contract)
         if rules.rule_conflicts:
@@ -138,7 +142,7 @@ def _run(project, placer, router, mode, rounds, time_budget_s, out_dir, validate
     audit.project_name = output.stem
 
     report = dict(
-        project=board.project_name, components=len(board.components), nets=len(board.nets),
+        project=board.project_name, components=len(board.components), nets=len(board.nets), contract_mode=contract_mode,
         layers=board.copper_layer_count, mode=mode, rounds=rounds, time_budget_s=time_budget_s,
         placer=placer, router=routing_engine.describe().engine_name, elapsed_ms=elapsed,
         defect_diff=changes.model_dump(mode="json"),

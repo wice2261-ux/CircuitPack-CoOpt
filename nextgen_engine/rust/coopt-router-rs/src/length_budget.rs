@@ -238,18 +238,46 @@ impl Budget<'_> {
                     .collect::<Vec<_>>()
             };
             let (from, to) = (contacts(a), contacts(b));
-            for bounded in [false, true] {
+            enum Retry {
+                Normal,
+                Shortest,
+                Pareto,
+                CappedShortest,
+            }
+            let bound = (self.limit - used).max(0.);
+            let mut retry_capped = false;
+            for retry in [
+                Retry::Normal,
+                Retry::Shortest,
+                Retry::Pareto,
+                Retry::CappedShortest,
+            ] {
                 if Instant::now() >= run.deadline {
                     break;
                 }
-                let search = run.search(n, r, &layers, self.via_limit);
-                let result = if bounded {
-                    search.wire_bounded(&from, &to, (self.limit - used).max(0.))
-                } else {
-                    search.wire(&from, &to)
+                // Probe one extra layer excursion for the physical shortest
+                // candidate. An over-budget probe is never staged. Retain the
+                // capped shortest fallback if S2 exhausts its local frontier.
+                let cap = match retry {
+                    Retry::Shortest if self.via_limit > 0 => self.via_limit + 2,
+                    Retry::CappedShortest if !retry_capped => break,
+                    _ => self.via_limit,
+                };
+                let search = run.search(n, r, &layers, cap);
+                let result = match retry {
+                    Retry::Normal => search.wire(&from, &to),
+                    Retry::Shortest | Retry::CappedShortest => {
+                        search.wire_bounded(&from, &to, bound)
+                    }
+                    Retry::Pareto => search.wire_s2(&from, &to, Some(bound)),
                 };
                 let route = match result {
                     Err(e) => {
+                        retry_capped |= cap > self.via_limit
+                            && matches!(
+                                e.code,
+                                FailureCode::NodeLimit | FailureCode::LabelTruncated
+                            );
                         run.metrics.observe(e.metrics);
                         run.failures.push(json!(e));
                         continue;
@@ -259,6 +287,16 @@ impl Budget<'_> {
                         path
                     }
                 };
+                if route
+                    .vertices
+                    .windows(2)
+                    .filter(|e| e[0].1 != e[1].1)
+                    .count()
+                    > self.via_limit
+                {
+                    retry_capped = true;
+                    continue;
+                }
                 if let Some(c) = evaluate(&mut base, run, n, r, route, &before.measured) {
                     let len = c.length(self.id);
                     if len + EPS < best.as_ref().map_or(old, |v| v.length(self.id)) {
@@ -401,6 +439,27 @@ mod tests {
         assert_eq!(witness["blocking_comp_ids"], json!(["obstacle"]));
         assert_eq!(witness["blocking_object_ids"], json!(["obstacle:p:"]));
         assert!(!feedback["converged"].as_bool().unwrap());
+    }
+
+    #[test]
+    fn s2_length_retry_never_emits_over_budget_vias() {
+        let mut req = request();
+        req["contract"]["decoupling"][0] = budget("right", 6.4);
+        req["contract"]["decoupling"][0]["max_vias"] = json!(2);
+        let regions = req["board"]["geometry_regions"].as_array_mut().unwrap();
+        for (layer, x, height) in [(1, 2.6, 1.2), (1, 5.4, 1.2), (2, 4., 0.2)] {
+            regions.push(json!({
+                "kind":"keepout","layer_ids":[layer],"prohibit_types":["COPPER"],
+                "outer_ring_mm":[[x-0.2,3.-height],[x+0.2,3.-height],[x+0.2,3.+height],[x-0.2,3.+height]]
+            }));
+        }
+        let report = crate::route(serde_json::from_value(req).unwrap()).unwrap();
+        assert_eq!(report["feedback"]["converged"], true, "{report}");
+        assert_eq!(arr(&report["result"]["vias"]).len(), 2, "{report}");
+        assert_eq!(
+            report["feedback"]["search_metrics"]["s2_invocations"], 1,
+            "{report}"
+        );
     }
 
     #[test]

@@ -9,28 +9,50 @@ from ..adapters import load_board_v2, resolve_contract_v2, writeback_v2
 from ..adapters.eprj3_v2 import resolve_project_files
 from ..planner.placement import PlacementScorer, movable_blocks, translate
 from ..planner.topology import evaluate_port_inversions
-from ..protocol import BoardIRv2, PlacementPlanV2, PlacementRequestV2, RoutingResultV2, assert_capabilities_compatible
+from ..protocol import (
+    BoardIRv2, Contractv2, PlacementPlanV2, PlacementRequestV2, RoutingResultV2, assert_capabilities_compatible,
+)
 from ..protocol.rules import RunPolicyV2
+from ..protocol.spi import ContractMode
 from ._benchmark import clear_unlocked_routing, usb_pair, validate_output
 from .auditor import audit_board_v2
 
 
 def build_placement_request(project, *, mode=None, scramble=False, run_policy=None, retention=None,
-                            evidence_policy=None):
-    """Use rigid sensor packs, elastic functional groups and explicit USB pin assignments."""
+                            evidence_policy=None, contract_mode: ContractMode = "fixture_assisted",
+                            explicit_contract: Contractv2 | None = None):
+    """Resolve design intent and prepare the working board under the selected run policy."""
+    if contract_mode not in ("fixture_assisted", "generic"):
+        raise ValueError(f"Unknown contract mode {contract_mode!r}")
     source = project if isinstance(project, BoardIRv2) else load_board_v2(project)
-    contract, _ = resolve_contract_v2(source)
+    contract = explicit_contract if explicit_contract is not None else resolve_contract_v2(source)[0]
     defaults = RunPolicyV2.model_validate(run_policy) if run_policy is not None else contract.run_policy
     mode = defaults.placement_mode if mode is None else mode
-    contract.run_policy = RunPolicyV2(
+    policy = RunPolicyV2(
         placement_mode=mode,
         routing_retention=defaults.routing_retention if retention is None else retention,
         evidence_policy=defaults.evidence_policy if evidence_policy is None else evidence_policy,
     )
     if scramble and mode != "fresh":
         raise ValueError("--scramble requires --mode fresh")
-    board = clear_unlocked_routing(source, retention=contract.run_policy.routing_retention,
-                                   evidence_policy=contract.run_policy.evidence_policy)
+    board = clear_unlocked_routing(source, retention=policy.routing_retention, evidence_policy=policy.evidence_policy)
+    if explicit_contract is not None:
+        contract, _ = resolve_contract_v2(board, explicit_contract)
+    contract.run_policy = policy
+    if contract_mode == "fixture_assisted":
+        contract = _fixture_contract(board, contract)
+    start = PlacementPlanV2.from_board(board)
+    if scramble:
+        rng = Random(42)
+        x0, y0, x1, y1 = board.board_outline_bbox.bounds
+        for _, members in movable_blocks(board, contract):
+            ref = next(p for p in start.poses if p.comp_id == min(members))
+            start = translate(start, members, (x0 + x1) / 2 + rng.uniform(-0.5, 0.5) - ref.x_mm,
+                              (y0 + y1) / 2 + rng.uniform(-0.5, 0.5) - ref.y_mm)
+    return PlacementRequestV2(board=board, contract=contract, previous_placement=start, mode=mode)
+
+
+def _fixture_contract(board, contract):
     # The legacy grouping heuristic puts all of BoardB in a single pack with H2
     # and groups overlapping USB1/U9 on BoardA. Only sensor packs are templates
     # in this benchmark. Retain the other groups for floorplanning hints.
@@ -46,16 +68,7 @@ def build_placement_request(project, *, mode=None, scramble=False, run_policy=No
     for lock in contract.spatial_locks:
         if lock.lock_type == "board_edge" and lock.comp_ref == "USB1":
             lock.allow_courtyard_overhang = True
-    contract, _ = resolve_contract_v2(board, contract)
-    start = PlacementPlanV2.from_board(board)
-    if scramble:
-        rng = Random(42)
-        x0, y0, x1, y1 = board.board_outline_bbox.bounds
-        for _, members in movable_blocks(board, contract):
-            ref = next(p for p in start.poses if p.comp_id == min(members))
-            start = translate(start, members, (x0 + x1) / 2 + rng.uniform(-0.5, 0.5) - ref.x_mm,
-                              (y0 + y1) / 2 + rng.uniform(-0.5, 0.5) - ref.y_mm)
-    return PlacementRequestV2(board=board, contract=contract, previous_placement=start, mode=mode)
+    return resolve_contract_v2(board, contract)[0]
 
 
 def _verify(audit):

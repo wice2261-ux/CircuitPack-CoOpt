@@ -8,10 +8,24 @@ use crate::{
 use serde::Serialize;
 use serde_json::Value;
 use std::{
+    cell::Cell,
     cmp::Reverse,
     collections::{BinaryHeap, HashMap},
-    time::Instant,
+    time::{Duration, Instant},
 };
+
+thread_local! {
+    static S2_INVOCATIONS: Cell<usize> = const { Cell::new(0) };
+}
+
+pub(crate) fn take_s2_invocations() -> usize {
+    S2_INVOCATIONS.replace(0)
+}
+
+const S2_BUCKET_SIZE: usize = 4;
+const S2_NODE_LIMIT: usize = 4_000;
+const S2_LABEL_LIMIT: usize = 24_000;
+const S2_TIME_LIMIT: Duration = Duration::from_millis(250);
 
 pub type Price = ([f64; 4], Option<i64>, f64);
 pub struct Search<'a> {
@@ -134,6 +148,7 @@ struct Label {
 enum Mode {
     S0,
     S1,
+    S2,
     // Same resources as S1. Cost *is* the centreline length, so the
     // cheapest label in a state is also its shortest physical label.
     Shortest,
@@ -145,17 +160,32 @@ struct SearchArena {
     alive: Vec<bool>,
     frontier: BinaryHeap<Reverse<(i64, u16, NodeId, LabelId)>>,
     best: HashMap<(NodeId, u8, u16), LabelId>,
+    pareto: HashMap<(NodeId, u8), Vec<LabelId>>,
+    label_truncated: bool,
 }
 impl Label {
     fn state(self, mode: Mode) -> (NodeId, u8, u16) {
         match mode {
             Mode::S0 => (self.node, NONE, 0),
             Mode::S1 | Mode::Shortest => (self.node, self.heading, self.vias_used),
+            Mode::S2 => unreachable!("S2 has a separate Pareto frontier"),
         }
+    }
+    // The incumbent wins ties, including differences within tolerance.
+    fn dominates(self, other: Self) -> bool {
+        self.vias_used <= other.vias_used
+            && self.phys_len <= other.phys_len + 1e-9
+            && self.cost <= other.cost + 1e-9
     }
 }
 impl SearchArena {
     fn dominated(&self, label: Label, mode: Mode) -> bool {
+        if mode == Mode::S2 {
+            return self
+                .pareto
+                .get(&(label.node, label.heading))
+                .is_some_and(|bucket| bucket.iter().any(|id| self.labels[id.0].dominates(label)));
+        }
         let (node, heading, used) = label.state(mode);
         // With a single upper bound on via count, fewer vias and no
         // greater cost dominate only within the same heading.
@@ -167,7 +197,30 @@ impl SearchArena {
     }
     fn push(&mut self, label: Label, mode: Mode, h: f64) {
         let id = LabelId(self.labels.len());
-        if let Some(old) = self.best.insert(label.state(mode), id) {
+        if mode == Mode::S2 {
+            if self.labels.len() == S2_LABEL_LIMIT {
+                // Continue checking already queued targets without allocating.
+                self.label_truncated = true;
+                return;
+            }
+            // Only retire queued entries. Descendants keep immutable parent IDs.
+            let bucket = self.pareto.entry((label.node, label.heading)).or_default();
+            bucket.retain(|old| {
+                if label.dominates(self.labels[old.0]) {
+                    self.alive[old.0] = false;
+                    false
+                } else {
+                    true
+                }
+            });
+            if bucket.len() == S2_BUCKET_SIZE {
+                // Deterministic admission order. Rejecting a trade-off destroys
+                // completeness even if the open set later drains normally.
+                self.label_truncated = true;
+                return;
+            }
+            bucket.push(id);
+        } else if let Some(old) = self.best.insert(label.state(mode), id) {
             self.alive[old.0] = false;
         }
         self.labels.push(label);
@@ -249,10 +302,10 @@ impl Search<'_> {
         let clearance = self.world.clearance(self.net);
         let radius = self.rule.width * 0.5;
         for (a, b, l) in progress.probes {
-            for (id, n, shape, r, c, _) in self
-                .world
-                .local_copper(l, Bounds::around(a, b, radius + clearance))
-            {
+            for (id, n, shape, r, c, _) in self.world.local_copper(
+                l,
+                Bounds::around(a, b, radius + self.world.clearance_bound()),
+            ) {
                 if n == self.net {
                     continue;
                 }
@@ -323,7 +376,12 @@ impl Search<'_> {
     }
 
     pub fn wire(&self, from: &[Vertex], to: &[Vertex]) -> Result<RoutePath, RouteFailure> {
-        self.find_path(from, to, None)
+        let mode = if self.via_limit < 5 {
+            Mode::S1
+        } else {
+            Mode::S0
+        };
+        self.find_path(from, to, None, mode)
     }
 
     pub fn wire_bounded(
@@ -332,7 +390,21 @@ impl Search<'_> {
         to: &[Vertex],
         max_len_mm: f64,
     ) -> Result<RoutePath, RouteFailure> {
-        self.find_path(from, to, Some(max_len_mm))
+        self.find_path(from, to, Some(max_len_mm), Mode::Shortest)
+    }
+
+    pub fn wire_s2(
+        &self,
+        from: &[Vertex],
+        to: &[Vertex],
+        max_len_mm: Option<f64>,
+    ) -> Result<RoutePath, RouteFailure> {
+        S2_INVOCATIONS.set(S2_INVOCATIONS.get() + 1);
+        let local = Search {
+            deadline: self.deadline.min(Instant::now() + S2_TIME_LIMIT),
+            ..*self
+        };
+        local.find_path(from, to, max_len_mm, Mode::S2)
     }
 
     fn find_path(
@@ -340,6 +412,7 @@ impl Search<'_> {
         from: &[Vertex],
         to: &[Vertex],
         bound: Option<f64>,
+        mode: Mode,
     ) -> Result<RoutePath, RouteFailure> {
         use FailureCode::*;
         let mut progress = Progress::default();
@@ -358,8 +431,13 @@ impl Search<'_> {
             return Err(self.failure(code, progress));
         }
         let mut code = OpenSetExhausted;
-        for retry in [false, true] {
-            let focus = if retry {
+        // S2 is itself a local retry. Build a focused overlay once and spend
+        // its entire node and label budget in that graph.
+        let attempts = if mode == Mode::S2 { 1 } else { 2 };
+        for retry in 0..attempts {
+            let focus = if mode == Mode::S2 {
+                Some(to[0].0)
+            } else if retry > 0 {
                 progress.closest.map(|(_, p)| p)
             } else {
                 None
@@ -378,20 +456,20 @@ impl Search<'_> {
                 };
                 continue;
             }
-            let mode = if bound.is_some() {
-                Mode::Shortest
-            } else if self.via_limit < 5 {
-                Mode::S1
-            } else {
-                Mode::S0
-            };
-            match self.run(&mut graph, mode, bound, &mut progress) {
+            let mut arena = SearchArena::default();
+            let result = self.run(&mut graph, mode, bound, &mut progress, &mut arena);
+            progress.metrics.peak_labels = progress.metrics.peak_labels.max(arena.labels.len());
+            match result {
                 Ok((vertices, unsmoothed)) => {
                     return Ok(RoutePath {
                         vertices,
                         unsmoothed,
                         metrics: progress.metrics,
                     })
+                }
+                Err(_) if arena.label_truncated => {
+                    code = LabelTruncated;
+                    break;
                 }
                 Err(Deadline) => {
                     code = Deadline;
@@ -410,6 +488,7 @@ impl Search<'_> {
         mode: Mode,
         bound: Option<f64>,
         progress: &mut Progress,
+        arena: &mut SearchArena,
     ) -> Result<(Vec<Vertex>, Vec<Vertex>), FailureCode> {
         use FailureCode::*;
         let net = self.world.bind(self.net);
@@ -423,7 +502,6 @@ impl Search<'_> {
                 })
                 .fold(f64::INFINITY, f64::min)
         };
-        let mut arena = SearchArena::default();
         for &node in &graph.starts {
             let seed = graph.seeds.get(&node).map(|&(_, e)| e);
             let length = seed.map_or(0., |e| e.length);
@@ -446,7 +524,9 @@ impl Search<'_> {
         // Keep a focused event retry after a saturated ordinary search,
         // without spending a second full search on the same blocked pin.
         const NODE_LIMIT: usize = 6500;
-        let limit = if mode == Mode::S0 && progress.metrics.expanded_nodes >= NODE_LIMIT {
+        let limit = if mode == Mode::S2 {
+            S2_NODE_LIMIT
+        } else if mode == Mode::S0 && progress.metrics.expanded_nodes >= NODE_LIMIT {
             NODE_LIMIT / 4
         } else {
             NODE_LIMIT
@@ -456,8 +536,7 @@ impl Search<'_> {
         let mut via_used = false;
         let mut length_pruned = false;
         while let Some((id, label)) = arena.pop() {
-            progress.metrics.peak_labels = progress.metrics.peak_labels.max(arena.labels.len());
-            if expanded % 32 == 0 && Instant::now() >= self.deadline {
+            if (mode == Mode::S2 || expanded % 32 == 0) && Instant::now() >= self.deadline {
                 return Err(Deadline);
             }
             if expanded >= limit {
@@ -487,13 +566,20 @@ impl Search<'_> {
                 let protected = graph.protected_indices(&points);
                 let path =
                     smooth_protected(&points, &protected, |l, a, b| graph.legal(l, a, b), 1.5);
+                if mode == Mode::S2 && Instant::now() >= self.deadline {
+                    return Err(Deadline);
+                }
                 if self.separated(&path) {
                     return Ok((path, crate::length_budget::coalesce(points, &protected)));
                 }
                 via_blocked = true;
                 continue;
             }
-            let bias = if bound.is_some() { 1. } else { self.bias(a, l) };
+            let bias = if mode == Mode::Shortest {
+                1.
+            } else {
+                self.bias(a, l)
+            };
             graph.neighbors(
                 label.node,
                 (label.vias_used as usize) < self.via_limit,
@@ -504,11 +590,12 @@ impl Search<'_> {
                 let (b, k) = graph.vertex(edge.next);
                 let via = l != k;
                 let phys_len = label.phys_len + edge.length;
-                if bound.is_some_and(|max| phys_len + heuristic((b, k)) > max + 1e-8) {
+                let epsilon = if mode == Mode::S2 { 1e-9 } else { 1e-8 };
+                if bound.is_some_and(|max| phys_len + heuristic((b, k)) > max + epsilon) {
                     length_pruned = true;
                     continue;
                 }
-                let cost = if bound.is_some() {
+                let cost = if mode == Mode::Shortest {
                     edge.length
                 } else if via {
                     1.6
@@ -678,6 +765,140 @@ mod regressions {
         );
         assert!(s.wire_bounded(&a, &b, 5.99).is_err());
     }
+    #[test]
+    fn s2_tradeoff_between_four_via_shortcut_and_long_planar_detour() {
+        let w = World::new(&json!({"board":{"active_copper_layers":[1,2],
+          "geometry_regions":[{"kind":"board_outline","outer_ring_mm":[[0,0],[8,0],[8,6],[0,6]]},
+          {"kind":"keepout","layer_ids":[1],"prohibit_types":["COPPER"],
+          "outer_ring_mm":[[2.4,2],[2.8,2],[2.8,4],[2.4,4]]},
+          {"kind":"keepout","layer_ids":[1],"prohibit_types":["COPPER"],
+          "outer_ring_mm":[[5.2,2],[5.6,2],[5.6,4],[5.2,4]]},
+          {"kind":"keepout","layer_ids":[2],"prohibit_types":["COPPER"],
+          "outer_ring_mm":[[3.8,2.8],[4.2,2.8],[4.2,3.2],[3.8,3.2]]}]}}));
+        let s = Search {
+            layers: &[1, 2],
+            via_limit: 2,
+            ..search(&w)
+        };
+        let (from, to) = ([((1., 3.), 1)], [((7., 3.), 1)]);
+        let length = |path: &RoutePath| {
+            path.vertices
+                .windows(2)
+                .map(|e| distance(e[0].0, e[1].0))
+                .sum::<f64>()
+        };
+        let count = |path: &RoutePath| {
+            path.vertices
+                .windows(2)
+                .filter(|e| e[0].1 != e[1].1)
+                .count()
+        };
+        let bound = 6.55;
+        let cheap = s.wire(&from, &to).unwrap();
+        assert!(length(&cheap) > bound, "{cheap:?}");
+        let shortest = Search { via_limit: 4, ..s }
+            .wire_bounded(&from, &to, bound)
+            .unwrap();
+        assert_eq!(count(&shortest), 4, "{shortest:?}");
+        let feasible = s.wire_s2(&from, &to, Some(bound)).unwrap();
+        assert_eq!(count(&feasible), 2);
+        assert!(length(&shortest) < length(&feasible) && length(&feasible) <= bound);
+        assert!(feasible.metrics.peak_labels <= S2_LABEL_LIMIT);
+        assert!(feasible.metrics.expanded_nodes <= S2_NODE_LIMIT);
+    }
+
+    #[test]
+    fn s2_frontier_is_per_heading_and_retires_dominated_labels() {
+        let mut arena = SearchArena::default();
+        let label = Label {
+            node: NodeId::Anchor(0),
+            parent: None,
+            incoming_bend: None,
+            heading: 0,
+            vias_used: 0,
+            phys_len: 5.,
+            cost: 5.,
+        };
+        for i in 0..5 {
+            let trade = Label {
+                cost: 5. + i as f64,
+                phys_len: 5. - i as f64,
+                ..label
+            };
+            assert!(!arena.dominated(trade, Mode::S2));
+            arena.push(trade, Mode::S2, 0.);
+        }
+        assert!(arena.label_truncated);
+        assert_eq!(arena.labels.len(), 4);
+        let other = Label {
+            heading: 1,
+            ..label
+        };
+        assert!(!arena.dominated(other, Mode::S2));
+        arena.push(other, Mode::S2, 0.);
+        assert!(arena.dominated(
+            Label {
+                vias_used: 1,
+                ..label
+            },
+            Mode::S2
+        ));
+        arena.push(
+            Label {
+                phys_len: 1.,
+                ..label
+            },
+            Mode::S2,
+            0.,
+        );
+        assert_eq!(arena.pareto[&(label.node, label.heading)].len(), 1);
+        assert_eq!(std::iter::from_fn(|| arena.pop()).count(), 2);
+    }
+
+    #[test]
+    fn s2_respects_deadlines_and_budget_failures() {
+        let w = World::new(&json!({"board":{"active_copper_layers":[1,2]}}));
+        let s = Search {
+            layers: &[1, 2],
+            ..search(&w)
+        };
+        let from = [((1., 1.), 1)];
+        let to = [((2., 1.), 2)];
+        let err = s.wire_s2(&from, &to, None).unwrap_err();
+        assert_eq!(err.code, FailureCode::ViaBudgetExhausted);
+        let expired = Search {
+            via_limit: 1,
+            deadline: Instant::now(),
+            ..s
+        };
+        let err = expired.wire_s2(&from, &to, Some(1.)).unwrap_err();
+        assert_eq!(err.code, FailureCode::Deadline);
+        assert_eq!(err.expanded_nodes, 0);
+        assert_eq!(err.solve_status, SolveStatus::BudgetExhausted);
+    }
+
+    #[test]
+    fn s2_truncation_takes_precedence_over_exhaustion() {
+        let w = World::new(&json!({"board":{"active_copper_layers":[1],
+          "geometry_regions":[{"kind":"board_outline","outer_ring_mm":[[0,0],[8,0],[8,4],[0,4]]},
+          {"kind":"keepout","prohibit_types":["COPPER"],
+          "outer_ring_mm":[[5,0],[6,0],[6,4],[5,4]]}]}}));
+        // Increasing detour heights trade extra length for lower channel price.
+        let prices: Vec<_> = (0..6)
+            .map(|k| ([0., 0., 3., 1.1 + 0.2 * k as f64], None, 0.5))
+            .collect();
+        let s = Search {
+            prices: &prices,
+            ..search(&w)
+        };
+        let failure = s
+            .wire_s2(&[((1., 1.), 1)], &[((7., 1.), 1)], None)
+            .unwrap_err();
+        assert_eq!(failure.code, FailureCode::LabelTruncated);
+        assert_eq!(failure.solve_status, SolveStatus::CandidateTruncated);
+        assert!(failure.metrics.peak_labels < S2_LABEL_LIMIT);
+    }
+
     #[test]
     fn large_trees_leave_space_for_target_anchors() {
         let w = World::new(&json!({"board":{"active_copper_layers":[1,2]}}));

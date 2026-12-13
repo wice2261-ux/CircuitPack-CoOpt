@@ -5,7 +5,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from heapq import heappop, heappush
 from itertools import combinations
-from math import ceil, dist, hypot, sqrt
+from math import ceil, dist, floor, hypot, sqrt
 
 import numpy as np
 import shapely
@@ -16,7 +16,10 @@ from shapely.ops import unary_union
 from .._geometry import courtyard_world, footprint_to_world, pose_digest
 from ..eval.auditor import _outline
 from ..eval.copper import _track_points, copper_primitives
-from ..protocol import BBox2D, BoardIRv2, ChannelEdgeLoad, ConflictWitness, Contractv2, PlacementPlanV2, RoutingResultV2
+from ..protocol import (
+    BBox2D, BoardIRv2, ChannelEdgeLoad, ConflictWitness, Contractv2, PlacementPlanV2, RoutingResultV2,
+    TypedEndpointRef,
+)
 from .topology import _port_map, _pose_map, assign_layer_hints, evaluate_port_inversions
 
 LayerNode = tuple[float, float, int]
@@ -105,12 +108,14 @@ class CongestionPricing:
     recommended_actions: tuple[str, ...] = ()
 
 
-def _restrictions(board, outline, cutouts, kind):
+def _restrictions(board, outline, cutouts, kind, *, windowed=False):
     allowed = {}
     for layer in board.active_copper_layers:
         keepouts = [r.polygon for r in board.geometry_regions if r.kind == "keepout" and r.applies_to([layer])
                     and (not r.prohibit_types or {kind, "COPPER"}.intersection(p.upper() for p in r.prohibit_types))]
         keepins = [r.polygon for r in board.geometry_regions if r.kind == "route_keepin" and r.applies_to([layer])]
+        if windowed:
+            keepouts = [p for p in keepouts if outline.intersects(p)]
         surface = outline.intersection(unary_union(keepins)) if keepins else outline
         allowed[layer] = surface.difference(unary_union([cutouts, *keepouts]))
     return allowed
@@ -129,12 +134,19 @@ def _edge_id(a, b):
     return ":".join(f"{x:.9f},{y:.9f},L{layer}" for x, y, layer in (a, b))
 
 
-def _physical_corridors(graph, board, outline, track_allowed, via_allowed, obstacles, copper, pitch):
-    x0, y0, x1, y1 = outline.bounds
+def _physical_corridors(graph, board, outline, track_allowed, via_allowed, obstacles, copper, pitch,
+                        *, lattice_bounds=None):
+    # Preserve the full-board sampling origin, pitch and edge IDs for local price reuse.
+    x0, y0, x1, y1 = lattice_bounds or outline.bounds
     nx, ny = max(1, ceil((x1 - x0) / pitch)), max(1, ceil((y1 - y0) / pitch))
     dx, dy = (x1 - x0) / nx, (y1 - y0) / ny
+    xs, ys = range(nx), range(ny)
+    if lattice_bounds is not None:
+        left, bottom, right, top = outline.bounds
+        xs = range(max(0, floor((left - x0) / dx)), min(nx, ceil((right - x0) / dx)))
+        ys = range(max(0, floor((bottom - y0) / dy)), min(ny, ceil((top - y0) / dy)))
     lattice = {(i, j): (round(x0 + (i + .5) * dx, 9), round(y0 + (j + .5) * dy, 9))
-               for i in range(nx) for j in range(ny)}
+               for i in xs for j in ys}
     neighbors = [(a, (a[0] + di, a[1] + dj), di, dj) for a in lattice for di, dj in ((1, 0), (0, 1))
                  if (a[0] + di, a[1] + dj) in lattice]
     segments = shapely.linestrings([[lattice[a], lattice[b]] for a, b, _, _ in neighbors]) if neighbors else []
@@ -170,10 +182,10 @@ def _physical_corridors(graph, board, outline, track_allowed, via_allowed, obsta
                 edge_id = _edge_id(na, nb)
                 graph.edges[edge_id] = ChannelEdge(edge_id, na, nb, float(capacity))
                 nodes[layer][a], nodes[layer][b] = na, nb
-        if nx == ny == 1:
-            xy = lattice[0, 0]
+        if len(lattice) == 1:
+            cell, xy = next(iter(lattice.items()))
             if free.covers(Point(xy)):
-                nodes[layer][0, 0] = (*xy, layer)
+                nodes[layer][cell] = (*xy, layer)
 
     if len(board.active_copper_layers) > 1:
         points = shapely.points(list(lattice.values()))
@@ -200,7 +212,7 @@ def _pad_access(board, poses, track_allowed, graph, copper):
     layer_courtyards = {}
     for layer in board.active_copper_layers:
         side = {1: "TOP", 2: "BOTTOM"}.get(layer)
-        ids = [ref for ref, pose in poses.items() if pose.layer == side]
+        ids = [ref for ref in graph.courtyards if poses[ref].layer == side]
         layer_courtyards[layer] = ids, STRtree([graph.courtyards[ref] for ref in ids])
     layer_copper = {}
     for layer in board.active_copper_layers:
@@ -382,7 +394,8 @@ def _proofs(board, poses, contract, ports, widths, outline, cutouts):
 
 
 def build_channel_graph(board: BoardIRv2, placement: PlacementPlanV2, contract: Contractv2,
-                        target_nets=None, layer_hints=None, *, target_endpoints=None, pitch_mm=2.0) -> ChannelGraph:
+                        target_nets=None, layer_hints=None, *, target_endpoints=(), window: BBox2D | None = None,
+                        pitch_mm=2.0) -> ChannelGraph:
     """Measure layered corridor apertures and attach only clearance-checked pad portals."""
     if pitch_mm <= 0:
         raise ValueError("Channel pitch must be positive")
@@ -400,25 +413,48 @@ def build_channel_graph(board: BoardIRv2, placement: PlacementPlanV2, contract: 
     blocks.update({comp.id: (comp.id,) for comp in board.components if comp.id not in grouped})
     graph = ChannelGraph(blocks=blocks, poses=poses, courtyards=courtyards)
     ports = _port_map(board, poses, target, target_endpoints)
-    if not ports:
+    if not ports and window is None:
         return graph
-    inversion = evaluate_port_inversions(board, placement, contract, target, target_endpoints=target_endpoints)
-    graph.inversions, graph.polarity_crossings = inversion.inversions, inversion.crossing_pairs
-    if layer_hints is None:
-        layer_hints = assign_layer_hints(board, placement, contract, target, target_endpoints=target_endpoints)
     outline, cutouts = _outline(board)
     has_outline = outline is not None
     if outline is None:
         outline = unary_union(list(courtyards.values())).envelope.buffer(pitch_mm)
+    lattice_bounds = None
+    if window is not None:
+        x0, y0, x1, y1 = window.bounds
+        pad = max(2., pitch_mm)
+        lattice_bounds = outline.bounds
+        outline = outline.intersection(box(x0 - pad, y0 - pad, x1 + pad, y1 + pad))
+        cutouts = cutouts.intersection(outline)
+        shapely.prepare(outline)
+        courtyards = {ref: poly for ref, poly in courtyards.items() if outline.intersects(poly)}
+        graph.courtyards = courtyards
+        ports = {net: [p for p in group if p.comp_id in courtyards and outline.covers(Point(p.xy))]
+                 for net, group in ports.items()}
+        ports = {net: group for net, group in ports.items() if group}
+        if not ports or outline.area <= 0:
+            return graph
+        # Restrict topology scoring as well, including remote pads on a shared net.
+        target = set(ports)
+        designators = {c.id: c.designator for c in board.components}
+        target_endpoints = [TypedEndpointRef(comp_id=p.comp_id, designator=designators[p.comp_id], net=net,
+                                             pad_number=p.pad.pad_number, pad_id=p.pad.pad_id)
+                            for net, group in ports.items() for p in group]
+    inversion = evaluate_port_inversions(board, placement, contract, target, target_endpoints=target_endpoints)
+    graph.inversions, graph.polarity_crossings = inversion.inversions, inversion.crossing_pairs
+    if layer_hints is None:
+        layer_hints = assign_layer_hints(board, placement, contract, target, target_endpoints=target_endpoints)
     if outline.is_empty or outline.area <= 0:
         return graph
-    track_allowed = _restrictions(board, outline, cutouts, "TRACK")
-    via_allowed = _restrictions(board, outline, cutouts, "VIA")
-    obstacles = {layer: unary_union([courtyards[ref] for ref, pose in poses.items() if pose.layer == side])
+    track_allowed = _restrictions(board, outline, cutouts, "TRACK", windowed=window is not None)
+    via_allowed = _restrictions(board, outline, cutouts, "VIA", windowed=window is not None)
+    obstacles = {layer: unary_union([poly for ref, poly in courtyards.items() if poses[ref].layer == side])
                  for layer, side in ((1, "TOP"), (2, "BOTTOM"))}
     locked = RoutingResultV2(tracks=[t for t in board.tracks if t.locked], vias=[v for v in board.vias if v.locked])
-    copper = list(copper_primitives(board, poses, locked))
-    nodes, lattice = _physical_corridors(graph, board, outline, track_allowed, via_allowed, obstacles, copper, pitch_mm)
+    copper = [item for item in copper_primitives(board, poses, locked)
+              if window is None or outline.intersects(item.geometry)]
+    nodes, lattice = _physical_corridors(graph, board, outline, track_allowed, via_allowed, obstacles, copper, pitch_mm,
+                                         lattice_bounds=lattice_bounds)
     rule_nets = set(ports) | {pad.net for c in board.components for pad in c.pads if pad.net}
     widths, clearances = {}, {}
     for net in rule_nets:
@@ -447,7 +483,8 @@ def build_channel_graph(board: BoardIRv2, placement: PlacementPlanV2, contract: 
             preferred_layer=layer_hints.get(net), max_vias=pair.max_vias if pair else None,
             object_refs=tuple(sorted({port.comp_id for port in members})),
         ))
-    if has_outline:
+    # A local window edge cannot prove a board-wide separator.
+    if has_outline and window is None:
         graph.proofs = _proofs(board, poses, contract, ports, widths, outline, cutouts)
     return graph
 

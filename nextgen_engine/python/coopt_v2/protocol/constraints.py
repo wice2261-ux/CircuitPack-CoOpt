@@ -41,6 +41,11 @@ class ModuleGroupV2(ProtocolModel):
     edge_fallback_tolerance_mm: float = Field(default=2.0, ge=0)
     core_locked_members: list[str] = Field(default_factory=list)
 
+    def supports_elastic_shift(self, designator: str, policy: "MobilityPolicy | None") -> bool:
+        if policy is not None:
+            return policy.mode in {"elastic_member", "free"}
+        return self.allow_edge_fallback_elastic and designator.startswith(("C", "R", "L", "FB"))
+
 
 class DiffPairV2Constraint(ProtocolModel):
     name: str
@@ -78,6 +83,45 @@ class SpatialLockV2(ProtocolModel):
     zone_bbox: BBox2D | None = None
     edge_tolerance_mm: float = Field(default=0.02, ge=0)
     allow_courtyard_overhang: bool = False
+
+
+class MobilityPolicy(ProtocolModel):
+    comp_ref: str
+    comp_id: str = ""
+    mode: Literal["fixed", "rigid_member", "elastic_member", "free"] = "free"
+    allowed_translation_region: BBox2D | None = None
+    allowed_rotation: bool = True
+    max_drift_mm: float | None = Field(default=None, ge=0)
+    electrical_dependencies: list[str] = Field(default_factory=list)
+
+
+def resolve_mobility_policies(board, contract) -> dict[str, MobilityPolicy]:
+    """Resolve explicit policies only. Missing entries retain legacy behavior."""
+    if not contract.mobility_policies:
+        return {}
+    ids = {c.id for c in board.components}
+    refs = {}
+    for comp in board.components:
+        refs[comp.designator] = None if comp.designator in refs else comp.id
+    refs.update({cid: cid for cid in ids})
+    result = {}
+    for policy in contract.mobility_policies:
+        cid = policy.comp_id if policy.comp_id in ids else refs.get(policy.comp_ref)
+        if cid is None:
+            continue
+        if cid in result:
+            raise ValueError(f"Multiple mobility policies for component {cid!r}")
+        result[cid] = policy if policy.comp_id == cid else policy.model_copy(update={"comp_id": cid})
+    return result
+
+
+def policy_fixed_ids(contract, refs, policies):
+    """Without a group transform a rigid member has no independent motion."""
+    fixed = {cid for cid, p in policies.items() if p.mode == "fixed"}
+    rigid = {cid for cid, p in policies.items() if p.mode == "rigid_member"}
+    if rigid:
+        rigid.difference_update(refs.get(r) for g in contract.module_groups for r in g.members)
+    return fixed | rigid
 
 
 class NetClassV2(ProtocolModel):
@@ -138,6 +182,7 @@ class Contractv2(ProtocolModel):
     decoupling: list[DecouplingV2Constraint] = Field(default_factory=list)
     layer_policy: LayerPolicyV2 = Field(default_factory=LayerPolicyV2)
     spatial_locks: list[SpatialLockV2] = Field(default_factory=list)
+    mobility_policies: list[MobilityPolicy] = Field(default_factory=list)
     net_classes: list[NetClassV2] = Field(default_factory=list)
     endpoint_refs: list[TypedEndpointRef] = Field(default_factory=list)
     zone_hints: list[ZoneHint] = Field(default_factory=list)

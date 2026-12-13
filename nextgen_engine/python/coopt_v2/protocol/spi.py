@@ -1,13 +1,25 @@
-"""Phase 1 engine interfaces and UTF-8 JSON subprocess transport."""
+"""Engine interfaces and stateless UTF-8 JSON transport.
+
+P2 B-class extensions keep policy and optimization separate. The benchmark
+consumes contract_mode before dispatch. Engines receive a resolved Contractv2
+including any explicit MobilityPolicy entries. The scoped_master_slave loop
+uses existing local_window and target_nets requests. It requires no new
+semantic capability and exposes no temporary exclusions to the router.
+
+Reserved session envelope fields are session_id, base_digest, world_revision
+and rule_digest, with expected_revision on future revision-bound requests.
+These fields remain outside v2.0 messages until a session protocol is enabled.
+"""
 
 import os
 import subprocess
 from abc import ABC, abstractmethod
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
+from contextvars import ContextVar
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Literal
-from time import perf_counter
+from time import monotonic, perf_counter
 
 from .rules import ResolvedRuleSet, resolve_effective_rules
 
@@ -16,6 +28,23 @@ from pydantic import Field, ValidationError, field_validator
 from .board import BBox2D, BoardIRv2, ComponentV2, ProtocolModel, Side
 from .constraints import Contractv2, TypedEndpointRef
 from .feedback import BendersCut, ChannelEdgeLoad, EvidenceLevel, Feedbackv2, RoutingOutputV2, RoutingResultV2
+
+
+ContractMode = Literal["fixture_assisted", "generic"]
+
+
+_dispatch_stop = ContextVar("coopt_dispatch_stop", default=None)
+
+
+@contextmanager
+def dispatch_deadline(stop):
+    """Cap local subprocess waits without changing a shared engine's timeout."""
+    parent = _dispatch_stop.get()
+    token = _dispatch_stop.set(stop if parent is None else min(stop, parent))
+    try:
+        yield
+    finally:
+        _dispatch_stop.reset(token)
 
 
 class EngineCapabilities(ProtocolModel):
@@ -238,7 +267,14 @@ class SubprocessEngineV2(PlacementEngineV2, RoutingEngineV2):
     def _exchange(self, cmd, response_type, data=b"", output_path=None):
         try:
             start = perf_counter()
-            result = subprocess.run(cmd, input=data, capture_output=True, timeout=self.timeout,
+            stop = _dispatch_stop.get()
+            timeout = self.timeout
+            if stop is not None:
+                remaining = stop - monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("Local engine dispatch deadline")
+                timeout = min(timeout, remaining) if timeout is not None else remaining
+            result = subprocess.run(cmd, input=data, capture_output=True, timeout=timeout,
                                     env={**os.environ, "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"})
             if result.returncode:
                 detail = (result.stderr or result.stdout).decode("utf-8", errors="replace").strip()[:1000]
@@ -253,4 +289,6 @@ class SubprocessEngineV2(PlacementEngineV2, RoutingEngineV2):
                     response.result.metrics.update(self.last_metrics)
             return response
         except (OSError, UnicodeError, ValidationError, subprocess.TimeoutExpired) as exc:
+            if _dispatch_stop.get() is not None and isinstance(exc, (TimeoutError, subprocess.TimeoutExpired)):
+                raise TimeoutError("Local engine dispatch deadline") from exc
             raise SubprocessEngineError(f"Could not read {response_type.__name__} from {cmd[0]}: {exc}") from exc

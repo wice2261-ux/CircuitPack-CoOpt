@@ -5,13 +5,18 @@ from itertools import product
 from math import hypot
 from time import monotonic
 
+from shapely.ops import unary_union
+
 from .._geometry import courtyard_world, pad_center_world, pose_digest
 from ..eval.auditor import AuditReportV2, _outline, _placement_checks, _record_defect_geometry
 from ..eval.copper import _pad_copper, nearby_copper
-from ..protocol import ComponentPoseV2, EngineCapabilities, PlacementEngineV2, PlacementPlanV2
+from ..protocol import (
+    BBox2D, ComponentPoseV2, EngineCapabilities, PlacementEngineV2, PlacementPlanV2, resolve_mobility_policies,
+)
+from ..protocol.constraints import policy_fixed_ids
 from ..waivers import effective_contract
 from .channel_graph import build_channel_graph, price_channel_congestion
-from .topology import assign_layer_hints, evaluate_port_inversions, rotate_rigid_group
+from .topology import evaluate_port_inversions, rotate_rigid_group
 
 
 def pose_map(board, placement):
@@ -26,10 +31,33 @@ def component_refs(board):
 
 def fixed_components(board, contract):
     refs = component_refs(board)
+    policies = resolve_mobility_policies(board, contract)
     return {c.id for c in board.components if c.locked} | {
         refs[lock.comp_ref] for lock in contract.spatial_locks
         if lock.lock_type in {"fixed", "board_edge"} and lock.comp_ref in refs
-    }
+    } | policy_fixed_ids(contract, refs, policies)
+
+
+def elastic_members(board, contract, group):
+    """Only legacy candidates require a template offset and hull contact."""
+    refs = component_refs(board)
+    policies = resolve_mobility_policies(board, contract)
+    members = {refs[r] for r in group.members if r in refs}
+    anchor = group.anchor_ref or next((r for r, v in sorted(group.template_offsets_mm.items())
+                                      if v == (0, 0, 0)), "")
+    protected = fixed_components(board, contract) | {refs.get(anchor)}
+    core = {refs.get(r) for r in group.core_locked_members}
+    parts = {c.id: c for c in board.components if c.id in members}
+    eligible = {i for i in members - protected
+                if group.supports_elastic_shift(parts[i].designator, policies.get(i))}
+    explicit = eligible & policies.keys()
+    legacy = {i for i in eligible - explicit - core
+              if i in group.template_offsets_mm or parts[i].designator in group.template_offsets_mm}
+    if not legacy:
+        return explicit
+    shapes = {i: courtyard_world(c, ComponentPoseV2.from_component(c)) for i, c in parts.items()}
+    hull = unary_union(list(shapes.values())).convex_hull.boundary
+    return explicit | {i for i in legacy if shapes[i].distance(hull) < 1e-7}
 
 
 def translate(placement, members, dx, dy):
@@ -49,6 +77,7 @@ def rotate_component(placement, member, angle):
 def movable_blocks(board, contract, target_nets=None):
     refs = component_refs(board)
     fixed = fixed_components(board, contract)
+    policies = resolve_mobility_policies(board, contract)
     relevant = {c.id for c in board.components if target_nets is None or any(
         p.net in target_nets for p in c.pads
     )}
@@ -60,6 +89,8 @@ def movable_blocks(board, contract, target_nets=None):
         grouped.update(members)
         if members & relevant and not members & fixed:
             yield group, members
+    grouped.difference_update(i for i, p in policies.items() if p.mode == "free")
+    grouped.update(i for i, p in policies.items() if p.mode == "rigid_member")
     for ref in sorted(relevant - fixed - grouped):
         yield None, {ref}
 
@@ -82,6 +113,7 @@ class PlacementScorer:
     def __init__(self, request):
         self.request = request
         self.board, self.contract = request.board, effective_contract(request.board, request.contract)
+        self.mobility = resolve_mobility_policies(self.board, self.contract)
         self.outline, self.cutouts = _outline(self.board)
         self._pose_keys = {}
         self._courtyards = {}
@@ -97,6 +129,9 @@ class PlacementScorer:
                     continue
                 if pad.net and (request.target_nets is None or pad.net in request.target_nets):
                     self.pads[key] = pad
+
+    def rotation_allowed(self, members):
+        return all(self.mobility[i].allowed_rotation for i in members if i in self.mobility)
 
     def legal(self, plan, unlocks=(), affected_nets=None, *, source_audit=None):
         poses = pose_map(self.board, plan)
@@ -185,14 +220,12 @@ class PlacementScorer:
             inversions.inversions + 0.03 * self.hpwl(positions) + 0.12 * decoupling
         )
 
-    def channel_score(self, plan):
-        key = pose_digest(plan.poses)
+    def channel_score(self, plan, window: BBox2D | None = None):
+        key = pose_digest(plan.poses), window.bounds if window is not None else None
         if key in self._channel_cache:
             return self._channel_cache[key]
-        hints = assign_layer_hints(self.board, plan, self.contract, self.request.target_nets,
-                                   target_endpoints=self.request.target_endpoints)
-        graph = build_channel_graph(self.board, plan, self.contract, self.request.target_nets, hints,
-                                    target_endpoints=self.request.target_endpoints)
+        graph = build_channel_graph(self.board, plan, self.contract, self.request.target_nets,
+                                    target_endpoints=self.request.target_endpoints, window=window)
         pricing = price_channel_congestion(graph)
         disconnected = sum(w.demand_mm for w in pricing.witnesses if w.witness_id.startswith("corridor:"))
         value = sum(load.overflow_mm for load in pricing.loads) + disconnected + len(graph.unavailable_ports) * 0.2
@@ -245,7 +278,7 @@ class PortChannelPlacerV2(HPWLOnlyPlacerV2):
             if monotonic() >= deadline:
                 break
             candidates = []
-            if group is None or group.allow_rotation:
+            if (group is None or group.allow_rotation) and scorer.rotation_allowed(members):
                 candidates.extend(rotate_rigid_group(request.board, plan, group, angle) if group else
                                   rotate_component(plan, next(iter(members)), angle) for angle in (90, 180, 270))
             candidates.extend(translate(plan, members, x, y)
@@ -268,7 +301,12 @@ class PortChannelPlacerV2(HPWLOnlyPlacerV2):
                     plan, score = best, value
                 else:
                     # Reserve exact channel scoring for the two best coarse placements.
-                    old_overflow, new_overflow = scorer.channel_score(plan), scorer.channel_score(best)
+                    poses_a, poses_b = pose_map(request.board, plan), pose_map(request.board, best)
+                    pts = [(p.x_mm, p.y_mm) for i in members for p in (poses_a[i], poses_b[i])]
+                    xs, ys = zip(*pts)
+                    local_win = BBox2D.from_bounds((min(xs) - 6, min(ys) - 6, max(xs) + 6, max(ys) + 6))
+                    old_overflow = scorer.channel_score(plan, window=local_win)
+                    new_overflow = scorer.channel_score(best, window=local_win)
                     if (*value[:2], value[2] + new_overflow) < (*score[:2], score[2] + old_overflow):
                         plan, score = best, value
         return plan.model_copy(update={"engine_name": self.describe().engine_name,

@@ -460,6 +460,18 @@ impl ElectricalConnectivityView {
         Self::build(world, Some(net))
     }
     fn build(world: &WorldView, only_net: Option<&str>) -> Self {
+        Self::project(world, only_net, &BTreeSet::new(), &[])
+    }
+
+    /// A cut is scored without mutating the original transaction. Every stub
+    /// lies inside its source envelope, so the existing spatial index remains
+    /// a conservative broad phase. The narrow phase sees only the cut pieces.
+    pub(crate) fn project(
+        world: &WorldView,
+        only_net: Option<&str>,
+        removed: &BTreeSet<ObjectId>,
+        stubs: &[(ObjectId, PhysicalObject)],
+    ) -> Self {
         let version = world.version();
         let req = world.request();
         let board = &req["board"];
@@ -493,13 +505,23 @@ impl ElectricalConnectivityView {
         let mut nodes = vec![];
         let mut lookup: HashMap<(ObjectId, i64), Vec<usize>> = HashMap::new();
         let mut max_error = 0_f64;
-        let objects = world.visible_objects();
+        let objects = world
+            .visible_objects()
+            .into_iter()
+            .filter(|o| {
+                !removed.contains(&o.id)
+                    && (removed.is_empty()
+                        || o.kind != ObjectKind::Zone
+                        || o.policy != crate::transaction::MutationPolicy::DerivedRebuildable)
+            })
+            .map(|o| (o.id, o))
+            .chain(stubs.iter().map(|(source, stub)| (*source, stub)));
         let unchanged = |o: &PhysicalObject| {
             original
                 .get(label(&o.data["id"]))
                 .is_some_and(|v| **v == o.data)
         };
-        for o in objects {
+        for (index_id, o) in objects {
             if only_net.is_some_and(|n| o.data["net"] != n) {
                 continue;
             }
@@ -549,7 +571,7 @@ impl ElectricalConnectivityView {
                     || o.data["feature_role"] == "mounting_hole";
                 if split && !n.layers.is_empty() {
                     for &l in &n.layers {
-                        lookup.entry((o.id, l)).or_default().push(nodes.len());
+                        lookup.entry((index_id, l)).or_default().push(nodes.len());
                         nodes.push(Piece {
                             layers: vec![l],
                             ..n.clone()
@@ -557,7 +579,7 @@ impl ElectricalConnectivityView {
                     }
                 } else {
                     for &l in &n.layers {
-                        lookup.entry((o.id, l)).or_default().push(nodes.len());
+                        lookup.entry((index_id, l)).or_default().push(nodes.len());
                     }
                     nodes.push(n);
                 }
@@ -638,6 +660,56 @@ impl ElectricalConnectivityView {
         };
         result.constraints = result.evaluate(&req["contract"], only_net);
         result
+    }
+
+    /// Split zones and non-plated cutouts can yield more than one component.
+    pub fn object_roots(&self, id: ObjectId) -> BTreeSet<usize> {
+        self.nodes
+            .iter()
+            .zip(&self.roots)
+            .filter_map(|(piece, &root)| (piece.id == id).then_some(root))
+            .collect()
+    }
+
+    /// Preserve even padless exterior branches. Every surviving piece in a
+    /// pre-cut component must still reach each of its replacement stubs.
+    pub(crate) fn same_boundary_connections(
+        &self,
+        after: &Self,
+        stubs: &BTreeMap<ObjectId, ObjectId>,
+    ) -> bool {
+        let pieces = |view: &Self| {
+            let mut by_id = BTreeMap::<ObjectId, Vec<usize>>::new();
+            for (piece, &root) in view.nodes.iter().zip(&view.roots) {
+                by_id.entry(piece.id).or_default().push(root);
+            }
+            by_id
+        };
+        let old = pieces(self);
+        let new = pieces(after);
+        let mut required = BTreeMap::new();
+        for (stub, source) in stubs {
+            let (Some(&[a]), Some(&[b])) = (
+                old.get(source).map(Vec::as_slice),
+                new.get(stub).map(Vec::as_slice),
+            ) else {
+                return false;
+            };
+            if required.insert(a, b).is_some_and(|prior| prior != b) {
+                return false;
+            }
+        }
+        // Unmodified pieces retain their per-object order across a rebuild,
+        // including the distinct layers of an unplated pad or a zone.
+        old.iter().all(|(id, roots)| {
+            new.get(id).is_none_or(|survivors| {
+                roots.iter().enumerate().all(|(i, root)| {
+                    required
+                        .get(root)
+                        .is_none_or(|r| survivors.get(i) == Some(r))
+                })
+            })
+        })
     }
 
     pub(crate) fn terminals(&self) -> HashMap<String, usize> {

@@ -83,7 +83,7 @@ impl Request {
 pub fn describe() -> String {
     json!({"engine_name":env!("CARGO_PKG_NAME"),"engine_version":env!("CARGO_PKG_VERSION"),"protocol_version":"2.0","role":"routing",
 "semantic_capabilities":["certain_connectivity.v1","length_metric.trace_2d.v1","manufacturing_rules.v1","drill_geometry.slot.v1","layer_operation_policy.v1","preserved_features.v1","writeback_expressibility.v1"],
-"optimization_capabilities":["delta_transactions.v1"], "supports_polygon_regions":true,"supports_typed_endpoints":true,"supports_rigid_rotation":false,"supports_benders_cuts":false,"supports_coupled_diff_pair":true,"supports_4layer_plane_fanout":true,"supports_local_window":true,"supports_witness_levels":["HEURISTIC_CONGESTION","OBSERVED_GEOM_VIOLATION","CAPACITY_CUT_PROOF"]}).to_string()
+"optimization_capabilities":["delta_transactions.v1","boundary_ports.v1","leaf_ripup.v1","pareto_s2.v1"], "supports_polygon_regions":true,"supports_typed_endpoints":true,"supports_rigid_rotation":false,"supports_benders_cuts":false,"supports_coupled_diff_pair":true,"supports_4layer_plane_fanout":true,"supports_local_window":true,"supports_witness_levels":["HEURISTIC_CONGESTION","OBSERVED_GEOM_VIOLATION","CAPACITY_CUT_PROOF"]}).to_string()
 }
 pub fn arr(v: &Value) -> &[Value] {
     v.as_array().map(Vec::as_slice).unwrap_or_default()

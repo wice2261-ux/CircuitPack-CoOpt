@@ -12,8 +12,9 @@ from shapely.ops import unary_union
 from .._geometry import courtyard_world, pose_digest
 from .._timing import measure
 from ..protocol import BoardIRv2, ComponentPoseV2, Contractv2, PlacementPlanV2, RoutingResultV2
-from ..protocol import DefectDiff, DefectKey, LengthMetricKind
+from ..protocol import DefectDiff, DefectKey, LengthMetricKind, resolve_mobility_policies
 from ..protocol.board import ProtocolModel
+from ..protocol.constraints import policy_fixed_ids
 from ..protocol.rules import resolve_effective_rules
 from ..waivers import bottom_exemptions, effective_contract
 from ._manufacturing import ViaPadInteraction as ViaPadInteraction
@@ -263,6 +264,25 @@ def _placement_checks(board, baseline, poses, contract, outline, cutouts, report
     keepouts = [(r, r.polygon) for r in board.geometry_regions if r.kind == "keepout"]
     buffered_outline = outline.buffer(GEOMETRY_EPS_MM) if outline is not None else None
     fixed = {c.id for c in baseline.components if c.locked} | {c.id for c in board.components if c.locked}
+    policies = resolve_mobility_policies(board, contract)
+    fixed.update(policy_fixed_ids(contract, refs, policies))
+    for ref, policy in policies.items():
+        original, actual = originals.get(ref, fallback[ref]), poses[ref]
+        if not policy.allowed_rotation:
+            delta = abs(_angle_delta(actual.angle_deg, original.angle_deg))
+            if delta > GEOMETRY_EPS_MM:
+                report.rigid_drift_violations.append(dict(comp_id=ref, reason="rotation_locked", drift_deg=delta))
+        if policy.max_drift_mm is not None:
+            drift = dist(_pose_xy(actual), _pose_xy(original))
+            if drift > policy.max_drift_mm + GEOMETRY_EPS_MM:
+                report.rigid_drift_violations.append(dict(comp_id=ref, reason="max_drift", drift_mm=drift,
+                                                         max_mm=policy.max_drift_mm, actual_mm=drift))
+        if policy.allowed_translation_region is not None:
+            x0, y0, x1, y1 = policy.allowed_translation_region.bounds
+            x, y = _pose_xy(actual)
+            excess = max(x0 - x, x - x1, y0 - y, y - y1)
+            if excess > GEOMETRY_EPS_MM:
+                report.rigid_drift_violations.append(dict(comp_id=ref, reason="translation_region", drift_mm=excess))
     original_overhang = set()
     exempt = bottom_exemptions(board, contract, refs)
     locked_layers = {refs.get(ref, ref): side for ref, side in contract.layer_policy.locked_layers.items()}
@@ -320,7 +340,7 @@ def _placement_checks(board, baseline, poses, contract, outline, cutouts, report
                                     if i < j and shapes[i].intersection(shapes[j]).area >= _OVERLAP_AREA_MM2)
     report.overlap_pairs.sort()
     _check_templates(contract, refs, originals | {k: v for k, v in fallback.items() if k not in originals},
-                     poses, report, set(rigid_edge_unlocks))
+                     poses, report, {refs.get(r, r) for r in rigid_edge_unlocks}, policies)
 
 
 def _edge_distances(bounds, outline):
@@ -328,14 +348,29 @@ def _edge_distances(bounds, outline):
                 RIGHT=outline[2] - bounds[2], TOP=outline[3] - bounds[3])
 
 
-def _check_templates(contract, refs, originals, poses, report, rigid_edge_unlocks):
+def _check_templates(contract, refs, originals, poses, report, rigid_edge_unlocks, policies):
     drift_values = []
     for group in contract.module_groups:
         offsets = group.template_offsets_mm
-        if not offsets:
-            continue
         anchor = group.anchor_ref or next((ref for ref, (x, y, angle) in sorted(offsets.items())
                                           if x == y == 0 and angle % 360 == 0), "")
+        # Resolve missing offsets against the source pose when an explicit
+        # member needs a template. Unannotated groups retain legacy semantics.
+        bound = [r for r in group.members if refs.get(r) in policies and (
+            policies[refs[r]].mode == "rigid_member"
+            or (group.mode == "rigid" and policies[refs[r]].mode == "elastic_member"))]
+        if bound:
+            anchor = anchor or group.members[0]
+            if anchor in refs:
+                a = originals[refs[anchor]]
+                offsets = offsets.copy()
+                defined = {refs.get(r) for r in offsets}
+                for r in group.members:
+                    if r in refs and refs[r] not in defined:
+                        p = originals[refs[r]]
+                        offsets[r] = (p.x_mm - a.x_mm, p.y_mm - a.y_mm, p.angle_deg - a.angle_deg)
+        if not offsets:
+            continue
         if anchor not in refs:
             if group.mode == "rigid":
                 report.rigid_drift_violations.append(dict(pack_id=group.pack_id, reason="missing_template_anchor"))
@@ -358,11 +393,17 @@ def _check_templates(contract, refs, originals, poses, report, rigid_edge_unlock
             drift_deg = abs(_angle_delta(member.angle_deg, expected_angle))
             drift_values.append(drift_mm)
             tolerance = _RIGID_TRANSLATION_TOL_MM
-            if (group.allow_edge_fallback_elastic and member.comp_id in rigid_edge_unlocks
-                    and member.comp_id not in protected and member.designator.startswith(("C", "R", "L", "FB"))):
-                tolerance = group.edge_fallback_tolerance_mm + _RIGID_TRANSLATION_TOL_MM
-            if group.mode == "rigid" and (drift_mm > tolerance or drift_deg > _RIGID_ANGLE_TOL_DEG
-                                          or member.layer != originals[refs[ref]].layer):
+            policy = policies.get(member.comp_id)
+            if policy and policy.mode == "free":
+                continue
+            if (member.comp_id in rigid_edge_unlocks and member.comp_id != ref_id
+                    and (policy or member.comp_id not in protected)
+                    and group.supports_elastic_shift(member.designator, policy)):
+                tolerance += (policy.max_drift_mm if policy and policy.max_drift_mm is not None
+                              else group.edge_fallback_tolerance_mm)
+            rigid = group.mode == "rigid" or (policy and policy.mode == "rigid_member")
+            if rigid and (drift_mm > tolerance or drift_deg > _RIGID_ANGLE_TOL_DEG
+                          or member.layer != originals[refs[ref]].layer):
                 report.rigid_drift_violations.append(dict(pack_id=group.pack_id, comp_id=member.comp_id,
                                                          drift_mm=drift_mm, drift_deg=drift_deg))
     report.template_mean_drift_mm = mean(drift_values) if drift_values else 0

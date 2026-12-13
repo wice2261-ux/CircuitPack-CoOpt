@@ -864,16 +864,25 @@ pub fn route(
         return (tracks, vias);
     }
     let mut base = ImmutableBase::from_routing(req, frozen_tracks, frozen);
-    for spec in list(&req["contract"]["diff_pairs"]) {
+    let specs: Vec<_> = list(&req["contract"]["diff_pairs"])
+        .iter()
+        .filter(|spec| {
+            let nets = [s(&spec["positive_net"]), s(&spec["negative_net"])];
+            !req["target_nets"]
+                .as_array()
+                .is_some_and(|a| !nets.iter().all(|&n| a.iter().any(|v| v == n)))
+        })
+        .collect();
+    for (idx, spec) in specs.iter().enumerate() {
         let nets = [s(&spec["positive_net"]), s(&spec["negative_net"])];
-        if req["target_nets"]
-            .as_array()
-            .is_some_and(|a| !nets.iter().all(|&n| a.iter().any(|v| v == n)))
-        {
-            continue;
+        let now = Instant::now();
+        if now >= deadline {
+            break;
         }
+        let remaining_pairs = (specs.len() - idx) as u32;
+        let pair_deadline = now + deadline.saturating_duration_since(now) / remaining_pairs;
         let ports = chain(req, spec, pads, nets);
-        if ports.len() < 2 || Instant::now() >= deadline {
+        if ports.len() < 2 {
             continue;
         }
         let width = spec["width_mm"].as_f64().unwrap_or(0.15);
@@ -916,7 +925,7 @@ pub fn route(
         let mut best = None;
         let mut fewest_missing = usize::MAX;
         for candidate in intent.templates() {
-            if Instant::now() >= deadline {
+            if Instant::now() >= pair_deadline {
                 break;
             }
             let mut tx = base.begin();
@@ -930,7 +939,7 @@ pub fn route(
                 candidate,
                 true,
                 &mut remaining,
-                deadline,
+                pair_deadline,
             ) {
                 tx.rollback();
                 continue;

@@ -358,6 +358,7 @@ pub struct World {
     rules: ResolvedRule,
     pub legacy_planes: bool,
     default_clearance: f64,
+    clearance_bound: f64,
 }
 
 impl World {
@@ -376,6 +377,21 @@ impl World {
             }
         }
         let active = active(board);
+        let rules = ResolvedRule::new(request, &active);
+        let default_clearance = board["default_clearance_mm"].as_f64().unwrap_or(0.15);
+        // Upper bound for queries on raw geometry (unexpanded R-tree entries).
+        // Layer::clear also includes the incumbent's margin in each envelope.
+        let via_mask = rules.mask.iter().flatten().copied().fold(0., f64::max);
+        let mut pad_mask = 0.0_f64;
+        let clearance_bound = classes
+            .values()
+            .copied()
+            .fold(default_clearance, f64::max)
+            .max(rules.same)
+            .max(rules.diff)
+            .max(rules.plated)
+            .max(rules.hole_copper)
+            .max(BORE_PAD_MARGIN);
         let mut world = Self {
             layers: active
                 .iter()
@@ -389,10 +405,11 @@ impl World {
             classes,
             selectors: HashMap::new(),
             drills: DrillIndex::default(),
-            rules: ResolvedRule::new(request, &active),
+            rules,
             legacy_planes: list(&board["layer_operation_policies"]).is_empty()
                 && list(&request["contract"]["layer_policies"]).is_empty(),
-            default_clearance: board["default_clearance_mm"].as_f64().unwrap_or(0.15),
+            default_clearance,
+            clearance_bound,
         };
         for (id, layer) in &mut world.layers {
             let spec = list(&board["layer_stack"])
@@ -422,6 +439,7 @@ impl World {
             }
         }
         for pad in transform_pads(request, false) {
+            pad_mask = pad_mask.max(pad.mask.unwrap_or_default());
             let pad_id = crate::views::pad_key(&pad);
             if let Some(shape) = pad.drill {
                 world.drills.0.insert(DrillItem {
@@ -514,7 +532,17 @@ impl World {
                 &serde_json::json!({"outer_ring_mm":[[x,y],[u,y],[u,v],[x,v]]}),
             ));
         }
+        world.clearance_bound =
+            clearance_bound.max(pad_mask + via_mask + world.rules.mask_bridge) + EPS;
         world
+    }
+
+    pub fn clearance_bound(&self) -> f64 {
+        self.clearance_bound
+    }
+
+    pub fn set_window(&mut self, window: Option<Bounds>) {
+        self.window = window;
     }
 
     pub fn clearance(&self, net: &str) -> f64 {
@@ -653,10 +681,11 @@ impl World {
         );
     }
 
-    fn in_board(&self, a: Pt, b: Pt, r: f64) -> bool {
-        !self
-            .window
-            .is_some_and(|bounds| !bounds.covers(Bounds::around(a, b, r)))
+    fn in_board_ex(&self, a: Pt, b: Pt, r: f64, window_margin: f64, check_window: bool) -> bool {
+        (!check_window
+            || !self
+                .window
+                .is_some_and(|bounds| !bounds.covers(Bounds::around(a, b, window_margin))))
             && (self.outlines.is_empty() || self.outlines.iter().any(|poly| poly.covers(a, b, r)))
             && !self.cutouts.iter().any(|poly| poly.touches(a, b, r + EPS))
     }
@@ -703,8 +732,24 @@ impl World {
         self.validate_track(self.bind(net), l, a, b, width)
     }
     pub fn validate_track(&self, net: Net, l: i64, a: Pt, b: Pt, width: f64) -> bool {
+        self.validate_track_ex(net, l, a, b, width, true)
+    }
+    pub fn validate_track_global(&self, net: Net, l: i64, a: Pt, b: Pt, width: f64) -> bool {
+        self.validate_track_ex(net, l, a, b, width, false)
+    }
+    fn validate_track_ex(
+        &self,
+        net: Net,
+        l: i64,
+        a: Pt,
+        b: Pt,
+        width: f64,
+        check_window: bool,
+    ) -> bool {
         let r = width * 0.5;
-        self.in_board(a, b, r + self.rules.copper_edge)
+        // Tracks may terminate on the cut. Physical edges still constrain
+        // the entire swept capsule, even when coincident with that cut.
+        self.in_board_ex(a, b, r + self.rules.copper_edge, 0., check_window)
             && self
                 .layers
                 .iter()
@@ -722,10 +767,24 @@ impl World {
         self.validate_via(self.bind(net), p, diameter, 0.3)
     }
     pub fn validate_via(&self, net: Net, p: Pt, diameter: f64, drill: f64) -> bool {
+        self.validate_via_ex(net, p, diameter, drill, true)
+    }
+    pub fn validate_via_global(&self, net: Net, p: Pt, diameter: f64, drill: f64) -> bool {
+        self.validate_via_ex(net, p, diameter, drill, false)
+    }
+    fn validate_via_ex(
+        &self,
+        net: Net,
+        p: Pt,
+        diameter: f64,
+        drill: f64,
+        check_window: bool,
+    ) -> bool {
         let (r, d) = (diameter * 0.5, drill * 0.5);
         let rules = &self.rules;
+        let margin = (r + rules.copper_edge).max(d + rules.drill_edge);
         rules.expressible(diameter, drill)
-            && self.in_board(p, p, (r + rules.copper_edge).max(d + rules.drill_edge))
+            && self.in_board_ex(p, p, margin, margin, check_window)
             && self
                 .drills
                 .conflict(
@@ -749,6 +808,9 @@ impl World {
 
     pub fn hole_copper(&self) -> f64 {
         self.rules.hole_copper
+    }
+    pub(crate) fn window(&self) -> Option<Bounds> {
+        self.window
     }
 
     /// Self-interaction check for a proposed path, before any part is committed.
@@ -796,6 +858,21 @@ mod tests {
             "start_x_mm":1,"start_y_mm":2,"end_x_mm":3,"end_y_mm":2,"width_mm":0.2}));
         assert!(!world.track("b", 1, (2., 0.8), (2., 1.2), 0.2));
         assert!(world.track("b", 1, (2., 1.8), (2., 2.2), 0.2));
+    }
+
+    #[test]
+    fn broad_phase_covers_combined_mask_expansion_and_bridge() {
+        let request = json!({
+            "board":{"components":[{"id":"socket","pads":[{
+                "net":"supply","width_mm":1.,"height_mm":1.,
+                "solder_mask_expansion_mm":0.25
+            }]}]},
+            "resolved_rules":{"top_solder_expansion_mm":0.2,"min_solder_mask_bridge_mm":0.1}
+        });
+        let world = World::new(&request);
+        assert!(world.clearance_bound() >= 0.55);
+        assert!(!world.via("supply", (1.34, 0.), 0.6));
+        assert!(world.via("supply", (1.36, 0.), 0.6));
     }
 
     #[test]

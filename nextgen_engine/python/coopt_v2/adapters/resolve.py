@@ -67,6 +67,10 @@ def resolve_contract_v2(board: BoardIRv2, legacy_contract=None) -> tuple[Contrac
                              f"matches {len(candidates)} PCB pads")
         return _endpoint(comp, candidates[0], endpoint.role)
 
+    for policy in contract.mobility_policies:
+        comp = by_id.get(policy.comp_id) or lookup(policy.comp_ref, "Mobility policy")
+        policy.comp_id = comp.id if comp else ""
+
     endpoints = [check_typed(e) for e in contract.endpoint_refs]
     for pair in contract.diff_pairs:
         explicit = [check_typed(e) for e in pair.endpoint_refs]

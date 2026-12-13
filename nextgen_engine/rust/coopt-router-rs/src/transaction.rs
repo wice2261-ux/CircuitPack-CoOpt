@@ -4,13 +4,13 @@ pub use crate::geometry::Bounds;
 use crate::{
     clearance::World,
     escape::{ExitLeases, Ledger},
-    geometry::{active, ids, track_points, transform_pads, Pad, Polygon, Shape},
-    protocol::{arr, f, preserved, s, via_land, xy, ResolvedRule},
+    geometry::{active, ids, segment_distance, track_points, transform_pads, Pad, Polygon, Shape},
+    protocol::{arr, f, preserved, s, via_land, xy},
     views::{ElectricalConnectivityView, IntendedTopologyView},
 };
 use rstar::{RTree, RTreeObject, AABB};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::OnceLock;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -140,7 +140,7 @@ pub enum ReservationChange {
     Release(Reservation),
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq)]
 struct Entry(StorageIndex, AABB<[f64; 2]>);
 impl RTreeObject for Entry {
     type Envelope = AABB<[f64; 2]>;
@@ -153,11 +153,46 @@ fn envelope(Bounds((x, y), (u, v)): Bounds) -> AABB<[f64; 2]> {
 }
 type DrillIndex = RTree<Entry>;
 
+/// Indices are local to their own storage vector. Staged storage remains
+/// append-only until publication, so no surviving entry ever needs rebasing.
+#[derive(Clone, Debug, Default)]
+struct OverlayIndex {
+    copper: BTreeMap<i64, RTree<Entry>>,
+    drills: DrillIndex,
+    names: HashSet<String>,
+}
+impl OverlayIndex {
+    fn update(&mut self, index: StorageIndex, object: &PhysicalObject, insert: bool) {
+        let name = s(&object.data["id"]);
+        if insert {
+            self.names.insert(name.into());
+        } else {
+            self.names.remove(name);
+        }
+        let update = |tree: &mut RTree<Entry>, bounds| {
+            let entry = Entry(index, envelope(bounds));
+            if insert {
+                tree.insert(entry);
+            } else {
+                let removed = tree.remove(&entry);
+                debug_assert!(removed.is_some());
+            }
+        };
+        for &layer in &object.layers {
+            update(self.copper.entry(layer).or_default(), object.bounds);
+        }
+        if let Some(bounds) = object.drill {
+            update(&mut self.drills, bounds);
+        }
+    }
+}
+
 pub struct ImmutableBase<'a> {
     request: &'a Value,
     static_rules: OnceLock<World>,
     layers: Vec<i64>,
     objects: Vec<PhysicalObject>,
+    names: OnceLock<HashMap<String, Vec<ObjectId>>>,
     derived: BTreeMap<ObjectId, String>,
     copper: BTreeMap<i64, RTree<Entry>>,
     drills: DrillIndex,
@@ -190,6 +225,7 @@ impl<'a> ImmutableBase<'a> {
             static_rules: OnceLock::new(),
             layers: active(&req["board"]),
             objects: vec![],
+            names: OnceLock::new(),
             derived: BTreeMap::new(),
             copper: BTreeMap::new(),
             drills: DrillIndex::new(),
@@ -345,6 +381,7 @@ impl<'a> ImmutableBase<'a> {
         id
     }
     fn reindex(&mut self) {
+        self.names.take();
         let mut layers = BTreeMap::<i64, Vec<Entry>>::new();
         let mut drills = vec![];
         self.preserved_fingerprints.clear();
@@ -375,16 +412,37 @@ impl<'a> ImmutableBase<'a> {
             delta: None,
         }
     }
-    pub fn begin(&mut self) -> Transaction<'_, 'a> {
+    /// Commits already remove dead objects. Release spare capacity and
+    /// rebuild every storage reference without rewinding logical allocators.
+    pub fn compact(&mut self) {
+        self.objects.shrink_to_fit();
+        self.reindex();
+        self.advance_revision();
+    }
+    fn advance_revision(&mut self) {
+        let old = self.world_revision;
+        self.world_revision.0 = old.0.checked_add(1).expect("world revisions exhausted");
+        for lease in self.exit_leases.values_mut() {
+            if lease.world_revision == old {
+                lease.world_revision = self.world_revision;
+            }
+        }
+    }
+    fn alloc_txn(&mut self) -> TxnId {
         let txn_id = TxnId(self.next_txn);
         self.next_txn = self
             .next_txn
             .checked_add(1)
             .expect("transaction ids exhausted");
+        txn_id
+    }
+    pub fn begin(&mut self) -> Transaction<'_, 'a> {
         let delta = TransactionDelta {
-            txn_id,
+            txn_id: self.alloc_txn(),
             base_revision: self.world_revision,
             added: vec![],
+            index: OverlayIndex::default(),
+            exterior_stubs: BTreeMap::new(),
             tombstones: HashSet::new(),
             resource_changes: vec![],
             reservation_changes: vec![],
@@ -395,6 +453,7 @@ impl<'a> ImmutableBase<'a> {
         };
         Transaction {
             base: self,
+            parent: None,
             delta,
             scope: DeletionScope::new(),
         }
@@ -406,6 +465,8 @@ pub struct TransactionDelta {
     pub txn_id: TxnId,
     pub base_revision: WorldRevision,
     pub added: Vec<PhysicalObject>,
+    index: OverlayIndex,
+    exterior_stubs: BTreeMap<ObjectId, ObjectId>,
     pub tombstones: HashSet<ObjectId>,
     pub resource_changes: Vec<ResourceChange>,
     pub reservation_changes: Vec<ReservationChange>,
@@ -427,28 +488,24 @@ impl<'a> WorldView<'a> {
             .static_rules
             .get_or_init(|| World::with_fills(self.request(), false))
     }
+    pub fn routing_world(&self) -> World {
+        // Derived fills are invalidated together on any routing edit.
+        let mut world = if self.base.derived.keys().any(|&id| self.visible(id)) {
+            World::new(self.request())
+        } else {
+            self.static_rules().clone()
+        };
+        for object in self.visible_objects() {
+            object.insert(&mut world);
+        }
+        world
+    }
     // Restrict the dynamic exact-rule projection to an over-approximation
     // of the changed neighbourhood. Include every manufacturing layer,
     // even where the proposed through drill omits an inner annulus.
     fn validation_world(&self, candidates: &[PhysicalObject]) -> World {
-        let req = self.request();
         let mut w = self.static_rules().clone();
-        let rules = ResolvedRule::new(req, &self.base.layers);
-        let clearance = arr(&req["contract"]["net_classes"])
-            .iter()
-            .map(|class| f(&class["clearance_mm"]))
-            .fold(
-                req["board"]["default_clearance_mm"]
-                    .as_f64()
-                    .unwrap_or(0.15),
-                f64::max,
-            );
-        let radius = clearance
-            .max(rules.hole_copper)
-            .max(rules.same)
-            .max(rules.diff)
-            .max(rules.plated)
-            + 1e-8;
+        let radius = w.clearance_bound();
         // The prefix validator inserts staged objects in sequence below.
         let mut seen: HashSet<_> = candidates.iter().map(|o| o.id).collect();
         for obj in candidates.iter().filter(|o| self.visible(o.id)) {
@@ -510,7 +567,7 @@ impl<'a> WorldView<'a> {
         &self,
         tree: Option<&RTree<Entry>>,
         bounds: Bounds,
-        include: impl Fn(&PhysicalObject) -> bool,
+        overlay: Option<&RTree<Entry>>,
     ) -> Vec<&'a PhysicalObject> {
         let area = envelope(bounds);
         let mut result: Vec<_> = tree
@@ -520,23 +577,29 @@ impl<'a> WorldView<'a> {
             .filter(|o| self.visible(o.id))
             .collect();
         result.extend(
-            self.added()
-                .iter()
-                .filter(|o| self.visible(o.id) && include(o)),
+            overlay
+                .into_iter()
+                .flat_map(|t| t.locate_in_envelope_intersecting(&area))
+                .map(|entry| &self.added()[entry.0 .0])
+                .filter(|o| self.visible(o.id)),
         );
         result.sort_unstable_by_key(|o| o.id);
         result.dedup_by_key(|o| o.id);
         result
     }
     pub fn query_copper(&self, layer: i64, bounds: Bounds) -> Vec<&'a PhysicalObject> {
-        self.query(self.base.copper.get(&layer), bounds, |o| {
-            o.layers.contains(&layer) && o.bounds.intersects(bounds)
-        })
+        self.query(
+            self.base.copper.get(&layer),
+            bounds,
+            self.delta.and_then(|d| d.index.copper.get(&layer)),
+        )
     }
     pub fn query_drills(&self, bounds: Bounds) -> Vec<&'a PhysicalObject> {
-        self.query(Some(&self.base.drills), bounds, |o| {
-            o.drill.is_some_and(|b| b.intersects(bounds))
-        })
+        self.query(
+            Some(&self.base.drills),
+            bounds,
+            self.delta.map(|d| &d.index.drills),
+        )
     }
     pub fn explicit_users(&self, id: ObjectId) -> ExplicitUsers {
         if !self.visible(id) {
@@ -640,11 +703,12 @@ pub enum Rejection {
 
 pub struct Transaction<'b, 'a> {
     base: &'b mut ImmutableBase<'a>,
+    parent: Option<&'b mut TransactionDelta>,
     delta: TransactionDelta,
     scope: DeletionScope,
 }
 
-impl Transaction<'_, '_> {
+impl<'a> Transaction<'_, 'a> {
     pub fn view(&self) -> WorldView<'_> {
         WorldView {
             base: self.base,
@@ -654,21 +718,27 @@ impl Transaction<'_, '_> {
     pub fn delta(&self) -> &TransactionDelta {
         &self.delta
     }
-    /// A failed sub-proposal restores only the small, unpublished delta.
-    /// Keep a single overlay and never rewind ID or view generations.
+    /// Fork the cumulative overlay only, never the board. A child borrows
+    /// its parent exclusively, so publication is a single delta swap and
+    /// rollback (including drop) cannot leak edits or deletion authority.
+    pub fn begin_sub(&mut self) -> Transaction<'_, 'a> {
+        let mut delta = self.delta.clone();
+        delta.txn_id = self.base.alloc_txn();
+        Transaction {
+            base: self.base,
+            parent: Some(&mut self.delta),
+            delta,
+            scope: self.scope.clone(),
+        }
+    }
     pub fn try_bundle<R>(
         &mut self,
-        stage: impl FnOnce(&mut Self) -> Result<R, Rejection>,
+        stage: impl FnOnce(&mut Transaction<'_, 'a>) -> Result<R, Rejection>,
     ) -> Result<R, Rejection> {
-        let mut saved = self.delta.clone();
-        let scope = self.scope.clone();
-        let result = stage(self).and_then(|value| self.validate().map(|()| value));
-        if result.is_err() {
-            saved.generation = self.delta.generation + 1;
-            self.delta = saved;
-            self.scope = scope;
-        }
-        result
+        let mut trial = self.begin_sub();
+        let value = stage(&mut trial)?;
+        trial.commit()?;
+        Ok(value)
     }
     pub fn authorize_deletion(&mut self, scope: DeletionScope) {
         self.scope.extend(scope);
@@ -705,11 +775,35 @@ impl Transaction<'_, '_> {
         }
     }
     fn lookup(&self, id: ObjectId) -> Result<&PhysicalObject, Rejection> {
-        self.view()
-            .visible_objects()
-            .into_iter()
-            .find(|o| o.id == id)
+        self.stored(id)
+            .filter(|_| self.view().visible(id))
             .ok_or(Rejection::UnknownObject)
+    }
+    fn stored(&self, id: ObjectId) -> Option<&PhysicalObject> {
+        // Allocation is monotone and compaction retains insertion order.
+        [&self.delta.added, &self.base.objects]
+            .into_iter()
+            .find_map(|objects| {
+                objects
+                    .binary_search_by_key(&id, |o| o.id)
+                    .ok()
+                    .map(|i| &objects[i])
+            })
+    }
+    fn name_in_use(&self, name: &str) -> bool {
+        let names = self.base.names.get_or_init(|| {
+            let mut names = HashMap::<String, Vec<ObjectId>>::new();
+            for o in &self.base.objects {
+                if matches!(o.kind, ObjectKind::Track | ObjectKind::Via) {
+                    names.entry(s(&o.data["id"]).into()).or_default().push(o.id);
+                }
+            }
+            names
+        });
+        self.delta.index.names.contains(name)
+            || names
+                .get(name)
+                .is_some_and(|ids| ids.iter().any(|&id| self.view().visible(id)))
     }
     /// Only through vias can currently be emitted by the canonical writer.
     pub fn stage_add(&mut self, kind: ObjectKind, mut data: Value) -> Result<ObjectId, Rejection> {
@@ -750,41 +844,86 @@ impl Transaction<'_, '_> {
         {
             return Err(Rejection::InvalidObject);
         }
-        let id = self.base.alloc();
+        let mut id = self.base.alloc();
         if s(&data["id"]).is_empty() {
-            data["id"] = json!(format!("tx{:014x}", id.0));
-        }
-        if self.view().visible_objects().iter().any(|o| {
-            matches!(o.kind, ObjectKind::Via | ObjectKind::Track) && o.data["id"] == data["id"]
-        }) {
+            // A resumed request can contain output from a previous allocator.
+            loop {
+                let name = format!("tx{:014x}", id.0);
+                if !self.name_in_use(&name) {
+                    data["id"] = Value::String(name);
+                    break;
+                }
+                id = self.base.alloc();
+            }
+        } else if self.name_in_use(s(&data["id"])) {
             return Err(Rejection::InvalidObject);
         }
         self.view().static_rules().generated(&mut data, via);
         self.dirty(s(&data["net"]).to_string());
+        let object = PhysicalObject::routed(id, kind, data, &self.base.layers);
         self.delta
-            .added
-            .push(PhysicalObject::routed(id, kind, data, &self.base.layers));
+            .index
+            .update(StorageIndex(self.delta.added.len()), &object, true);
+        self.delta.added.push(object);
         self.refresh_fills();
+        Ok(id)
+    }
+    /// A certified subsegment can be retained outside the search window.
+    /// This exemption only concerns the search boundary, never board DFM.
+    pub(crate) fn stage_exterior_stub(
+        &mut self,
+        source: ObjectId,
+        data: Value,
+    ) -> Result<ObjectId, Rejection> {
+        let old = self.stored(source).ok_or(Rejection::UnknownObject)?;
+        if !self.delta.tombstones.contains(&source)
+            || old.kind != ObjectKind::Track
+            || old.policy != MutationPolicy::Replaceable
+            || f(&old.data["arc_angle_deg"]) != 0.
+            || f(&data["arc_angle_deg"]) != 0.
+            || old.data["net"] != data["net"]
+            || old.data["layer_id"] != data["layer_id"]
+            || f(&old.data["width_mm"]) != f(&data["width_mm"])
+        {
+            return Err(Rejection::OutsideScope);
+        }
+        let points = track_points(&old.data);
+        let stub = track_points(&data);
+        if stub.len() != 2
+            || points.len() != 2
+            || stub[0] == stub[1]
+            || !stub.iter().any(|p| points.contains(p))
+            || stub
+                .iter()
+                .any(|&p| segment_distance(p, p, points[0], points[1]) > 1e-9)
+        {
+            return Err(Rejection::OutsideScope);
+        }
+        let id = self.stage_add(ObjectKind::Track, data)?;
+        self.delta.exterior_stubs.insert(id, source);
         Ok(id)
     }
     pub fn stage_tombstone(&mut self, id: ObjectId) -> Result<(), Rejection> {
         let o = self.lookup(id)?;
-        if o.policy != MutationPolicy::Replaceable {
+        if o.policy != MutationPolicy::Replaceable || self.delta.exterior_stubs.contains_key(&id) {
             return Err(Rejection::Protected);
         }
-        let unpublished = self.delta.added.iter().any(|a| a.id == id);
-        if !unpublished && !self.scope.contains(&id) {
+        let unpublished = self.delta.added.binary_search_by_key(&id, |a| a.id);
+        if unpublished.is_err() && !self.scope.contains(&id) {
             return Err(Rejection::OutsideScope);
         }
         if !self.view().explicit_users(id).is_empty() {
             return Err(Rejection::InUse);
         }
         let net = s(&o.data["net"]).to_string();
-        let impact = ElectricalConnectivityView::new(&self.view()).dependencies;
-        self.delta
-            .dirty_constraints
-            .extend(impact.affected_constraints(id));
+        // ResourceDependencyView uses this same constraint_ids(net) closure.
+        // Rebuild the actual graph once at validation, not once per tombstone.
         self.dirty(net);
+        if let Ok(i) = unpublished {
+            self.delta
+                .index
+                .update(StorageIndex(i), &self.delta.added[i], false);
+        }
         self.delta.tombstones.insert(id);
         self.refresh_fills();
         Ok(())
@@ -848,6 +987,10 @@ impl Transaction<'_, '_> {
         for o in self.delta.added.iter().filter(|o| view.visible(o.id)) {
             let v = &o.data;
             let net = w.bind(s(&v["net"]));
+            let window = w.window();
+            if self.delta.exterior_stubs.contains_key(&o.id) {
+                w.set_window(None);
+            }
             let ok = match o.kind {
                 ObjectKind::Track => track_points(v)
                     .windows(2)
@@ -857,6 +1000,7 @@ impl Transaction<'_, '_> {
                 }
                 _ => false,
             };
+            w.set_window(window);
             if !ok {
                 return Err(Rejection::Conflict(o.id));
             }
@@ -885,6 +1029,11 @@ impl Transaction<'_, '_> {
         self.replay_additions(view.validation_world(view.added()))?;
         let before = ElectricalConnectivityView::new(&self.base.view());
         let after = ElectricalConnectivityView::new(&view);
+        if !self.delta.exterior_stubs.is_empty()
+            && !before.same_boundary_connections(&after, &self.delta.exterior_stubs)
+        {
+            return Err(Rejection::Constraint("boundary_connectivity".into()));
+        }
         for obj in self.base.objects.iter().filter(|o| !view.visible(o.id)) {
             if obj.kind == ObjectKind::Via
                 && before
@@ -962,6 +1111,25 @@ impl Transaction<'_, '_> {
     }
     pub fn commit(self) -> Result<WorldRevision, Rejection> {
         self.validate()?;
+        Ok(self.publish())
+    }
+    pub(crate) fn commit_before(self, deadline: std::time::Instant) -> bool {
+        if std::time::Instant::now() >= deadline
+            || self.validate().is_err()
+            || std::time::Instant::now() >= deadline
+        {
+            return false;
+        }
+        self.publish();
+        true
+    }
+    fn publish(mut self) -> WorldRevision {
+        if let Some(parent) = self.parent {
+            self.delta.txn_id = parent.txn_id;
+            self.delta.generation += 1;
+            *parent = self.delta;
+            return self.base.world_revision;
+        }
         self.base.resource_users = self.view().resource_users();
         self.base.reservations = self.view().reservations();
         if let Some(exits) = self.delta.exit_leases {
@@ -974,9 +1142,6 @@ impl Transaction<'_, '_> {
         self.base
             .exit_leases
             .retain(|_, l| l.world_revision == previous);
-        for lease in self.base.exit_leases.values_mut() {
-            lease.world_revision.0 += 1;
-        }
         self.base.objects.extend(self.delta.added);
         self.base
             .objects
@@ -985,8 +1150,8 @@ impl Transaction<'_, '_> {
             .derived
             .retain(|id, _| !self.delta.tombstones.contains(id));
         self.base.reindex();
-        self.base.world_revision.0 += 1;
-        Ok(self.base.world_revision)
+        self.base.advance_revision();
+        self.base.world_revision
     }
     pub fn rollback(self) {} // exclusive borrow ends, base was never mutated
 }
@@ -1052,7 +1217,14 @@ pub fn obs_snapshot(view: &WorldView) -> ObservableState {
         exit_leases: view
             .exits()
             .iter()
-            .map(|(id, l)| (id.clone(), format!("{l:?}")))
+            .map(|(id, l)| {
+                // Compaction rebases live leases without changing their
+                // validity, TTL or ownership. Observe validity, not epoch.
+                let mut lease = l.clone();
+                lease.world_revision =
+                    WorldRevision(u64::from(l.world_revision != view.version().0));
+                (id.clone(), format!("{lease:?}"))
+            })
             .collect(),
         preserved_fingerprints: view.base.preserved_fingerprints.clone(),
     }
@@ -1072,6 +1244,148 @@ mod tests {
             {"pad_id":"a","net":"N","rel_x_mm":-2.,"width_mm":0.5,"height_mm":0.5,"layer_id":1},
             {"pad_id":"b","net":"N","rel_x_mm":2.,"width_mm":0.5,"height_mm":0.5,"layer_id":2}
         ]}]},"resolved_rules":{"same_net_drill_clearance_mm":0.25}})
+    }
+    #[test]
+    fn nested_visibility_atomic_merge_and_explicit_compaction() {
+        let request = json!({"board":{"vias":[via(-4.),via(4.)]}});
+        let mut base = ImmutableBase::new(&request);
+        let initial = obs_snapshot(&base.view());
+        let old = base.view().visible_objects()[0].id;
+        let survivor = base.view().visible_objects()[1].id;
+        let mut tx = base.begin();
+        let parent_id = tx.stage_add(ObjectKind::Via, via(0.)).unwrap();
+        let parent_obs = obs_snapshot(&tx.view());
+        let parent_version = tx.view().version();
+        let mut sub = tx.begin_sub();
+        assert_ne!(parent_version.1, sub.view().version().1);
+        sub.authorize_deletion([old].into());
+        sub.stage_tombstone(old).unwrap();
+        sub.stage_tombstone(parent_id).unwrap();
+        let probe = Bounds((-5., -1.), (1., 1.));
+        assert!(sub.view().query_drills(probe).is_empty());
+        let mut nested = sub.begin_sub();
+        let cancelled = nested.stage_add(ObjectKind::Via, via(-2.)).unwrap();
+        nested
+            .stage_resource_change(ResourceChange::Bind(cancelled, "branch".into()))
+            .unwrap();
+        nested
+            .stage_reservation_change(ReservationChange::Acquire(Reservation {
+                key: "terminal".into(),
+                owner: "branch".into(),
+                hard: true,
+            }))
+            .unwrap();
+        let inner = obs_snapshot(&nested.view());
+        nested.commit().unwrap();
+        assert_eq!(inner, obs_snapshot(&sub.view()));
+        sub.rollback();
+        assert_eq!(parent_version, tx.view().version());
+        assert_eq!(parent_obs, obs_snapshot(&tx.view()));
+        assert_eq!(tx.stage_tombstone(old), Err(Rejection::OutsideScope));
+        let mut sub = tx.begin_sub();
+        sub.authorize_deletion([old].into());
+        sub.stage_tombstone(old).unwrap();
+        let replacement = sub.stage_add(ObjectKind::Via, via(-3.)).unwrap();
+        assert!(replacement > cancelled);
+        let staged = obs_snapshot(&sub.view());
+        sub.commit().unwrap();
+        assert_eq!(staged, obs_snapshot(&tx.view()));
+        assert_eq!(tx.view().version().1, parent_version.1);
+        assert!(tx.view().version().2 > parent_version.2);
+        let revision = tx.commit().unwrap();
+        assert_ne!(initial, staged);
+        base.compact();
+        assert!(base.view().version().0 .0 > revision.0);
+        assert_eq!(staged, obs_snapshot(&base.view()));
+        assert_eq!(base.view().visible_objects()[0].id, survivor);
+        let mut tx = base.begin();
+        let discarded = tx.stage_add(ObjectKind::Via, via(2.)).unwrap();
+        tx.rollback();
+        base.compact();
+        assert_eq!(staged, obs_snapshot(&base.view()));
+        assert!(base.begin().stage_add(ObjectKind::Via, via(2.)).unwrap() > discarded);
+    }
+
+    #[test]
+    fn indexed_overlay_matches_brute_force_after_removals() {
+        let request = req();
+        let mut base = ImmutableBase::new(&request);
+        let mut tx = base.begin();
+        let mut ids = Vec::new();
+        for i in 0..96 {
+            ids.push(tx.stage_add(ObjectKind::Via, via(i as f64 + 5.)).unwrap());
+        }
+        for &id in ids.iter().step_by(23) {
+            tx.stage_tombstone(id).unwrap();
+        }
+        let view = tx.view();
+        let all = view.visible_objects();
+        for i in 0..112 {
+            let p = (i as f64, 0.);
+            let area = Bounds::around(p, p, 1.8);
+            let actual =
+                |objects: Vec<&PhysicalObject>| objects.iter().map(|o| o.id).collect::<Vec<_>>();
+            assert_eq!(
+                actual(view.query_drills(area)),
+                all.iter()
+                    .filter(|o| o.drill.is_some_and(|d| d.intersects(area)))
+                    .map(|o| o.id)
+                    .collect::<Vec<_>>()
+            );
+            for &layer in &tx.base.layers {
+                assert_eq!(
+                    actual(view.query_copper(layer, area)),
+                    all.iter()
+                        .filter(|o| o.layers.contains(&layer) && o.bounds.intersects(area))
+                        .map(|o| o.id)
+                        .collect::<Vec<_>>()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn stricter_incumbent_and_drill_spacing_survive_local_projection() {
+        let mut incumbent = via(0.);
+        incumbent["net"] = json!("isolated");
+        for rule in [
+            json!({"contract":{"net_classes":[{"nets":["isolated"],"clearance_mm":1.2}]}}),
+            json!({"resolved_rules":{"diff_net_drill_clearance_mm":1.2}}),
+            json!({"resolved_rules":{"hole_to_copper_clearance_mm":1.2}}),
+            json!({"resolved_rules":{"hole_to_hole_plated_mm":1.2}}),
+        ] {
+            let mut base =
+                ImmutableBase::from_routing(&rule, &[], std::slice::from_ref(&incumbent));
+            let mut tx = base.begin();
+            let new = tx.stage_add(ObjectKind::Via, via(1.4)).unwrap();
+            assert_eq!(tx.validate(), Err(Rejection::Conflict(new)));
+        }
+    }
+
+    #[test]
+    fn window_only_exempts_certified_exterior_geometry() {
+        let request =
+            json!({"local_window":{"min_x_mm":-1.,"max_x_mm":1.,"min_y_mm":-1.,"max_y_mm":1.}});
+        let layer = active(&request["board"])[0];
+        let old = track(layer, -3.);
+        let mut base = ImmutableBase::from_routing(&request, std::slice::from_ref(&old), &[]);
+        let id = base.view().visible_objects()[0].id;
+        let mut tx = base.begin();
+        tx.authorize_deletion([id].into());
+        tx.stage_tombstone(id).unwrap();
+        let mut stub = old.clone();
+        stub["end_x_mm"] = json!(-1.);
+        stub["end_y_mm"] = json!(0.1);
+        assert_eq!(
+            tx.stage_exterior_stub(id, stub.clone()),
+            Err(Rejection::OutsideScope)
+        );
+        stub["end_y_mm"] = json!(0.);
+        tx.stage_exterior_stub(id, stub).unwrap();
+        tx.stage_add(ObjectKind::Track, track(layer, -1.)).unwrap();
+        tx.validate().unwrap();
+        let outside = tx.stage_add(ObjectKind::Track, old).unwrap();
+        assert_eq!(tx.validate(), Err(Rejection::Conflict(outside)));
     }
     #[test]
     fn i2_invalidated_fill_disappears_from_queries_and_graph_together() {

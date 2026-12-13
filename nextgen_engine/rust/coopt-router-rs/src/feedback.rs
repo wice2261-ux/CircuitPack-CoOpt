@@ -11,6 +11,10 @@ pub(crate) struct Metrics {
     anchor_count: usize,
     pub escape_commits: usize,
     pub escape_rollbacks: usize,
+    pub leaf_ripup_attempts: usize,
+    pub leaf_ripup_commits: usize,
+    pub leaf_ripup_rollbacks: usize,
+    pub s2_invocations: usize,
 }
 impl Metrics {
     pub fn observe(&mut self, m: crate::pathfinder::SearchMetrics) {
@@ -27,6 +31,10 @@ impl Metrics {
         self.anchor_count += m.anchor_count;
         self.escape_commits += m.escape_commits;
         self.escape_rollbacks += m.escape_rollbacks;
+        self.leaf_ripup_attempts += m.leaf_ripup_attempts;
+        self.leaf_ripup_commits += m.leaf_ripup_commits;
+        self.leaf_ripup_rollbacks += m.leaf_ripup_rollbacks;
+        self.s2_invocations += m.s2_invocations;
     }
 }
 
