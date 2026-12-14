@@ -1003,7 +1003,7 @@ mod tests {
         };
         json!({"board":{"components":[component("J",1.),component("U",8.)],"active_copper_layers":[1,2],
  "geometry_regions":[{"kind":"board_outline","outer_ring_mm":[[0,0],[9,0],[9,7],[0,7],[0,0]]},
- {"kind":"keepout","prohibit_types":["COPPER"],"outer_ring_mm":[[3,2],[5,2],[5,4],[3,4],[3,2]]}]},
+ {"kind":"keepout","prohibit_types":["TRACK","VIA"],"outer_ring_mm":[[3,2],[5,2],[5,4],[3,4],[3,2]]}]},
  "contract":{"diff_pairs":[{"positive_net":"P","negative_net":"N","flow_chain":["J","U"],"max_vias":0}]}})
     }
 
@@ -1057,7 +1057,7 @@ mod tests {
             .as_array_mut()
             .unwrap()
             .push(json!({
-                "kind":"keepout","prohibit_types":["COPPER"],
+                "kind":"keepout","prohibit_types":["TRACK","VIA"],
                 "outer_ring_mm":[[1.7,4.1],[2.3,4.1],[2.3,4.7],[1.7,4.7],[1.7,4.1]]
             }));
         let pads = crate::geometry::pads(&req);

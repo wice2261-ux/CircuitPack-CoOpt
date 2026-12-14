@@ -139,7 +139,7 @@ def _layers(board, comp, pose):
 def _keepouts(board):
     for region in board.geometry_regions:
         flags = set(map(str.upper, region.prohibit_types))
-        if region.kind == "keepout" and (not flags or flags.intersection({"COMPONENT", "COPPER"})):
+        if region.kind == "keepout" and (not flags or flags.intersection({"COMPONENT", "TRACK"})):
             yield region, region.polygon
 
 

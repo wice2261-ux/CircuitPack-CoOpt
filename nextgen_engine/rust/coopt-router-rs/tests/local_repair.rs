@@ -14,7 +14,7 @@ fn crossing() -> Value {
         "tracks":[{"id":"prior","net":"through","layer_id":layer,"start_x_mm":2.,"end_x_mm":6.,
         "start_y_mm":3.,"end_y_mm":3.,"width_mm":0.2}],
         "geometry_regions":[{"kind":"board_outline","outer_ring_mm":[[0,0],[8,0],[8,7],[0,7]]},
-        {"kind":"keepout","layer_ids":[layer],"prohibit_types":["COPPER"],
+        {"kind":"keepout","layer_ids":[layer],"prohibit_types":["TRACK","VIA"],
         "outer_ring_mm":[[3.7,2.7],[4.3,2.7],[4.3,3.3],[3.7,3.3]]}]},
         "local_window":{"min_x_mm":3.,"min_y_mm":1.,"max_x_mm":5.,"max_y_mm":6.},
         "placement":{},"contract":{},"target_nets":["through"]})

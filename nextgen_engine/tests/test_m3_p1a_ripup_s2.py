@@ -22,7 +22,7 @@ def _region(key, x, y, u, v, layer=TOP):
     return GeometryRegion(
         region_id=key, kind="board_outline" if layer is None else "keepout",
         layer_ids=[] if layer is None else [layer],
-        prohibit_types=[] if layer is None else ["COPPER"],
+        prohibit_types=[] if layer is None else ["TRACK", "VIA"],
         outer_ring_mm=[(x, y), (u, y), (u, v), (x, v)],
     )
 

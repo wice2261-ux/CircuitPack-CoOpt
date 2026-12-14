@@ -13,6 +13,10 @@ const EPS: f64 = 1e-8;
 // An unauthorized bore must *clear* the pad after millimetre quantization.
 const BORE_PAD_MARGIN: f64 = 1e-3;
 
+pub(crate) fn prohibits(flags: &[Value], kind: &str) -> bool {
+    flags.is_empty() || flags.iter().any(|flag| label(flag).eq_ignore_ascii_case(kind))
+}
+
 use crate::geometry::{segment_distance, DrillShape};
 use crate::protocol::{via_land, LayerOperationPolicy, Permission, ResolvedRule, Vip};
 
@@ -500,13 +504,6 @@ impl World {
                 }
                 "keepout" | "route_keepin" => {
                     let flags = list(&region["prohibit_types"]);
-                    let prohibits = |kind: &str| {
-                        flags.is_empty()
-                            || flags.iter().any(|flag| {
-                                label(flag).eq_ignore_ascii_case(kind)
-                                    || label(flag).eq_ignore_ascii_case("COPPER")
-                            })
-                    };
                     for (n, layer) in &mut world.layers {
                         if !layers.contains(n) {
                             continue;
@@ -514,10 +511,10 @@ impl World {
                         if region["kind"] == "route_keepin" {
                             layer.keepins.push(shape.clone());
                         } else {
-                            if prohibits("TRACK") {
+                            if prohibits(flags, "TRACK") {
                                 layer.track_exclusions.push(shape.clone());
                             }
-                            if prohibits("VIA") {
+                            if prohibits(flags, "VIA") {
                                 layer.via_exclusions.push(shape.clone());
                             }
                         }
@@ -892,6 +889,26 @@ mod tests {
         assert!(!world.via("power", (6.99, 6.), 0.6));
         assert!(!world.track("power", 16, (6., 5.), (6., 7.), 0.2));
         assert!(world.track("power", 15, (6., 5.), (6., 7.), 0.2));
+    }
+
+    #[test]
+    fn keepouts_apply_per_primitive() {
+        for (flags, track_ok, via_ok) in [
+            (json!(["COPPER"]), true, true),
+            (json!(["TRACK"]), false, true),
+            (json!(["VIA"]), true, false),
+            (json!(["TRACK", "VIA"]), false, false),
+            (json!([]), false, false),
+        ] {
+            let world = World::new(&json!({"board":{"geometry_regions":[{
+                "kind":"keepout","prohibit_types":flags,
+                "outer_ring_mm":[[1,1],[5,1],[5,5],[1,5]]
+            }]}}));
+            let net = world.bind("signal");
+            let track = world.validate_track(net, 1, (2., 3.), (4., 3.), 0.2);
+            let via = world.validate_via(net, (3., 3.), 0.6, 0.3);
+            assert_eq!((track, via), (track_ok, via_ok), "{flags}");
+        }
     }
 
     #[test]

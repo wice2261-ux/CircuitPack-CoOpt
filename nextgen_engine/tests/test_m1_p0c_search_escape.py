@@ -18,7 +18,7 @@ from coopt_v2.protocol import (
 )
 from coopt_v2.router import RustRoutingEngineV2, rust_router
 
-BOARDS = sorted((Path(__file__).resolve().parents[2] / "benchmarks/boards").glob("*/pcb/*.epcb2"))
+BOARDS = ("BoardA_USB_Power", "BoardB_MCU_Base", "BoardC_IMU_4L")
 COUNTERS = {"expanded_nodes", "peak_labels", "anchor_count", "escape_commits", "escape_rollbacks"}
 
 
@@ -94,7 +94,7 @@ def test_contact_away_from_excluded_centre(router, shape):
         _component("land", 2, 4, shape=shape, width_mm=2, height_mm=2 if shape == "CIRCLE" else 0.8,
                    custom_outline_mm=outline, corner_radius_mm=0.2 if shape == "ROUNDRECT" else 0),
         _component("far", 10, 4, width_mm=0.4, height_mm=0.4),
-        regions=[_rectangle("cap", 1.8, 3.8, 2.2, 4.2, prohibit_types=["COPPER"])],
+        regions=[_rectangle("cap", 1.8, 3.8, 2.2, 4.2, prohibit_types=["TRACK", "VIA"])],
     )
     result = router.route(request).result
     assert _audit(request, result).certain_connected_endpoints == 2
@@ -155,7 +155,7 @@ def test_f21_off_grid_channel_and_clearance_control(router, extra):
         _component("left", 4.3, 3.87, width_mm=0.25, height_mm=0.25),
         _component("right", 7.7, 4.21, width_mm=0.25, height_mm=0.25),
         regions=[_rectangle("window", 4, y - 0.5, 8, y + 0.5, "route_keepin"),
-                 _rectangle("back", 0, 0, 12, 8, layer_ids=[2], prohibit_types=["COPPER"])],
+                 _rectangle("back", 0, 0, 12, 8, layer_ids=[2], prohibit_types=["TRACK", "VIA"])],
         tracks=walls, target_nets=["link"],
     )
     output = router.route(request)
@@ -181,10 +181,10 @@ def test_f21_off_grid_channel_and_clearance_control(router, extra):
     assert _audit(request, output.result).certain_connected_endpoints == 2
 
 
-@pytest.mark.parametrize("source", BOARDS, ids=lambda path: path.parents[1].name)
-def test_real_board_single_pass_comparison(router, source, tmp_path, record_property):
+@pytest.mark.parametrize("name", BOARDS)
+def test_real_board_single_pass_comparison(router, name, tmp_path, record_property):
     """Use one placement for both runs. Set COOPT_P0B_ROUTER to compare a saved P0-B binary."""
-    assert len(BOARDS) == 3
+    source, = (Path(__file__).resolve().parents[2] / "benchmarks/boards" / name / "pcb").glob("*.epcb2")
     placement = build_placement_request(source, mode="optimize")
     board, contract = placement.board, placement.contract
     solved = CPSATPlacementEngineV2().place(placement)

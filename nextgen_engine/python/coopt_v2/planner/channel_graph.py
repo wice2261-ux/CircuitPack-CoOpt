@@ -108,11 +108,16 @@ class CongestionPricing:
     recommended_actions: tuple[str, ...] = ()
 
 
+def _blocks_routing(region, *kinds):
+    return region.kind == "keepout" and (
+        not region.prohibit_types or any(flag.upper() in kinds for flag in region.prohibit_types)
+    )
+
+
 def _restrictions(board, outline, cutouts, kind, *, windowed=False):
     allowed = {}
     for layer in board.active_copper_layers:
-        keepouts = [r.polygon for r in board.geometry_regions if r.kind == "keepout" and r.applies_to([layer])
-                    and (not r.prohibit_types or {kind, "COPPER"}.intersection(p.upper() for p in r.prohibit_types))]
+        keepouts = [r.polygon for r in board.geometry_regions if _blocks_routing(r, kind) and r.applies_to([layer])]
         keepins = [r.polygon for r in board.geometry_regions if r.kind == "route_keepin" and r.applies_to([layer])]
         if windowed:
             keepouts = [p for p in keepouts if outline.intersects(p)]
@@ -322,8 +327,11 @@ def _proofs(board, poses, contract, ports, widths, outline, cutouts):
     fixed = {ref for ref in fixed if ref in originals and pose_digest([poses[ref]]) == pose_digest([originals[ref]])}
     if len(fixed) < 2:
         return []
-    relevant = [region for region in board.geometry_regions if region.kind in {"board_outline", "cutout", "keepout",
-                                                                             "route_keepin"}]
+    relevant = [
+        r for r in board.geometry_regions
+        if r.kind in {"board_outline", "cutout", "route_keepin"}
+        or _blocks_routing(r, "TRACK", "VIA")
+    ]
     # The graph can use approximations, but a permanent cut must use exact boundaries.
     if any(not region.exact for region in relevant):
         return []

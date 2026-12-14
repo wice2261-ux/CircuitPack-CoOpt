@@ -31,6 +31,14 @@ def _placer(name):
     raise ValueError(f"Unknown placer {name!r}")
 
 
+def _placement_region(region):
+    """Avoid stranding terminals in track exclusions during placement only."""
+    flags = set(map(str.upper, region.prohibit_types))
+    if region.kind == "keepout" and "TRACK" in flags and "COMPONENT" not in flags:
+        return region.model_copy(update={"prohibit_types": [*region.prohibit_types, "COMPONENT"]})
+    return region
+
+
 def run_full_benchmark(project, *, placer="cpsat", router="auto", mode="optimize", rounds=3,
                        time_budget_s=30.0, out_dir=None, validate=False, advisor="off", intents=(), emit_html=False,
                        contract_mode: ContractMode = "fixture_assisted", explicit_contract: Contractv2 | None = None):
@@ -61,14 +69,7 @@ def _run(project, placer, router, mode, rounds, time_budget_s, out_dir, validate
     source_audit = audit_board_v2(source_board, contract=contract)
     start = monotonic()
     request.time_budget_s = time_budget_s / 3
-    # Avoid stranding terminals in a copper-only exclusion. This stricter
-    # placement proposal never changes the board used for routing or audit.
-    regions = [
-        region.model_copy(update={"prohibit_types": [*region.prohibit_types, "COMPONENT"]})
-        if region.kind == "keepout" and set(region.prohibit_types) & {"TRACK", "COPPER"}
-        and "COMPONENT" not in region.prohibit_types else region
-        for region in board.geometry_regions
-    ]
+    regions = [_placement_region(region) for region in board.geometry_regions]
     request = request.model_copy(update={"board": board.model_copy(update={"geometry_regions": regions})})
     scorer = PlacementScorer(request)
     seed_warnings = []

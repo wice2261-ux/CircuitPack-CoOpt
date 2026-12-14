@@ -43,6 +43,7 @@ class Copper:
     cavity: BaseGeometry | None = None
     nonplated: bool = False
     length_scale: float = 1.0
+    feature_role: str = ""
 
     @cached_property
     def interior(self):
@@ -230,7 +231,7 @@ def copper_primitives(board, poses, routing):
             for layer in active:
                 if region.applies_to([layer]):
                     yield Copper(region.region_id, "COPPER", region.net, (layer,), region.polygon,
-                                 pose_key=(region.ownership,),
+                                 pose_key=(region.ownership,), feature_role=region.feature_role,
                                  uncertainty_mm=WRITEBACK_ERROR_MM + (0 if region.exact else region.approximation_tol_mm))
 
 

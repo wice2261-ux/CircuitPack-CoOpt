@@ -645,7 +645,7 @@ mod tests {
     fn fixture() -> Value {
         let layer = crate::geometry::active(&Value::Null)[0];
         let wall = |x, y, u, v| {
-            json!({"kind":"keepout","prohibit_types":["COPPER"],"layer_ids":[layer],
+            json!({"kind":"keepout","prohibit_types":["TRACK","VIA"],"layer_ids":[layer],
             "outer_ring_mm":[[x,y],[u,y],[u,v],[x,v]]})
         };
         json!({"board":{"components":[land("left","branch",2.,3.55),land("right","branch",6.,3.55),

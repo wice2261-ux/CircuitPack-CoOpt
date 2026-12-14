@@ -449,7 +449,7 @@ mod tests {
         let regions = req["board"]["geometry_regions"].as_array_mut().unwrap();
         for (layer, x, height) in [(1, 2.6, 1.2), (1, 5.4, 1.2), (2, 4., 0.2)] {
             regions.push(json!({
-                "kind":"keepout","layer_ids":[layer],"prohibit_types":["COPPER"],
+                "kind":"keepout","layer_ids":[layer],"prohibit_types":["TRACK","VIA"],
                 "outer_ring_mm":[[x-0.2,3.-height],[x+0.2,3.-height],[x+0.2,3.+height],[x-0.2,3.+height]]
             }));
         }
@@ -470,7 +470,7 @@ mod tests {
             .as_array_mut()
             .unwrap()
             .push(json!({
-            "kind":"keepout","layer_ids":[1],"prohibit_types":["COPPER"],
+            "kind":"keepout","layer_ids":[1],"prohibit_types":["TRACK","VIA"],
             "outer_ring_mm":[[3.6,2.],[4.4,2.],[4.4,4.],[3.6,4.]]}));
         let report = crate::route(serde_json::from_value(req).unwrap()).unwrap();
         assert_eq!(report["feedback"]["converged"], true, "{report}");

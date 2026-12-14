@@ -1,4 +1,5 @@
 use crate::{
+    clearance::prohibits,
     geometry::{Pad, Pt},
     protocol::*,
 };
@@ -86,7 +87,8 @@ fn sealed(req: &Value, p: &Pad, pads: &[Pad]) -> bool {
         let types = arr(&v["prohibit_types"]);
         let layers = arr(&v["layer_ids"]);
         v["kind"] == "keepout"
-            && (types.is_empty() || types.iter().any(|t| t == "COPPER"))
+            && prohibits(types, "TRACK")
+            && prohibits(types, "VIA")
             && (layers.is_empty()
                 || layers.iter().any(|l| l == 12)
                 || p.layers.iter().all(|l| layers.iter().any(|v| v == l)))
@@ -202,7 +204,7 @@ pub fn make(
                 "signature":crate::signature::signature("keepout_clearance",net,layers,bounds),
                 "evidence_level":"CAPACITY_CUT_PROOF","object_refs":[net],"layer_ids":layers,
                 "blocking_comp_ids":[p.comp],"demand_mm":width,"capacity_mm":0.0,"overflow_mm":width,
-                "assumptions":["Copper exclusion and layer stack remain fixed","Distinct lands cannot overlap","Orientation fixed, translation within 0.25 mm per axis"],
+                "assumptions":["Track and via exclusions and layer stack remain fixed","Distinct lands cannot overlap","Orientation fixed, translation within 0.25 mm per axis"],
                 "region_bbox":{"min_x_mm":a,"min_y_mm":b,"max_x_mm":c,"max_y_mm":d},
                 "suggested_actions":["translate_rigid_group"]
             }))
@@ -268,13 +270,7 @@ pub(crate) fn detours(feedback: &mut Value, run: &crate::Session, pads: &[Pad]) 
         for region in arr(&run.req["board"]["geometry_regions"]) {
             let flags = arr(&region["prohibit_types"]);
             let id = s(&region["region_id"]);
-            if id.is_empty()
-                || region["kind"] != "keepout"
-                || (!flags.is_empty()
-                    && !flags.iter().any(|v| {
-                        s(v).eq_ignore_ascii_case("TRACK") || s(v).eq_ignore_ascii_case("COPPER")
-                    }))
-            {
+            if id.is_empty() || region["kind"] != "keepout" || !prohibits(flags, "TRACK") {
                 continue;
             }
             let shape = crate::geometry::Polygon::region(region);

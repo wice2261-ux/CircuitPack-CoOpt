@@ -416,7 +416,8 @@ def _copper_checks(board, contract, copper, outline, cutouts, report, rules):
             clearance[net] = max(rule.clearance_mm, clearance.get(net, 0))
     radius = max(CONTACT_TOL_MM, board.default_clearance_mm, *clearance.values())
     active = set(board.active_copper_layers)
-    keepouts = [(r, r.polygon) for r in board.geometry_regions if r.kind == "keepout"]
+    keepouts = [(r, r.polygon, set(map(str.upper, r.prohibit_types)))
+                for r in board.geometry_regions if r.kind == "keepout"]
     keepins = [(r, r.polygon) for r in board.geometry_regions if r.kind == "route_keepin"]
     buffered_outline = outline.buffer(GEOMETRY_EPS_MM - rules.copper_to_edge_mm) if outline is not None else None
     if rules.copper_to_edge_mm:
@@ -436,12 +437,15 @@ def _copper_checks(board, contract, copper, outline, cutouts, report, rules):
                         object_ref=item.ref, kind=item.kind, layer_id=layer, region_id="route_keepin"))
         if item.kind == "PAD":
             continue
-        for region, shape in keepouts:
-            prohibited = {flag.upper() for flag in region.prohibit_types}
+        kind = item.kind
+        if kind == "COPPER" and item.feature_role == "derived_teardrop":
+            kind = "TRACK"
+        solid_fill = kind == "COPPER" and item.feature_role == "fixed_copper"
+        for region, shape, prohibited in keepouts:
+            if prohibited and kind not in prohibited and not (solid_fill and "FILL" in prohibited):
+                continue
             layers = [layer for layer in item.layers if region.applies_to([layer])]
-            if layers and (not prohibited or item.kind in prohibited or "COPPER" in prohibited) and (
-                item.geometry.intersects(shape)
-            ):
+            if layers and item.geometry.intersects(shape):
                 report.copper_keepout_violations.append(dict(object_ref=item.ref, kind=item.kind,
                                                              layer_ids=layers, region_id=region.region_id))
 

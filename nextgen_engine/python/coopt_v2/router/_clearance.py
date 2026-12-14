@@ -40,7 +40,7 @@ class ClearanceIndex:
                 elif region.kind == "keepout":
                     prohibited = {p.upper() for p in region.prohibit_types}
                     for kind in ("TRACK", "VIA"):
-                        if not prohibited or kind in prohibited or "COPPER" in prohibited:
+                        if not prohibited or kind in prohibited:
                             self.constraints[kind, layer].append(region.polygon)
         self.keepins = {layer: unary_union(areas) for layer, areas in self.keepins.items()}
         routing = RoutingResultV2(tracks=tracks, vias=vias)

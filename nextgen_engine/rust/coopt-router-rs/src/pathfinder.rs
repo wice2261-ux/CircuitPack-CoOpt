@@ -769,11 +769,11 @@ mod regressions {
     fn s2_tradeoff_between_four_via_shortcut_and_long_planar_detour() {
         let w = World::new(&json!({"board":{"active_copper_layers":[1,2],
           "geometry_regions":[{"kind":"board_outline","outer_ring_mm":[[0,0],[8,0],[8,6],[0,6]]},
-          {"kind":"keepout","layer_ids":[1],"prohibit_types":["COPPER"],
+          {"kind":"keepout","layer_ids":[1],"prohibit_types":["TRACK","VIA"],
           "outer_ring_mm":[[2.4,2],[2.8,2],[2.8,4],[2.4,4]]},
-          {"kind":"keepout","layer_ids":[1],"prohibit_types":["COPPER"],
+          {"kind":"keepout","layer_ids":[1],"prohibit_types":["TRACK","VIA"],
           "outer_ring_mm":[[5.2,2],[5.6,2],[5.6,4],[5.2,4]]},
-          {"kind":"keepout","layer_ids":[2],"prohibit_types":["COPPER"],
+          {"kind":"keepout","layer_ids":[2],"prohibit_types":["TRACK","VIA"],
           "outer_ring_mm":[[3.8,2.8],[4.2,2.8],[4.2,3.2],[3.8,3.2]]}]}}));
         let s = Search {
             layers: &[1, 2],
@@ -881,7 +881,7 @@ mod regressions {
     fn s2_truncation_takes_precedence_over_exhaustion() {
         let w = World::new(&json!({"board":{"active_copper_layers":[1],
           "geometry_regions":[{"kind":"board_outline","outer_ring_mm":[[0,0],[8,0],[8,4],[0,4]]},
-          {"kind":"keepout","prohibit_types":["COPPER"],
+          {"kind":"keepout","prohibit_types":["TRACK","VIA"],
           "outer_ring_mm":[[5,0],[6,0],[6,4],[5,4]]}]}}));
         // Increasing detour heights trade extra length for lower channel price.
         let prices: Vec<_> = (0..6)

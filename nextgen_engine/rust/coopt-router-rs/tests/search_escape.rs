@@ -15,7 +15,7 @@ fn run(req: Value) -> Value {
 #[test]
 fn geometry_proof_requires_independent_evidence_and_no_timeout() {
     let mut req = request();
-    req["board"]["geometry_regions"][1] = json!({"kind":"keepout","prohibit_types":["COPPER"],"outer_ring_mm":[[0,2],[3,2],[3,6],[0,6]]});
+    req["board"]["geometry_regions"][1] = json!({"kind":"keepout","prohibit_types":["TRACK","VIA"],"outer_ring_mm":[[0,2],[3,2],[3,6],[0,6]]});
     let proof = |v: &Value| {
         v["feedback"]["witnesses"]
             .as_array()
@@ -37,9 +37,27 @@ fn geometry_proof_requires_independent_evidence_and_no_timeout() {
     assert_eq!(response["feedback"]["solve_status"], "budget_exhausted");
 }
 #[test]
+fn pour_keepout_does_not_prove_a_sealed_pad_when_a_different_wall_blocks_routing() {
+    let mut req = request();
+    let regions = req["board"]["geometry_regions"].as_array_mut().unwrap();
+    regions[1] = json!({"kind":"keepout","prohibit_types":["COPPER"],
+        "outer_ring_mm":[[0,2],[3,2],[3,6],[0,6]]});
+    regions.push(json!({"kind":"keepout","prohibit_types":["TRACK","VIA"],
+        "outer_ring_mm":[[5,0],[7,0],[7,8],[5,8]]}));
+    let response = run(req);
+    let feedback = &response["feedback"];
+    assert_eq!(feedback["connected_endpoints"], 0);
+    assert!(feedback["witnesses"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|w| w["kind"] != "keepout_clearance"));
+}
+
+#[test]
 fn detour_around_keepout() {
     let mut req = request();
-    req["board"]["geometry_regions"][1] = json!({"kind":"keepout","prohibit_types":["COPPER"],"outer_ring_mm":[[5,3],[7,3],[7,5],[5,5]]});
+    req["board"]["geometry_regions"][1] = json!({"kind":"keepout","prohibit_types":["TRACK","VIA"],"outer_ring_mm":[[5,3],[7,3],[7,5],[5,5]]});
     req["board"]["components"][2] = json!({"id":"obstacle","x_mm":3.,"y_mm":4.,
  "pads":[{"pad_id":"q","pad_number":"q","net":"foreign","width_mm":0.4,"height_mm":0.4}]});
     let result = run(req);

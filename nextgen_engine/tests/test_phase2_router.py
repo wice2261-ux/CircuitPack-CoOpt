@@ -25,7 +25,7 @@ def test_coupled_pair_routes_around_track_and_via_keepout_without_vias():
     board = BoardIRv2(components=[_component("J", 1, 3, ["P", "N"]), _component("U", 8, 3, ["P", "N"])],
                       geometry_regions=[_region("edge", "board_outline", 0, 0, 9, 7),
                                         _region("block", "keepout", 3.5, 2, 5.5, 4,
-                                                prohibit_types=["TRACK", "VIA", "COPPER"])])
+                                                prohibit_types=["TRACK", "VIA"])])
     contract = Contractv2(diff_pairs=[DiffPairV2Constraint(name="d", positive_net="P", negative_net="N",
                                                            flow_chain=["J", "U"], max_vias=0)])
     request = RoutingRequestV2(board=board, placement=PlacementPlanV2.from_board(board), contract=contract)
@@ -103,7 +103,7 @@ def test_octilinear_tree_takes_multiple_legs_around_a_keepout():
         components=[_component("J", 1, 3, ["SIG"]), _component("U", 8, 3, ["SIG"]),
                     _component("V", 8, 5, ["SIG"])],
         geometry_regions=[_region("edge", "board_outline", 0, 0, 9, 7),
-                          _region("block", "keepout", 3.5, 2, 5.5, 4, prohibit_types=["COPPER"])],
+                          _region("block", "keepout", 3.5, 2, 5.5, 4, prohibit_types=["TRACK", "VIA"])],
     )
     request = RoutingRequestV2(board=board, placement=PlacementPlanV2.from_board(board), contract=Contractv2())
     output = ReferenceRoutingEngineV2().route(request)
@@ -117,8 +117,8 @@ def test_local_refinement_connects_open_corridor_between_coarse_grid_lines():
         components=[_component("J", 1, 2, ["SIG"]), _component("U", 8, 2, ["SIG"])],
         active_copper_layers=[1], default_track_width_mm=0.15,
         geometry_regions=[_region("edge", "board_outline", 0, 0, 9, 6),
-                          _region("lower", "keepout", 3.5, 0, 5.5, 2.96, prohibit_types=["COPPER"]),
-                          _region("upper", "keepout", 3.5, 3.16, 5.5, 6, prohibit_types=["COPPER"])],
+                          _region("lower", "keepout", 3.5, 0, 5.5, 2.96, prohibit_types=["TRACK", "VIA"]),
+                          _region("upper", "keepout", 3.5, 3.16, 5.5, 6, prohibit_types=["TRACK", "VIA"])],
     )
     frozen = TrackV2(id="frozen", net="OTHER", layer_id=1, width_mm=0.15,
                      start_x_mm=1, start_y_mm=5, end_x_mm=2, end_y_mm=5)

@@ -80,7 +80,7 @@ def test_synth_1_fine_pitch_thermal_only(router):
         active_copper_layers=layers, layer_stack=stack, components=[chip, *sinks],
         geometry_regions=[
             _box("edge", 0, 0, 13, 8, "board_outline"),
-            _box("wall", 7, 0, 8, 8, layer_ids=[TOP, BOTTOM], prohibit_types=["COPPER"]),
+            _box("wall", 7, 0, 8, 8, layer_ids=[TOP, BOTTOM], prohibit_types=["TRACK", "VIA"]),
         ], vias=[ViaV2(id="heat_path", net=thermal.net, x_mm=3, y_mm=4, diameter_mm=.6, drill_mm=.3,
                        locked=True, mutation_policy="preserve")],
     )
@@ -212,7 +212,7 @@ def test_synth_5_displace_early_leaf(router):
     pins = [_terminal("west", leaf.net, 2, y), _terminal("east", leaf.net, 6, y)]
     pins.extend(_terminal(f"lane{i}_{j}", f"BUS_{i}", x, height)
                 for i, x in enumerate([4, 1, 7, 3, 5]) for j, height in enumerate((3, 5)))
-    walls = [_box(key, *bounds, layer_ids=[TOP], prohibit_types=["COPPER"]) for key, bounds in [
+    walls = [_box(key, *bounds, layer_ids=[TOP], prohibit_types=["TRACK", "VIA"]) for key, bounds in [
         ("left", (3.45, 2.4, 3.6, 3.3)), ("right", (4.4, 2.4, 4.55, 3.3)), ("base", (3.6, 2.4, 4.4, 2.55))]]
     board = BoardIRv2(components=pins, geometry_regions=[_box("edge", 0, 0, 8, 7, "board_outline"), *walls])
     result, _, metrics = _route(router, board, Contractv2(), 12, previous_routing=RoutingResultV2(tracks=[leaf]),

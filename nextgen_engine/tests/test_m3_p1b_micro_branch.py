@@ -56,7 +56,7 @@ def test_window_keeps_physical_lattice_portals_and_overflow():
     ]
     board = BoardIRv2(active_copper_layers=layers, components=components, geometry_regions=[
         GeometryRegion(region_id="outline", kind="board_outline", outer_ring_mm=[(0, 0), (64, 0), (64, 48), (0, 48)]),
-        GeometryRegion(region_id="separator", kind="keepout", prohibit_types=["COPPER"],
+        GeometryRegion(region_id="separator", kind="keepout", prohibit_types=["TRACK", "VIA"],
                        outer_ring_mm=[(14, -1), (16, -1), (16, 49), (14, 49)]),
     ])
     plan, contract = PlacementPlanV2.from_board(board), Contractv2()
@@ -101,9 +101,8 @@ def test_coupled_corridor_branch(route_open, budget, success):
                          pads=[PadV2(pad_number="land", net=name, width_mm=.3, height_mm=.3)])
              for name, x in (("near", 2), ("far", 4))]
     board = BoardIRv2(components=launches + gates, board_outline_bbox=BBox2D.from_bounds((0, 0, 6, 6)),
-                      geometry_regions=[GeometryRegion(region_id=str(y), kind="keepout", prohibit_types=["TRACK"],
-                                                       outer_ring_mm=list(box(0, y, 6, v).exterior.coords))
-                                        for y, v in [(0, 2.65), (3.35, 6)]])
+                      geometry_regions=[GeometryRegion(region_id="corridor", kind="route_keepin",
+                                                       outer_ring_mm=list(box(0, 2.65, 6, 3.35).exterior.coords))])
     contract = Contractv2(mobility_policies=[MobilityPolicy(comp_ref=g.id, allowed_rotation=False, max_drift_mm=.6)
                                              for g in gates])
     initial = PlacementPlanV2.from_board(board)
@@ -264,7 +263,7 @@ def test_active_sets_and_disk():
     assert solve_min_norm_2d([(1, 0, 1), (2, 0, 3)], 3) == (1.5, 0)
 
 
-@pytest.mark.parametrize("prohibited", ["COMPONENT", "COPPER"])
+@pytest.mark.parametrize("prohibited", ["COMPONENT", "TRACK"])
 def test_corner_exit_and_corridor_clearance(prohibited):
     part = ComponentV2(id="gate", designator="gate", x_mm=5.05, y_mm=5.1)
     region = GeometryRegion(region_id="exclusion", kind="keepout", prohibit_types=[prohibited],

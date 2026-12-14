@@ -33,6 +33,18 @@ GeometryRegion:
   approximation_tol_mm: float    # Max chord error (default 0.02 mm)
 ```
 
+JLCEDA Pro `REGION` records with `regionType: "PROHIBIT"` map `prohibitType` to
+`prohibit_types`. Flags are case-insensitive and combine by union on applicable layers.
+
+| Flag | Prohibited geometry |
+| --- | --- |
+| `COMPONENT` | Component footprints and courtyards only |
+| `TRACK` | Tracks and their track/pad teardrops (`derived_teardrop`) |
+| `VIA` | Vias only |
+| `COPPER` | Filled `copper_zone` geometry (`is_filled=True`), including `derived_fill` pours and `fixed_copper` solids. Tracks, vias, components and `derived_teardrop` remain allowed. |
+| `FILL` | Solid fills (`fixed_copper`) only |
+| `[]` | All primitive kinds (legacy catch-all) |
+
 `ComponentV2` carries:
 - `courtyard_polygon_mm: list[tuple[float, float]]` + `courtyard_bbox: BBox2D`
 - `courtyard_source: "footprint" | "pad_envelope"` (never `None`—missing layer-48 courtyards deterministically synthesize a padded pad-envelope polygon).
@@ -105,7 +117,7 @@ Engine-independent verification using `Shapely` (`STRtree`):
 1. **Pin-Net Invariance**: verifies exact `(designator, pad_number) -> net` identity against input board.
 2. **Placement Geometry**: exact polygon containment inside `board_outline`, zero intersection with `cutout` / `COMPONENT` keepouts, zero same-side courtyard overlap, `fixed` pose invariance, `layer_policy` check, `rigid` template drift check.
 3. **Copper Geometry DRC**:
-   - Every track segment expanded by `width_mm / 2` and every via by `diameter_mm / 2` checked against `board_outline`, `cutout`, `TRACK`/`VIA`/`COPPER` keepouts, and all different-net pads/tracks/vias with clearance threshold (`net_class.clearance_mm` or board default).
+   - Every track segment expanded by `width_mm / 2` and every via by `diameter_mm / 2` checked against `board_outline`, `cutout`, the respective `TRACK` or `VIA` keepouts (including empty flag lists), and all different-net pads/tracks/vias with clearance threshold (`net_class.clearance_mm` or board default).
 4. **Endpoint-Level Copper Connectivity**:
    - Builds per-net physical connectivity graph (pads + tracks on same copper layer + vias connecting copper layers).
    - Reports exact connected/unconnected endpoints (catching e.g. a shared SPI net missing 1 of 4 IMU chips!).
@@ -195,7 +207,7 @@ when the binary is missing. Subprocess errors propagate to the caller.
 
 `coopt-v2 run PROJECT --placer cpsat --router rust --out-dir DIR --validate`
 starts from the Phase 3 benchmark contract, clears replaceable routes and derived fills,
-and proposes a placement that avoids stranding pads inside copper exclusions.
+and proposes a placement that avoids stranding pads inside track exclusions.
 The original board geometry and net rules govern routing and independent
 audit. Local placers can use a CP-SAT seed for fresh or illegal layouts.
 The run defaults to optimize mode, three rounds and a 30-second search budget.

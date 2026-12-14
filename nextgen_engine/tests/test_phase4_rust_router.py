@@ -72,7 +72,7 @@ def test_resolution_without_binary(monkeypatch, tmp_path):
 
 def test_sealed_pad_evidence_and_canonical_signatures(router):
     board = _board(_comp("J", 2, 2, "信号"), _comp("U", 10, 6, "信号"),
-                   regions=[_region("keepout", (0.5, 0.5, 4, 4), prohibit_types=["COPPER"])])
+                   regions=[_region("keepout", (0.5, 0.5, 4, 4), prohibit_types=["TRACK", "VIA"])])
     request = RoutingRequestV2(board=board, placement=PlacementPlanV2.from_board(board), contract=Contractv2())
     feedback = router.route(request).feedback
     assert feedback.connected_endpoints == 0 and feedback.total_endpoints == 2
@@ -99,7 +99,7 @@ def test_describe_and_resolve(router):
 
 def test_keepout_and_foreign_pad(router):
     board = _board(_comp("J", 1, 4, "信号"), _comp("U", 11, 4, "信号"), _comp("X", 3, 4, "OTHER"),
-                   regions=[_region("keepout", (5, 3, 7, 5), layer_ids=[12], prohibit_types=["COPPER"])])
+                   regions=[_region("keepout", (5, 3, 7, 5), layer_ids=[12], prohibit_types=["TRACK", "VIA"])])
     result, audit = _route(router, board)
     assert audit.total_track_length_mm > 10
     assert all(t.net == "信号" for t in result.tracks)
