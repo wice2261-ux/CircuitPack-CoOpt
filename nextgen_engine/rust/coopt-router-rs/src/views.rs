@@ -712,6 +712,54 @@ impl ElectricalConnectivityView {
         })
     }
 
+    /// Only certain track-to-track edges carry neck authorization. A via
+    /// or a nominal trunk cannot extend the pad-entry length allowance.
+    pub(crate) fn certified_necks(
+        &self,
+        net: &str,
+        rule: crate::protocol::Rule,
+    ) -> BTreeSet<String> {
+        let Some(min) = rule.neck_width else {
+            return BTreeSet::new();
+        };
+        let mut pending: BTreeSet<_> = self
+            .nodes
+            .iter()
+            .enumerate()
+            .filter_map(|(i, n)| {
+                let width = 2. * n.radius + 1e-7;
+                (n.net == net && n.kind == ObjectKind::Track && width >= min && width < rule.width)
+                    .then_some(i)
+            })
+            .collect();
+        let mut valid = BTreeSet::new();
+        let mut invalid = BTreeSet::new();
+        while let Some(start) = pending.pop_first() {
+            let mut stack = vec![start];
+            let mut names = vec![];
+            let mut anchored = false;
+            let mut len = 0.;
+            while let Some(i) = stack.pop() {
+                let p = &self.nodes[i];
+                names.push(p.name.clone());
+                len += p.scale * p.edges().map(|(a, b)| dist(a, b)).sum::<f64>();
+                for &j in &self.g_certain[i] {
+                    anchored |= self.nodes[j].kind == ObjectKind::Pad;
+                    if pending.remove(&j) {
+                        stack.push(j);
+                    }
+                }
+            }
+            if anchored && len <= rule.neck_max_len + 1e-7 {
+                valid.extend(names);
+            } else {
+                invalid.extend(names);
+            }
+        }
+        valid.retain(|id| !invalid.contains(id));
+        valid
+    }
+
     pub(crate) fn terminals(&self) -> HashMap<String, usize> {
         let mut result = HashMap::new();
         for (i, n) in self.nodes.iter().enumerate() {
@@ -1279,13 +1327,21 @@ impl ElectricalConnectivityView {
             results.insert(format!("connectivity:{net}"), status(p.len() <= 1));
         }
         for class in list(&contract["net_classes"]) {
+            let rule = crate::protocol::class_rule(class);
+            let mut necks = HashMap::new();
             let ok = self
                 .nodes
                 .iter()
                 .filter(|o| {
                     o.kind == ObjectKind::Track && list(&class["nets"]).iter().any(|n| *n == o.net)
                 })
-                .all(|o| 2. * o.radius + 1e-9 >= num(&class["width_mm"]));
+                .all(|o| {
+                    2. * o.radius + 1e-7 >= rule.width
+                        || necks
+                            .entry(&o.net)
+                            .or_insert_with(|| self.certified_necks(&o.net, rule))
+                            .contains(&o.name)
+                });
             results.insert(format!("net_class:{}", label(&class["name"])), status(ok));
         }
         if !list(&contract["decoupling"]).is_empty() {

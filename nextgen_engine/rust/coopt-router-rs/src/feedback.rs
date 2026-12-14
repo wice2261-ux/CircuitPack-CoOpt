@@ -5,6 +5,13 @@ use crate::{
 };
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
+#[derive(Default)]
+pub(crate) struct Telemetry {
+    pub dp_diagnostics: Vec<Value>,
+    pub dp_elapsed_ms: f64,
+    pub rollbacks: BTreeMap<&'static str, usize>,
+}
+
 #[derive(Default, Clone, Copy, serde::Serialize)]
 pub(crate) struct Metrics {
     expanded_nodes: usize,
@@ -15,11 +22,13 @@ pub(crate) struct Metrics {
     pub leaf_ripup_attempts: usize,
     pub leaf_ripup_commits: usize,
     pub leaf_ripup_rollbacks: usize,
+    pub s1_fallbacks: usize,
     pub s2_invocations: usize,
 }
 impl Metrics {
     pub fn observe(&mut self, m: crate::pathfinder::SearchMetrics) {
         self.merge(Self {
+            s1_fallbacks: m.s1_fallbacks,
             expanded_nodes: m.expanded_nodes,
             peak_labels: m.peak_labels,
             anchor_count: m.anchor_count,
@@ -35,6 +44,7 @@ impl Metrics {
         self.leaf_ripup_attempts += m.leaf_ripup_attempts;
         self.leaf_ripup_commits += m.leaf_ripup_commits;
         self.leaf_ripup_rollbacks += m.leaf_ripup_rollbacks;
+        self.s1_fallbacks += m.s1_fallbacks;
         self.s2_invocations += m.s2_invocations;
     }
 }
@@ -104,6 +114,7 @@ pub fn make(
     nets: &BTreeMap<&str, Vec<&Pad>>,
     failures: &[Value],
     metrics: Metrics,
+    telemetry: &Telemetry,
 ) -> Value {
     let total: usize = nets.values().map(Vec::len).sum();
     let count = nets.values().filter(|g| g.len() > 1).count();
@@ -234,7 +245,7 @@ pub fn make(
         }
     }
     missing.sort();
-    json!({"route_failures":failures,"search_metrics":metrics,"total_endpoints":total,"connected_endpoints":total-missing.len(),"unconnected_endpoints":missing,"iteration":req["iteration"].as_u64().unwrap_or(0),"witnesses":witnesses,"relocation_quotes":quotes,"channel_loads":arr(&req["channel_loads"]),"unrouted_nets":errors.keys().collect::<Vec<_>>(),"converged":witnesses.is_empty(),"routed_ratio":1.-errors.len() as f64/count.max(1) as f64})
+    json!({"diff_pair_diagnostics":telemetry.dp_diagnostics,"ripup_rollback_reasons":telemetry.rollbacks,"route_failures":failures,"search_metrics":metrics,"total_endpoints":total,"connected_endpoints":total-missing.len(),"unconnected_endpoints":missing,"iteration":req["iteration"].as_u64().unwrap_or(0),"witnesses":witnesses,"relocation_quotes":quotes,"channel_loads":arr(&req["channel_loads"]),"unrouted_nets":errors.keys().collect::<Vec<_>>(),"converged":witnesses.is_empty(),"routed_ratio":1.-errors.len() as f64/count.max(1) as f64})
 }
 
 /// Use the final routed length, not an intermediate search cost. Probe both

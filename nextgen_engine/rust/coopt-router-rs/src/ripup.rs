@@ -224,6 +224,8 @@ fn bridge(
         hint: run.req["layer_hints"][net].as_i64(),
         via_limit: 4,
     };
+    // NodeLimit already spent the bounded expansion allowance. Preserve its
+    // exact failure instead of restarting with a larger label frontier.
     let result = match search.wire(from, to) {
         Err(err)
             if window.is_some()
@@ -272,7 +274,7 @@ fn connect_victim(
     pads: &[&Pad],
     window: Bounds,
     deadline: Instant,
-) -> Option<()> {
+) -> Result<(), &'static str> {
     let net = &victim.net;
     let graph = Graph::on_net(&tx.view(), net);
     let roots = graph.terminals();
@@ -283,13 +285,13 @@ fn connect_victim(
         .filter(|&r| r != start)
         .collect();
     if others.is_empty() {
-        return None;
+        return Err("no_connectivity_gain");
     }
     let outer = run.req["local_window"]
         .is_object()
         .then(|| Bounds::parse(&run.req["local_window"]));
     let mut taps = sites(&tx.view(), &graph, net, outer);
-    let mut from = taps.remove(&start)?;
+    let mut from = taps.remove(&start).ok_or("victim_connect_failed")?;
     let mut to: Group = others
         .iter()
         .filter_map(|k| taps.remove(k))
@@ -303,9 +305,11 @@ fn connect_victim(
     } else {
         outer
     };
-    bridge(run, tx, net, &to, &from, bounds, deadline)?;
+    bridge(run, tx, net, &to, &from, bounds, deadline).ok_or("victim_connect_failed")?;
     let after = Graph::on_net(&tx.view(), net);
-    crate::connectivity::gained_endpoint(&graph, &after, victim, pads).then_some(())
+    crate::connectivity::gained_endpoint(&graph, &after, victim, pads)
+        .then_some(())
+        .ok_or("no_connectivity_gain")
 }
 
 fn repair(
@@ -317,9 +321,9 @@ fn repair(
     window: Bounds,
     victim: Option<(&Pad, &[&Pad])>,
     deadline: Instant,
-) -> Option<()> {
-    let stubs = plan.stage(tx).ok()?;
-    let groups = obligations(before, plan, &stubs)?;
+) -> Result<(), &'static str> {
+    let stubs = plan.stage(tx).map_err(|_| "transaction_rejected")?;
+    let groups = obligations(before, plan, &stubs).ok_or("non_leaf_blocked")?;
     if let Some((p, pads)) = victim {
         connect_victim(run, tx, p, pads, window, deadline)?;
     }
@@ -328,14 +332,14 @@ fn repair(
         // cannot protect. Re-evaluate after every bridge (a path may tap a third island).
         for _ in 0..ids.len() {
             if Instant::now() >= deadline {
-                return None;
+                return Err("deadline");
             }
             let graph = Graph::on_net(&tx.view(), net);
             let mut roots = BTreeSet::new();
             for &id in ids {
                 let components = graph.object_roots(id);
                 if components.len() != 1 {
-                    return None;
+                    return Err("rebridge_failed");
                 }
                 roots.extend(components);
             }
@@ -345,21 +349,21 @@ fn repair(
             let mut taps = sites(&tx.view(), &graph, net, Some(window));
             let mut ports = BTreeMap::<usize, Group>::new();
             for (port, &stub) in plan.ports.iter().zip(&stubs) {
-                let root = *graph.object_roots(stub).first()?;
+                let root = *graph.object_roots(stub).first().ok_or("rebridge_failed")?;
                 ports
                     .entry(root)
                     .or_default()
                     .push((port.position, port.layer));
             }
             taps.extend(ports);
-            let a = roots.pop_first()?;
-            let from = taps.remove(&a)?;
+            let a = roots.pop_first().ok_or("rebridge_failed")?;
+            let from = taps.remove(&a).ok_or("rebridge_failed")?;
             let to: Group = roots
                 .iter()
                 .filter_map(|r| taps.remove(r))
                 .flatten()
                 .collect();
-            bridge(run, tx, net, &from, &to, Some(window), deadline)?;
+            bridge(run, tx, net, &from, &to, Some(window), deadline).ok_or("rebridge_failed")?;
             let after = Graph::on_net(&tx.view(), net);
             if ids
                 .iter()
@@ -368,11 +372,11 @@ fn repair(
                 .len()
                 > roots.len()
             {
-                return None;
+                return Err("rebridge_failed");
             }
         }
     }
-    (Instant::now() < deadline).then_some(())
+    (Instant::now() < deadline).then_some(()).ok_or("deadline")
 }
 
 fn attempt(
@@ -385,12 +389,21 @@ fn attempt(
     victim: Option<(&Pad, &[&Pad])>,
     deadline: Instant,
 ) -> bool {
+    let reject = |run: &mut Session, reason: &'static str| {
+        let reason = if Instant::now() >= deadline {
+            "deadline"
+        } else {
+            reason
+        };
+        *run.telemetry.rollbacks.entry(reason).or_default() += 1;
+        false
+    };
     if Instant::now() >= deadline || before.version != base.view().version() {
-        return false;
+        return reject(run, "transaction_rejected");
     }
     let plan = boundary::plan(&base.view(), ids, window);
     if &plan.removable != ids || Instant::now() >= deadline {
-        return false;
+        return reject(run, "transaction_rejected");
     }
     let impact = analyze(&base.view(), before, &plan, ids);
     if !impact.affected_pairs.is_empty()
@@ -401,27 +414,26 @@ fn attempt(
                 && before.constraints.get(k) != plan.projected.constraints.get(k)
         })
     {
-        return false;
+        return reject(run, "non_leaf_blocked");
     }
     if impact.repair_lower_bound > 2
         || (victim.is_some()
-            && (impact.repair_lower_bound > 1
-                || !impact.affected_shared_vias.is_disjoint(ids)))
+            && (impact.repair_lower_bound > 1 || !impact.affected_shared_vias.is_disjoint(ids)))
     {
-        return false;
+        return reject(run, "non_leaf_blocked");
     }
     if victim.is_none() && impact.repair_lower_bound == 0 && plan.ports.len() == 1 {
         // A dangling entrance has no interior connection to repair.
-        return false;
+        return reject(run, "no_connectivity_gain");
     }
     let mut tx = base.begin();
-    if repair(run, &mut tx, before, &plan, net, window, victim, deadline).is_none() {
+    if let Err(reason) = repair(run, &mut tx, before, &plan, net, window, victim, deadline) {
         tx.rollback();
-        return false;
+        return reject(run, reason);
     }
     // commit runs full validation against the untouched baseline.
     if !tx.commit_before(deadline) {
-        return false;
+        return reject(run, "transaction_rejected");
     }
     publish(run, base);
     true
@@ -559,6 +571,10 @@ pub(crate) fn repair_blocked_endpoints(
             }
         }
         if ranked.is_empty() {
+            *run.telemetry
+                .rollbacks
+                .entry("no_blocker_candidate")
+                .or_default() += 1;
             continue;
         }
         ranked.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)).then(a.3.cmp(&b.3)));
@@ -668,6 +684,7 @@ mod tests {
             prices: vec![],
             escapes: Default::default(),
             metrics: Default::default(),
+            telemetry: Default::default(),
             ids: Default::default(),
             failures: vec![
                 json!({"net":"bus","top_blockers":[{"object_id":"old","net":"branch"}]}),
@@ -810,6 +827,7 @@ mod tests {
             Some((&pads[2], &[&pads[2], &pads[3]])),
             end
         ));
+        assert_eq!(run.telemetry.rollbacks["rebridge_failed"], 1);
         assert!(json!(run.metrics)["expanded_nodes"].as_u64().unwrap() > 0);
         assert_eq!(old, obs_snapshot(&base.view()));
         assert_eq!(run.tracks, arr(&req["board"]["tracks"]));

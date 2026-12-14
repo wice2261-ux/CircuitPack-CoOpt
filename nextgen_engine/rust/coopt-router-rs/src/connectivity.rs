@@ -37,9 +37,10 @@ pub(crate) fn disconnected<'a>(
     let mut changed = false;
     let pairs = arr(&run.req["contract"]["diff_pairs"]);
     let paired = |net: &str| {
-        pairs
-            .iter()
-            .any(|p| p["positive_net"] == net || p["negative_net"] == net)
+        pairs.iter().any(|p| {
+            p["intent_status"] != "ambiguous"
+                && (p["positive_net"] == net || p["negative_net"] == net)
+        })
     };
     for (&n, pads) in nets {
         if pads.len() < 2 {
@@ -91,7 +92,14 @@ pub(crate) fn disconnected<'a>(
             .filter(|(n, _)| paired(n))
             .flat_map(|(_, pads)| pads.iter().copied().cloned())
             .collect();
-        let (tracks, vias) = crate::diff_pair::route(
+        let started = Instant::now();
+        let crate::diff_pair::RouteOutput {
+            tracks,
+            vias,
+            dp_failures,
+            dp_diagnostics,
+            ..
+        } = crate::diff_pair::route(
             run.req,
             &run.world,
             &lands,
@@ -100,6 +108,9 @@ pub(crate) fn disconnected<'a>(
             run.deadline
                 .min(Instant::now() + Duration::from_millis(400)),
         );
+        run.telemetry.dp_elapsed_ms += started.elapsed().as_secs_f64() * 1000.;
+        run.telemetry.dp_diagnostics.extend(dp_diagnostics);
+        run.failures.extend(dp_failures);
         changed |= !tracks.is_empty() || !vias.is_empty();
         for track in tracks {
             run.add(track, false);

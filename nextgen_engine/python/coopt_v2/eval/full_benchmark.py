@@ -1,5 +1,6 @@
 """Full-board placement, routing and independent serialized-board acceptance checks."""
 
+import hashlib
 import json
 from math import isfinite
 from pathlib import Path
@@ -142,8 +143,11 @@ def _run(project, placer, router, mode, rounds, time_budget_s, out_dir, validate
     # The standalone adapter derives this display label from the file name.
     audit.project_name = output.stem
 
+    contract_data = contract.model_dump(mode="json")
+    contract_bytes = json.dumps(contract_data, sort_keys=True, separators=(",", ":")).encode()
     report = dict(
         project=board.project_name, components=len(board.components), nets=len(board.nets), contract_mode=contract_mode,
+        effective_rule_digest=rules.effective_rule_digest, contract_digest=hashlib.sha256(contract_bytes).hexdigest(),
         layers=board.copper_layer_count, mode=mode, rounds=rounds, time_budget_s=time_budget_s,
         placer=placer, router=routing_engine.describe().engine_name, elapsed_ms=elapsed,
         defect_diff=changes.model_dump(mode="json"),
@@ -152,7 +156,7 @@ def _run(project, placer, router, mode, rounds, time_budget_s, out_dir, validate
         tier0=score[0], tier1=score[1], score=score, pin_net_invariant=audit.pin_net_invariant,
         connected_endpoints=audit.connected_endpoints, total_endpoints=audit.total_endpoints,
         net_routed_ratio=audit.net_routed_ratio, track_length_mm=audit.total_track_length_mm, vias=audit.via_count,
-        written_pcb=str(output), audit=audit.model_dump(mode="json"), contract=contract.model_dump(mode="json"),
+        written_pcb=str(output), audit=audit.model_dump(mode="json"), contract=contract_data,
         rigid_edge_unlocks=sorted(winner.rigid_edge_unlocks), counterfactual_trials=winner.trials,
         routing_metrics=winner.routing.result.metrics, feedback=winner.routing.feedback.model_dump(mode="json"),
         warnings=seed_warnings + winner.placement.warnings,

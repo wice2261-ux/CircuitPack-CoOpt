@@ -7,6 +7,7 @@ from math import hypot
 from time import monotonic
 from typing import TYPE_CHECKING, NamedTuple
 
+from ..protocol.rules import routable_layers
 from .._geometry import pad_center_world, pose_digest
 from .._timing import accumulate, measure
 from ..eval import AuditReportV2, audit_board_v2
@@ -251,10 +252,10 @@ def eligible_edge_passives(board, contract, witness, consecutive):
 def _route_request(board, contract, placement, target_nets, target_endpoints, *,
                    previous=None, window=None, branch=False, iteration=0, time_budget_s=None):
     hints = assign_layer_hints(board, placement, contract, target_nets, target_endpoints=target_endpoints)
-    layers = [layer for layer in board.active_copper_layers if layer not in board.plane_layer_nets]
-    if branch and len(layers) > 1:
-        hints = {net: layers[(layers.index(layer) + 1) % len(layers)] if layer in layers else layers[0]
-                 for net, layer in hints.items()}
+    if branch:
+        for net, layer in hints.items():
+            layers = routable_layers(board, contract, net)
+            hints[net] = layers[(layers.index(layer) + 1) % len(layers)]
     graph = build_channel_graph(board, placement, contract, target_nets, hints,
                                 target_endpoints=target_endpoints, window=window)
     pricing = price_channel_congestion(graph, eta=2.0 if branch else 1.0)
@@ -320,6 +321,7 @@ def route_and_audit(router, board, contract, placement, target_nets=None, target
 
 
 def _refresh_feedback(output, audit):
+    """Refresh audit-derived fields in place, retaining all router search evidence."""
     feedback = output.feedback
     feedback.connected_endpoints = audit.connected_endpoints
     feedback.total_endpoints = audit.total_endpoints

@@ -14,7 +14,10 @@ const EPS: f64 = 1e-8;
 const BORE_PAD_MARGIN: f64 = 1e-3;
 
 pub(crate) fn prohibits(flags: &[Value], kind: &str) -> bool {
-    flags.is_empty() || flags.iter().any(|flag| label(flag).eq_ignore_ascii_case(kind))
+    flags.is_empty()
+        || flags
+            .iter()
+            .any(|flag| label(flag).eq_ignore_ascii_case(kind))
 }
 
 use crate::geometry::{segment_distance, DrillShape};
@@ -234,7 +237,7 @@ impl Layer {
         a: Pt,
         b: Pt,
         r: f64,
-        op: fn(&LayerOperationPolicy) -> Permission,
+        op: impl Fn(&LayerOperationPolicy) -> Permission,
     ) -> Permission {
         let sweep = Bounds::around(a, b, r);
         if self.policies.is_empty() {
@@ -357,6 +360,8 @@ pub struct World {
     outlines: Vec<Polygon>,
     cutouts: Vec<Polygon>,
     classes: HashMap<String, f64>,
+    // Written only after validating entire narrow components in a physical view.
+    pub(crate) certified_necks: HashMap<String, f64>,
     selectors: HashMap<String, usize>,
     drills: DrillIndex,
     rules: ResolvedRule,
@@ -407,6 +412,7 @@ impl World {
             outlines: vec![],
             cutouts: vec![],
             classes,
+            certified_necks: HashMap::new(),
             selectors: HashMap::new(),
             drills: DrillIndex::default(),
             rules,
@@ -604,7 +610,12 @@ impl World {
         zone: Option<usize>,
         smd: Option<Smd>,
     ) {
-        let clearance = self.clearance(net);
+        let clearance = self
+            .certified_necks
+            .get(object_id)
+            .copied()
+            .filter(|_| routed)
+            .unwrap_or_else(|| self.clearance(net));
         let margin = clearance.max(smd.and_then(|pad| pad.expansion).unwrap_or_default());
         let bounds = match &shape {
             Shape::Segment(a, b) => Bounds::around(*a, *b, radius + margin),
@@ -717,8 +728,9 @@ impl World {
             .layers
             .iter()
             .find(|(l, _)| *l == id)
-            .map(|(_, layer)| layer.permission(net, a, b, width * 0.5, |op| op.track))
-        {
+            .map(|(_, layer)| {
+                layer.permission(net, a, b, width * 0.5, |op| op.track_cost(net.selector))
+            }) {
             Some(Permission::Avoid(mult)) => mult,
             _ => 1.,
         }
@@ -730,6 +742,17 @@ impl World {
     }
     pub fn validate_track(&self, net: Net, l: i64, a: Pt, b: Pt, width: f64) -> bool {
         self.validate_track_ex(net, l, a, b, width, true)
+    }
+    pub(crate) fn validate_track_with_clearance(
+        &self,
+        net: Net,
+        l: i64,
+        a: Pt,
+        b: Pt,
+        width: f64,
+        clearance: f64,
+    ) -> bool {
+        self.validate_track(Net { clearance, ..net }, l, a, b, width)
     }
     pub fn validate_track_global(&self, net: Net, l: i64, a: Pt, b: Pt, width: f64) -> bool {
         self.validate_track_ex(net, l, a, b, width, false)
@@ -839,6 +862,19 @@ mod tests {
     use super::*;
     use crate::geometry::pads;
     use serde_json::json;
+
+    #[test]
+    fn preferred_nets_only_change_cost() {
+        for (gate, expected) in [("allow", 1.15), ("prefer_avoid", 3.0)] {
+            let w = World::new(&json!({"board":{"active_copper_layers":[9]},
+                "contract":{"layer_policies":[{"layer_id":9,"route_track":gate,
+                "preferred_nets":["favored"],"overflow_cost_multiplier":3.}]}}));
+            for (n, cost) in [("favored", 1.), ("other", expected)] {
+                assert!(w.track(n, 9, (1., 1.), (2., 1.), 0.2));
+                assert_eq!(w.cost(w.bind(n), 9, (1., 1.), (2., 1.), 0.2), cost);
+            }
+        }
+    }
 
     #[test]
     fn arc_and_filled_zones() {

@@ -3,7 +3,7 @@
 from enum import IntEnum
 from typing import Any, Literal
 
-from pydantic import Field
+from pydantic import Field, model_validator
 
 from .consistency import LengthMetricKind
 from .rules import LayerOperationPolicyV2, ManufacturingProfileV2, RunPolicyV2
@@ -48,6 +48,7 @@ class ModuleGroupV2(ProtocolModel):
 
 
 class DiffPairV2Constraint(ProtocolModel):
+    intent_status: Literal["resolved", "ambiguous"] = "resolved"
     name: str
     positive_net: str
     negative_net: str
@@ -124,6 +125,21 @@ def policy_fixed_ids(contract, refs, policies):
     return fixed | rigid
 
 
+class NeckDownPolicyV2(ProtocolModel):
+    min_width_mm: float = Field(gt=0)
+    max_length_mm: float = Field(gt=0)
+    min_clearance_mm: float | None = Field(default=None, ge=0)
+    scope: Literal["pad_entry"] = "pad_entry"
+    provenance: str = ""
+
+
+class WidthProfileV2(ProtocolModel):
+    nominal_width_mm: float = Field(gt=0)
+    neck_down: NeckDownPolicyV2 | None = None
+    enforcement: Literal["strict", "advisory"] = "strict"
+    provenance: str = ""
+
+
 class NetClassV2(ProtocolModel):
     name: str
     nets: list[str]
@@ -132,6 +148,22 @@ class NetClassV2(ProtocolModel):
     via_drill_mm: float = Field(default=0.3, gt=0)
     via_diameter_mm: float = Field(default=0.6, gt=0)
     independent_branches: bool = False
+    width_profile: WidthProfileV2 | None = None
+    provenance: str = ""
+
+    @model_validator(mode="after")
+    def validate_width_profile(self):
+        profile = self.width_profile
+        if profile is None:
+            return self
+        if profile.nominal_width_mm > self.width_mm:
+            raise ValueError("nominal_width_mm exceeds net class width_mm")
+        neck = profile.neck_down
+        if neck and neck.min_width_mm > profile.nominal_width_mm:
+            raise ValueError("min_width_mm exceeds nominal_width_mm")
+        if neck and neck.min_clearance_mm is not None and neck.min_clearance_mm > self.clearance_mm:
+            raise ValueError("min_clearance_mm exceeds net class clearance_mm")
+        return self
 
 
 class ZoneHint(ProtocolModel):

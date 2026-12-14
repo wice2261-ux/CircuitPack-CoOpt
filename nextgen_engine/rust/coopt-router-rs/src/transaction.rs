@@ -488,6 +488,20 @@ impl<'a> WorldView<'a> {
             .static_rules
             .get_or_init(|| World::with_fills(self.request(), false))
     }
+    fn certify_necks(&self, w: &mut World) {
+        for class in arr(&self.request()["contract"]["net_classes"]) {
+            if !class["width_profile"]["neck_down"].is_object() {
+                continue;
+            }
+            for net in arr(&class["nets"]).iter().map(s) {
+                let rule = crate::protocol::rule(self.request(), net);
+                let gap = rule.neck_clearance.unwrap_or_else(|| w.clearance(net));
+                for id in ElectricalConnectivityView::on_net(self, net).certified_necks(net, rule) {
+                    w.certified_necks.insert(id, gap);
+                }
+            }
+        }
+    }
     pub fn routing_world(&self) -> World {
         // Derived fills are invalidated together on any routing edit.
         let mut world = if self.base.derived.keys().any(|&id| self.visible(id)) {
@@ -495,6 +509,7 @@ impl<'a> WorldView<'a> {
         } else {
             self.static_rules().clone()
         };
+        self.certify_necks(&mut world);
         for object in self.visible_objects() {
             object.insert(&mut world);
         }
@@ -505,6 +520,7 @@ impl<'a> WorldView<'a> {
     // even where the proposed through drill omits an inner annulus.
     fn validation_world(&self, candidates: &[PhysicalObject]) -> World {
         let mut w = self.static_rules().clone();
+        self.certify_necks(&mut w);
         let radius = w.clearance_bound();
         // The prefix validator inserts staged objects in sequence below.
         let mut seen: HashSet<_> = candidates.iter().map(|o| o.id).collect();
@@ -992,9 +1008,23 @@ impl<'a> Transaction<'_, 'a> {
                 w.set_window(None);
             }
             let ok = match o.kind {
-                ObjectKind::Track => track_points(v)
-                    .windows(2)
-                    .all(|p| w.validate_track(net, o.layers[0], p[0], p[1], f(&v["width_mm"]))),
+                ObjectKind::Track => {
+                    let gap = w
+                        .certified_necks
+                        .get(s(&v["id"]))
+                        .copied()
+                        .unwrap_or_else(|| w.clearance(s(&v["net"])));
+                    track_points(v).windows(2).all(|p| {
+                        w.validate_track_with_clearance(
+                            net,
+                            o.layers[0],
+                            p[0],
+                            p[1],
+                            f(&v["width_mm"]),
+                            gap,
+                        )
+                    })
+                }
                 ObjectKind::Via => {
                     w.validate_via(net, xy(v), f(&v["diameter_mm"]), f(&v["drill_mm"]))
                 }
@@ -1011,7 +1041,11 @@ impl<'a> Transaction<'_, 'a> {
                 view.visible(o.id)
                     && o.kind == ObjectKind::Track
                     && arr(&class["nets"]).contains(&o.data["net"])
-                    && f(&o.data["width_mm"]) + 1e-9 < f(&class["width_mm"])
+                    && f(&o.data["width_mm"]) + 1e-7
+                        < class["width_profile"]["nominal_width_mm"]
+                            .as_f64()
+                            .unwrap_or_else(|| f(&class["width_mm"]))
+                    && !w.certified_necks.contains_key(s(&o.data["id"]))
             }) {
                 return Err(Rejection::Constraint(format!(
                     "net_class:{}",

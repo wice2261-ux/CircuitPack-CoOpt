@@ -21,7 +21,7 @@ from tempfile import TemporaryDirectory
 from typing import Literal
 from time import monotonic, perf_counter
 
-from .rules import ResolvedRuleSet, resolve_effective_rules
+from .rules import ResolvedRuleSet, dedicated_plane_layers, resolve_effective_rules
 
 from pydantic import Field, ValidationError, field_validator
 
@@ -171,7 +171,7 @@ def assert_capabilities_compatible(capabilities: EngineCapabilities, board: Boar
             group.mode == "rigid" and group.allow_rotation for group in contract.module_groups
         ),
         "supports_coupled_diff_pair": routing and bool(contract.diff_pairs),
-        "supports_4layer_plane_fanout": routing and board.copper_layer_count >= 4 and bool(board.plane_layer_nets),
+        "supports_4layer_plane_fanout": routing and board.copper_layer_count >= 4 and bool(dedicated_plane_layers(board, contract)),
     }
     missing = [flag for flag, needed in required.items() if needed and not getattr(capabilities, flag)]
     if routing:

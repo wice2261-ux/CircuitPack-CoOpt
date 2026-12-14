@@ -835,10 +835,303 @@ pub(crate) fn allocate(run: &mut Session, pads: &[&Pad], plane: Option<i64>) -> 
     stats
 }
 
+/// Keep prospective neck copper out of both the routing index and the
+/// electrical partition until its complete branch passes validation.
+#[derive(Clone, Copy)]
+struct Entry {
+    landing: Vertex,
+    transition: Vertex,
+}
+
+fn transitions(run: &Session, p: &Pad, r: Rule, width: f64, gap: f64) -> Vec<Entry> {
+    let mut entries = Vec::new();
+    let w = &run.world;
+    let n = w.bind(&p.net);
+    let radius = r.neck_max_len - 0.02;
+    if radius <= 0. {
+        return entries;
+    }
+    let steps = ((radius / 0.025).ceil() as usize).clamp(1, 128);
+    let narrow = Rule { width, ..r };
+    let full = crate::terminal(p, w, r);
+    for q in crate::contact::contacts_with_clearance(p, w, narrow, gap) {
+        if Instant::now() >= run.deadline {
+            break;
+        }
+        for &layer in &p.layers {
+            for ray in 0..8 {
+                let (dy, dx) = (ray as f64 * std::f64::consts::FRAC_PI_4).sin_cos();
+                for i in 1..=steps {
+                    let len = radius * i as f64 / steps as f64;
+                    let t = crate::overlay::rounded((q.0 + dx * len, q.1 + dy * len));
+                    if !w.validate_track_with_clearance(n, layer, q, t, width, gap) {
+                        break;
+                    }
+                    if distance(q, t) > 1e-7 && w.validate_track(n, layer, t, t, r.width) {
+                        // A downstream search miss alone never authorizes
+                        // narrowing a locally accessible full-width exit.
+                        if w.validate_track(n, layer, q, t, r.width)
+                            || full
+                                .iter()
+                                .any(|&(a, l)| l == layer && w.validate_track(n, l, a, t, r.width))
+                        {
+                            continue;
+                        }
+                        entries.push(Entry {
+                            landing: (q, layer),
+                            transition: (t, layer),
+                        });
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    entries.sort_by(|a, b| {
+        distance(a.landing.0, a.transition.0).total_cmp(&distance(b.landing.0, b.transition.0))
+    });
+    entries
+}
+
+fn publish_entry(
+    run: &mut Session,
+    pad: &Pad,
+    pads: &[&Pad],
+    r: Rule,
+    trunk: &[Vertex],
+    stubs: &[Entry],
+) -> bool {
+    use crate::views::ElectricalConnectivityView as View;
+    let n = &pad.net;
+    let mut base = ImmutableBase::from_routing(run.req, &run.tracks, &run.vias);
+    let before = View::on_net(&base.view(), n);
+    let mut tx = base.begin();
+    for (item, via) in run.path_objects(n, trunk, r) {
+        let kind = if via {
+            ObjectKind::Via
+        } else {
+            ObjectKind::Track
+        };
+        if tx.stage_add(kind, item).is_err() {
+            return false;
+        }
+    }
+    let mut swept = trunk.to_vec();
+    for e in stubs {
+        let ((a, layer), (b, _)) = (e.landing, e.transition);
+        if tx
+            .stage_add(
+                ObjectKind::Track,
+                json!({"net":n,"layer_id":layer,
+            "start_x_mm":a.0,"start_y_mm":a.1,"end_x_mm":b.0,"end_y_mm":b.1,
+            "width_mm":r.neck_width}),
+            )
+            .is_err()
+        {
+            return false;
+        }
+        if swept.first() == Some(&e.transition) {
+            swept.insert(0, e.landing);
+        } else {
+            if swept.is_empty() {
+                swept.push(e.transition);
+            }
+            swept.push(e.landing);
+        }
+    }
+    let after = View::on_net(&tx.view(), n);
+    if !crate::connectivity::gained_endpoint(&before, &after, pad, pads) {
+        return false;
+    }
+    let ledger = run.escapes.clone();
+    if !permit_path(run, n, &swept, r) {
+        return false;
+    }
+    let additions = tx.delta().added.clone();
+    if !tx.commit_before(run.deadline) {
+        run.escapes = ledger;
+        return false;
+    }
+    // Rebuild to pick up certified neck margins and invalidate derived fills.
+    run.world = base.view().routing_world();
+    for o in additions {
+        run.ids.insert(s(&o.data["id"]).to_string());
+        if o.kind == ObjectKind::Via {
+            run.vias.push(o.data);
+        } else {
+            run.tracks.push(o.data);
+        }
+    }
+    true
+}
+
+pub(crate) fn recover_pad_entries(run: &mut Session, n: &str, pads: &[&Pad], r: Rule) -> bool {
+    use crate::views::{pad_key, ElectricalConnectivityView as View};
+    let Some(width) = r.neck_width else {
+        return false;
+    };
+    let gap = r.neck_clearance.unwrap_or_else(|| run.world.clearance(n));
+    let layers: Vec<_> = run
+        .layers
+        .iter()
+        .copied()
+        .filter(|&l| run.world.route_layer(n, l))
+        .collect();
+    // Full-width Prim growth has already run. Retry only still-isolated pads,
+    // starting with those that had no legal full-width contact at all.
+    let mut jobs = pads.to_vec();
+    jobs.sort_by_key(|p| !crate::terminal(p, &run.world, r).is_empty());
+    for p in jobs {
+        if Instant::now() >= run.deadline {
+            break;
+        }
+        let base = ImmutableBase::from_routing(run.req, &run.tracks, &run.vias);
+        let view = View::on_net(&base.view(), n);
+        let roots = view.terminals();
+        let root = roots[&pad_key(p)];
+        let mut peers: Vec<_> = pads
+            .iter()
+            .copied()
+            .filter(|q| roots[&pad_key(q)] != root)
+            .collect();
+        if peers.is_empty() {
+            return true;
+        }
+        if peers.len() + 1 != pads.len() {
+            continue;
+        }
+        peers.sort_by(|a, b| distance(p.p, a.p).total_cmp(&distance(p.p, b.p)));
+        let mut taps = view.taps(n);
+        let mut targets = vec![];
+        for q in &peers {
+            targets.extend(crate::terminal(q, &run.world, r));
+            targets.extend(
+                taps.remove(&roots[&pad_key(q)])
+                    .into_iter()
+                    .flatten()
+                    .filter(|&(a, l)| {
+                        run.world
+                            .validate_track(run.world.bind(n), l, a, a, r.width)
+                    }),
+            );
+        }
+        let starts = transitions(run, p, r, width, gap);
+        let mut ends = vec![];
+        if targets.is_empty() {
+            ends = transitions(run, peers[0], r, width, gap);
+            targets.extend(ends.iter().map(|e| e.transition));
+        }
+        if !starts.is_empty() && !targets.is_empty() {
+            let source: Vec<_> = starts.iter().map(|e| e.transition).collect();
+            match run.search(n, r, &layers, 5).wire(&source, &targets) {
+                Ok(route) => {
+                    run.metrics.observe(route.metrics);
+                    let path = route.vertices;
+                    let mut stubs = vec![];
+                    for (options, endpoint) in [(&starts, path.first()), (&ends, path.last())] {
+                        if let Some(e) = options.iter().find(|e| Some(&e.transition) == endpoint) {
+                            stubs.push(*e);
+                        }
+                    }
+                    if stubs.len() == 1 + usize::from(!ends.is_empty())
+                        && publish_entry(run, p, pads, r, &path, &stubs)
+                    {
+                        continue;
+                    }
+                }
+                Err(err) => {
+                    run.metrics.observe(err.metrics);
+                    run.failures.push(json!(err));
+                }
+            }
+        }
+        // Within one authorized length a second land can be reached directly,
+        // even when neither land admits a nominal transition.
+        let narrow = Rule { width, ..r };
+        let from = crate::contact::contacts_with_clearance(p, &run.world, narrow, gap);
+        'direct: for q in peers {
+            if Instant::now() >= run.deadline {
+                break;
+            }
+            for b in crate::contact::contacts_with_clearance(q, &run.world, narrow, gap) {
+                for &a in &from {
+                    let d = distance(a, b);
+                    if d <= 1e-7 || d > r.neck_max_len - 0.02 {
+                        continue;
+                    }
+                    for &l in &p.layers {
+                        let entry = Entry {
+                            landing: (a, l),
+                            transition: (b, l),
+                        };
+                        if q.layers.contains(&l)
+                            && !run
+                                .world
+                                .validate_track(run.world.bind(n), l, a, b, r.width)
+                            && run.world.validate_track_with_clearance(
+                                run.world.bind(n),
+                                l,
+                                a,
+                                b,
+                                width,
+                                gap,
+                            )
+                            && publish_entry(run, p, pads, r, &[], &[entry])
+                        {
+                            break 'direct;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let base = ImmutableBase::from_routing(run.req, &run.tracks, &run.vias);
+    let roots = View::on_net(&base.view(), n).terminals();
+    pads.windows(2)
+        .all(|pair| roots[&pad_key(pair[0])] == roots[&pad_key(pair[1])])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::transaction::obs_snapshot;
+
+    #[test]
+    fn pad_entry_is_atomic_and_anchored() {
+        let mut req = json!({"board":{"active_copper_layers":[1],"components":[
+            {"id":"a","x_mm":2.,"y_mm":2.,"pads":[
+                {"pad_id":"p","net":"n","layer_id":1,"width_mm":0.2,"height_mm":0.2},
+                {"pad_id":"u","net":"guard","layer_id":1,"rel_y_mm":0.43,"width_mm":0.8,"height_mm":0.2},
+                {"pad_id":"v","net":"guard","layer_id":1,"rel_y_mm":-0.43,"width_mm":0.8,"height_mm":0.2}]},
+            {"id":"b","x_mm":6.,"y_mm":2.,"pads":[
+                {"pad_id":"p","net":"n","layer_id":1,"width_mm":0.2,"height_mm":0.2}]}]},
+            "contract":{"net_classes":[{"nets":["n"],"width_mm":0.4,"clearance_mm":0.15,
+                "width_profile":{"nominal_width_mm":0.4,"neck_down":{"min_width_mm":0.2,"max_length_mm":1.}}}]},
+            "placement":{},"target_nets":["n"]});
+        let run = |r: &Value| crate::route(serde_json::from_value(r.clone()).unwrap()).unwrap();
+        let result = run(&req);
+        assert_eq!(result["feedback"]["converged"], true, "{result}");
+        for w in [0.2, 0.4] {
+            assert!(
+                arr(&result["result"]["tracks"])
+                    .iter()
+                    .any(|t| t["width_mm"] == w),
+                "{result}"
+            );
+        }
+        let mut base = ImmutableBase::new(&req);
+        let mut tx = base.begin();
+        tx.stage_add(
+            ObjectKind::Track,
+            json!({"net":"n","width_mm":0.2,"layer_id":1,
+            "start_x_mm":4.,"start_y_mm":2.,"end_x_mm":4.5,"end_y_mm":2.}),
+        )
+        .unwrap();
+        assert!(matches!(tx.validate(), Err(Rejection::Constraint(_))));
+        req["contract"]["net_classes"][0]["width_profile"]["neck_down"]["max_length_mm"] =
+            json!(0.1);
+        assert!(arr(&run(&req)["result"]["tracks"]).is_empty());
+    }
 
     fn request() -> Value {
         json!({"board":{"components":[{"id":"U","pads":[
@@ -1085,6 +1378,7 @@ mod tests {
             prices: vec![],
             ids: Default::default(),
             metrics: Default::default(),
+            telemetry: Default::default(),
             failures: vec![],
             escapes: Default::default(),
         };

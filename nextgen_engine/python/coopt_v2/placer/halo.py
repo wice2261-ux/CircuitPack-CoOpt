@@ -1,5 +1,9 @@
 """Estimate escape space from the occupied perimeter and lane widths."""
 
+from collections import Counter
+from math import ceil
+
+from ..protocol.rules import dedicated_plane_nets
 from ..protocol import BoardIRv2, Contractv2
 
 
@@ -8,8 +12,13 @@ def compute_routing_halos_mm(board: BoardIRv2, contract: Contractv2) -> dict[str
     for pair in contract.diff_pairs:
         for net in (pair.positive_net, pair.negative_net):
             widths[net] = max(widths.get(net, 0), 2 * pair.width_mm + pair.gap_mm)
-    planes = set(board.plane_layer_nets.values()) | {"GND", "VCC", "VDD", "VSS"}
+    planes = dedicated_plane_nets(board, contract)
+    planes.update(net for spec in board.layer_stack for net in spec.pour_nets)
     planes.update(pair.power_net for pair in contract.decoupling)
+    planes.update(net.name for net in board.nets if (net.net_type or "").lower() in {"power", "ground"})
+    comp_fanout = Counter(net for c in board.components for net in {p.net for p in c.pads if p.net})
+    rail_threshold = max(5, ceil(0.5 * len(board.components)))
+    planes.update(net for net, count in comp_fanout.items() if count >= rail_threshold)
     halos = {}
     for c in board.components:
         nets = [p.net for p in c.pads if p.net and p.net not in planes]

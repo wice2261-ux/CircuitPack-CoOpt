@@ -13,6 +13,7 @@ from shapely import STRtree
 from shapely.geometry import LineString, Point, Polygon, box
 from shapely.ops import unary_union
 
+from ..protocol.rules import layer_allows_tracks, layer_cost_multiplier
 from .._geometry import courtyard_world, footprint_to_world, pose_digest
 from ..eval.auditor import _outline
 from ..eval.copper import _track_points, copper_primitives
@@ -69,6 +70,7 @@ class ChannelDemand:
     preferred_layer: int | None = None
     max_vias: int | None = None
     object_refs: tuple[str, ...] = ()
+    layer_costs: Mapping[int, float] = field(default_factory=dict, hash=False)
 
 
 @dataclass(frozen=True)
@@ -129,7 +131,12 @@ def _restrictions(board, outline, cutouts, kind, *, windowed=False):
 def _rules(board, contract, net):
     rules = [rule for rule in contract.net_classes if net in rule.nets]
     pair = next((p for p in contract.diff_pairs if net in (p.positive_net, p.negative_net)), None)
-    width = pair.width_mm if pair is not None else (rules[-1].width_mm if rules else board.default_track_width_mm)
+    width = board.default_track_width_mm
+    if rules:
+        profile = rules[-1].width_profile
+        width = profile.nominal_width_mm if profile else rules[-1].width_mm
+    if pair is not None:
+        width = pair.width_mm
     clearance = max((rule.clearance_mm for rule in rules), default=board.default_clearance_mm)
     return width, clearance
 
@@ -246,7 +253,7 @@ def _escape_leads(port, courtyard, pose, width):
             yield exit_point.x, exit_point.y
 
 
-def _portal_edges(graph, board, poses, ports, nodes, lattice, track_allowed, blocks, widths, clearances, copper):
+def _portal_edges(graph, board, contract, poses, ports, nodes, lattice, track_allowed, blocks, widths, clearances, copper):
     components, neighbors, copper_index = _pad_access(board, poses, track_allowed, graph, copper)
     x0, y0, dx, dy = lattice
     radius = max(board.default_clearance_mm, *clearances.values()) if clearances else board.default_clearance_mm
@@ -260,7 +267,7 @@ def _portal_edges(graph, board, poses, ports, nodes, lattice, track_allowed, blo
             connected = []
             leads = list(_escape_leads(port, graph.courtyards[port.comp_id], poses[port.comp_id], width))
             for layer in port.layers:
-                if layer in board.plane_layer_nets and board.plane_layer_nets[layer] != net:
+                if not layer_allows_tracks(board, contract, layer, net):
                     continue
                 a = (*port.xy, layer)
                 comp_ids, courtyard_tree = neighbors[layer]
@@ -467,7 +474,7 @@ def build_channel_graph(board: BoardIRv2, placement: PlacementPlanV2, contract: 
     widths, clearances = {}, {}
     for net in rule_nets:
         widths[net], clearances[net] = _rules(board, contract, net)
-    terminals = _portal_edges(graph, board, poses, ports, nodes, lattice, track_allowed, blocks, widths, clearances,
+    terminals = _portal_edges(graph, board, contract, poses, ports, nodes, lattice, track_allowed, blocks, widths, clearances,
                               copper)
     pair_by_net = {net: pair for pair in contract.diff_pairs for net in (pair.positive_net, pair.negative_net)
                    if pair.positive_net in ports and pair.negative_net in ports}
@@ -482,18 +489,26 @@ def build_channel_graph(board: BoardIRv2, placement: PlacementPlanV2, contract: 
         if len(members) < 2:
             continue
         allowed = tuple(layer for layer in board.active_copper_layers
-                        if layer not in board.plane_layer_nets or board.plane_layer_nets[layer] in nets)
+                        if all(layer_allows_tracks(board, contract, layer, n) for n in nets))
         clearance = max(clearances[member] for member in nets)
         band = (2 * pair.width_mm + pair.gap_mm + 2 * clearance) if pair else widths[net] + clearance
         graph.demands.append(ChannelDemand(
             nets=nets, width_mm=widths[net], clearance_mm=clearance, demand_mm=band,
             terminals=tuple(dict.fromkeys(terminals[port.key] for port in members)), allowed_layers=allowed,
+            layer_costs={l: max(layer_cost_multiplier(board, contract, l, n) for n in nets) for l in allowed},
             preferred_layer=layer_hints.get(net), max_vias=pair.max_vias if pair else None,
             object_refs=tuple(sorted({port.comp_id for port in members})),
         ))
     # A local window edge cannot prove a board-wide separator.
     if has_outline and window is None:
-        graph.proofs = _proofs(board, poses, contract, ports, widths, outline, cutouts)
+        # A cut may cross an authorized pad entry. Nominal demand remains
+        # useful for pricing but cannot prove that the separator is too narrow.
+        minima = widths.copy()
+        for rule in contract.net_classes:
+            if rule.width_profile and rule.width_profile.neck_down:
+                for net in minima.keys() & set(rule.nets):
+                    minima[net] = min(minima[net], rule.width_profile.neck_down.min_width_mm)
+        graph.proofs = _proofs(board, poses, contract, ports, minima, outline, cutouts)
     return graph
 
 
@@ -524,7 +539,8 @@ def _tree(demand, adjacency, prices, via_penalty):
                 if demand.max_vias is not None and next_vias > demand.max_vias:
                     continue
                 access_demand = edge.access_width_mm or demand.demand_mm
-                weight = edge.length_mm + via_penalty * is_via + prices.get(edge.edge_id, 0) * access_demand
+                weight = edge.length_mm * demand.layer_costs.get(neighbor[2], 1)
+                weight += via_penalty * is_via + prices.get(edge.edge_id, 0) * access_demand
                 if demand.preferred_layer is not None and neighbor[2] != demand.preferred_layer:
                     weight += .15 * edge.length_mm
                 new = neighbor, next_vias

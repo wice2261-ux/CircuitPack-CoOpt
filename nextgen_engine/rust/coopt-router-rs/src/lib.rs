@@ -70,6 +70,7 @@ struct Session<'a> {
     escapes: escape::Ledger,
     failures: Vec<Value>,
     metrics: feedback::Metrics,
+    telemetry: feedback::Telemetry,
     ids: BTreeSet<String>,
 }
 impl Session<'_> {
@@ -452,6 +453,7 @@ pub fn route(request: Request) -> Result<Value, &'static str> {
         prices: pathfinder::prices(&req),
         ids: BTreeSet::new(),
         metrics: Default::default(),
+        telemetry: Default::default(),
         failures: vec![],
         escapes: Default::default(),
     };
@@ -502,10 +504,7 @@ pub fn route(request: Request) -> Result<Value, &'static str> {
         for (key, via) in [("tracks", false), ("vias", true)] {
             for v in arr(&prev[key]) {
                 let net = s(&v["net"]);
-                if !preserved(v)
-                    && nets.contains_key(net)
-                    && !legal_in_world(&base.world, v, via)
-                {
+                if !preserved(v) && nets.contains_key(net) && !legal_in_world(&base.world, v, via) {
                     invalid_interior_nets.insert(net.to_owned());
                     if !interior(v, via, b) {
                         full_rip_nets.insert(net.to_owned());
@@ -534,10 +533,18 @@ pub fn route(request: Request) -> Result<Value, &'static str> {
             }
         }
     }
+    if base.tracks.iter().any(|t| {
+        let r = rule(&req, s(&t["net"]));
+        r.neck_width.is_some() && f(&t["width_mm"]) < r.width
+    }) {
+        base.world = transaction::ImmutableBase::from_routing(&req, &base.tracks, &base.vias)
+            .view()
+            .routing_world();
+    }
     let world_build_ms = started.elapsed().as_secs_f64() * 1000.;
     let mut connectivity_ms = 0.;
     let endpoints = &nets;
-    let paired: BTreeSet<_> = arr(&req["contract"]["diff_pairs"])
+    let mut paired: BTreeSet<_> = arr(&req["contract"]["diff_pairs"])
         .iter()
         .flat_map(|p| [s(&p["positive_net"]), s(&p["negative_net"])])
         .collect();
@@ -546,20 +553,48 @@ pub fn route(request: Request) -> Result<Value, &'static str> {
     }
     length_budget::route(&mut base, &pads, &paired);
     let has_other_nets = nets.keys().any(|n| !paired.contains(n));
-    let dp_rem = deadline.saturating_duration_since(Instant::now());
-    let dp_cap = if has_other_nets {
+    let dp_start = Instant::now();
+    let dp_rem = deadline.saturating_duration_since(dp_start);
+    let dp_cap = if paired.is_empty() {
+        Duration::ZERO
+    } else if !has_other_nets {
+        dp_rem
+    } else if dp_rem <= Duration::from_secs(5) {
         (dp_rem / 2).min(Duration::from_millis(1200))
     } else {
-        dp_rem.min(Duration::from_millis(1200))
+        // Smoothly increase the mixed-workload cap from 1.2s to 3s.
+        (Duration::from_millis(1200) + (dp_rem - Duration::from_secs(5)) / 3)
+            .min(Duration::from_secs(3))
     };
-    let (tracks, vias) = diff_pair::route(
+    let diff_pair::RouteOutput {
+        tracks,
+        vias,
+        dp_failures,
+        dp_diagnostics,
+        skipped_ambiguous_pairs,
+    } = diff_pair::route(
         &req,
         &base.world,
         &pads,
         &base.tracks,
         &base.vias,
-        Instant::now() + dp_cap,
+        dp_start + dp_cap,
     );
+    base.telemetry.dp_elapsed_ms = dp_start.elapsed().as_secs_f64() * 1000.;
+    base.telemetry.dp_diagnostics = dp_diagnostics;
+    base.failures.extend(dp_failures);
+    // Explicitly untyped interior stages cannot be coupled. Preserve the
+    // contract for topology scoring while permitting ordinary connectivity.
+    for names in skipped_ambiguous_pairs {
+        for n in names {
+            if !arr(&req["contract"]["diff_pairs"]).iter().any(|p| {
+                p["intent_status"] != "ambiguous"
+                    && (p["positive_net"] == n || p["negative_net"] == n)
+            }) {
+                paired.remove(n.as_str());
+            }
+        }
+    }
     for t in tracks {
         base.add(t, false)
     }
@@ -583,6 +618,7 @@ pub fn route(request: Request) -> Result<Value, &'static str> {
             layers: base.layers.clone(),
             prices: base.prices.clone(),
             metrics: Default::default(),
+            telemetry: Default::default(),
             failures: base.failures.clone(),
             escapes: base.escapes.clone(),
             ..base
@@ -644,7 +680,16 @@ pub fn route(request: Request) -> Result<Value, &'static str> {
                 escape::release(&mut run, n);
                 continue;
             }
-            let failed = run.branch(n, &nets[n]);
+            let prior_failures = run.failures.len();
+            let mut failed = run.branch(n, &nets[n]);
+            let r = rule(run.req, n);
+            if r.neck_width.is_some()
+                && (!failed.is_empty() || run.failures.len() > prior_failures)
+                && escape::recover_pad_entries(&mut run, n, &nets[n], r)
+            {
+                failed.clear();
+                run.failures.truncate(prior_failures);
+            }
             escape::release(&mut run, n);
             if !failed.is_empty() {
                 for &((x, y), layer) in &failed {
@@ -688,6 +733,7 @@ pub fn route(request: Request) -> Result<Value, &'static str> {
     }
     let (mut run, mut errors) = best.unwrap();
     run.metrics = totals;
+    run.telemetry = base.telemetry;
     let mut failed_constraints = score.3;
     if !errors.is_empty()
         && !preserve_all
@@ -717,7 +763,9 @@ pub fn route(request: Request) -> Result<Value, &'static str> {
     }
     if !arr(&req["resolved_rules"]["unverified_rules"]).is_empty() {
         for &net in errors.keys() {
-            run.failure(net, FailureCode::UnknownRule);
+            if !run.failures.iter().any(|f| f["net"] == net) {
+                run.failure(net, FailureCode::UnknownRule);
+            }
         }
     }
     let routing_search_ms =
@@ -732,6 +780,7 @@ pub fn route(request: Request) -> Result<Value, &'static str> {
         endpoints,
         &run.failures,
         run.metrics,
+        &run.telemetry,
     );
     feedback::detours(&mut feedback, &run, &all);
     let converged = errors.is_empty() && failed_constraints == 0;
@@ -745,6 +794,6 @@ pub fn route(request: Request) -> Result<Value, &'static str> {
         SolveStatus::SearchExhausted
     });
     Ok(
-        json!({"result":{"engine_name":"coopt-router-rs","tracks":run.tracks,"vias":run.vias,"metrics":{"rust_parse_ms":0.,"world_build_ms":world_build_ms,"routing_search_ms":routing_search_ms,"connectivity_ms":connectivity_ms,"elapsed_ms":started.elapsed().as_secs_f64()*1000.,"ripup_passes":passes-1,"grid_pitch_mm":run.pitch,"routed_nets":nets.len()-errors.len()}},"feedback":feedback}),
+        json!({"result":{"engine_name":"coopt-router-rs","tracks":run.tracks,"vias":run.vias,"metrics":{"dp_budget_ms":dp_cap.as_secs_f64()*1000.,"dp_elapsed_ms":run.telemetry.dp_elapsed_ms,"rust_parse_ms":0.,"world_build_ms":world_build_ms,"routing_search_ms":routing_search_ms,"connectivity_ms":connectivity_ms,"elapsed_ms":started.elapsed().as_secs_f64()*1000.,"ripup_passes":passes-1,"grid_pitch_mm":run.pitch,"routed_nets":nets.len()-errors.len()}},"feedback":feedback}),
     )
 }

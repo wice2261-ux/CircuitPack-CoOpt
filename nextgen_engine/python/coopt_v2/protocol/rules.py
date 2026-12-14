@@ -65,6 +65,54 @@ class LayerOperationPolicyV2(ProtocolModel):
     provenance: str = ""
 
 
+def effective_layer_policy(board, contract, layer: int, net: str) -> LayerOperationPolicyV2 | None:
+    """Resolve whole-layer defaults. Regional exceptions require the actual copper footprint."""
+    policies = (*board.layer_operation_policies, *contract.layer_policies)
+    for policy in reversed(policies):
+        if (policy.layer_id == layer and policy.region_bbox is None
+                and (not policy.net_filter or net in policy.net_filter)):
+            return policy
+    if not policies and layer in board.plane_layer_nets:
+        plane = board.plane_layer_nets[layer]
+        return LayerOperationPolicyV2(layer_id=layer, preferred_nets=[plane],
+                                      route_track="allow" if net == plane else "forbid")
+    return None
+
+
+def layer_allows_tracks(board, contract, layer: int, net: str) -> bool:
+    policy = effective_layer_policy(board, contract, layer, net)
+    return policy is None or policy.route_track in ("allow", "prefer_avoid")
+
+
+def routable_layers(board, contract, net: str) -> tuple[int, ...]:
+    return tuple(layer for layer in board.active_copper_layers if layer_allows_tracks(board, contract, layer, net))
+
+
+def preferred_nets(board, contract, layer: int, net: str = "") -> frozenset[str]:
+    policy = effective_layer_policy(board, contract, layer, net)
+    return frozenset(policy.preferred_nets) if policy else frozenset()
+
+
+def layer_cost_multiplier(board, contract, layer: int, net: str) -> float:
+    policy = effective_layer_policy(board, contract, layer, net)
+    if not policy or net in policy.preferred_nets:
+        return 1.0
+    if policy.route_track == "prefer_avoid":
+        return policy.overflow_cost_multiplier
+    return 1.15 if policy.preferred_nets else 1.0
+
+
+def dedicated_plane_layers(board, contract) -> dict[int, frozenset[str]]:
+    if not board.layer_operation_policies and not contract.layer_policies:
+        return {layer: frozenset([net]) for layer, net in board.plane_layer_nets.items()}
+    return {spec.layer_id: frozenset(spec.pour_nets) for spec in board.layer_stack
+            if spec.pour_nets and not layer_allows_tracks(board, contract, spec.layer_id, "")}
+
+
+def dedicated_plane_nets(board, contract) -> set[str]:
+    return set().union(*dedicated_plane_layers(board, contract).values())
+
+
 class SourceSnapshotV2(ProtocolModel):
     source_layer_track_counts: dict[int, int] = {}
     source_layer_non_pour_nets: dict[int, list[str]] = {}

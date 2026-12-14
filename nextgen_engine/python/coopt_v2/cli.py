@@ -8,13 +8,15 @@ from pathlib import Path
 from .adapters import load_board_v2, resolve_contract_v2
 from .eval import audit_board_v2
 from .protocol import SubprocessEngineError
+from .protocol.rules import dedicated_plane_layers
 
 
 def _inspect(board, contract, ambiguities):
     print(f"{board.project_name} | copper layers {', '.join(map(str, board.active_copper_layers))}")
     print(f"{len(board.components)} components, {len(board.tracks)} tracks, {len(board.vias)} vias")
-    if board.plane_layer_nets:
-        print("Plane nets " + ", ".join(f"L{layer}={net}" for layer, net in sorted(board.plane_layer_nets.items())))
+    planes = dedicated_plane_layers(board, contract)
+    if planes:
+        print("Plane nets " + ", ".join(f"L{layer}={net}" for layer, nets in sorted(planes.items()) for net in sorted(nets)))
     for region in board.geometry_regions:
         precision = "exact" if region.exact else f"curve tolerance {region.approximation_tol_mm:g} mm"
         layers = ",".join(map(str, region.layer_ids)) or "all"

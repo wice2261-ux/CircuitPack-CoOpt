@@ -9,6 +9,7 @@ from time import monotonic
 from shapely.geometry import Point, box
 from shapely.ops import unary_union
 
+from ..protocol.rules import dedicated_plane_layers, dedicated_plane_nets
 from ..adapters import resolve_contract_v2
 from ..waivers import effective_contract
 from ..eval import audit_board_v2
@@ -188,7 +189,7 @@ class _RouteSession:
     def refinable_nets(self):
         pair_nets = {net for pair in self.contract.diff_pairs for net in (pair.positive_net, pair.negative_net)}
         power = {pair.power_net for pair in self.contract.decoupling}
-        planes = set(self.board.plane_layer_nets.values())
+        planes = dedicated_plane_nets(self.board, self.contract)
         return {net for net in self.active_nets - pair_nets - power - planes
                 if sum(key[-1] == net for key in self.endpoint_refs) >= 2}
 
@@ -274,7 +275,7 @@ class _RouteSession:
                 break
             if net in self.pair_nets:
                 continue
-            if net in self.board.plane_layer_nets.values():
+            if net in dedicated_plane_nets(self.board, self.contract):
                 self._fanout(net)
             self._branch(net)
 
@@ -355,7 +356,8 @@ class _RouteSession:
                                           ["reroute_branch"]))
 
     def _fanout(self, net):
-        plane_layers = [layer for layer, value in self.board.plane_layer_nets.items() if net == value]
+        plane_layers = [layer for layer, value in dedicated_plane_layers(self.board, self.contract).items()
+                        if net in value]
         plane_parts = []
         for layer in plane_layers:
             plane = unary_union([item.geometry for item in self.index.items[layer]

@@ -13,6 +13,7 @@ from shapely.ops import unary_union
 
 from .._geometry import courtyard_world, footprint_to_world
 from ..eval.auditor import audit_board_v2
+from ..planner.topology import evaluate_port_inversions
 from ..waivers import bottom_exemptions, effective_contract
 from ..planner.placement import (
     PlacementScorer, component_refs, cut_boxes, elastic_members, fixed_components, pose_map,
@@ -169,9 +170,10 @@ def _constrain_geometry(model, bounds, layers, obstacles, limit, frozen):
             model.add_no_overlap_2d(*zip(*items, *group))
 
 
-def _refine_electrical(model, request, original, layers, xy, rotations):
-    """Try a tighter neighbourhood, retaining the global incumbent on failure."""
+def _refine_electrical(model, request, original, layers, xy, rotations, *, soft=False):
+    """Return electrical penalties. Standalone feasibility probes require zero penalty."""
     components = {c.id: c for c in request.board.components}
+    penalties = []
 
     def point(e, offsets_only=False):
         i = e.comp_id
@@ -191,6 +193,8 @@ def _refine_electrical(model, request, original, layers, xy, rotations):
             dx, dy = (v-u for u,v in zip(xy[src.comp_id], xy[dst.comp_id]))
             positive = model.new_bool_var("port_order")
             coincident = model.new_bool_var("coincident")
+            misaligned = model.new_bool_var("misaligned_ports")
+            penalties.append(100 * S * misaligned)
             model.add(dx == 0).only_enforce_if(coincident)
             model.add(dy == 0).only_enforce_if(coincident)
             for stage, direction in ((src, "out"), (dst, "in")):
@@ -205,8 +209,9 @@ def _refine_electrical(model, request, original, layers, xy, rotations):
                     if (a, b) == (c, d):
                         continue
                     projection = dx*(d-b)-dy*(c-a)
-                    model.add(projection >= 1).only_enforce_if([bit, positive, coincident.Not()])
-                    model.add(projection <= -1).only_enforce_if([bit, positive.Not(), coincident.Not()])
+                    active = [bit, coincident.Not(), misaligned.Not()]
+                    model.add(projection >= 1).only_enforce_if([*active, positive])
+                    model.add(projection <= -1).only_enforce_if([*active, positive.Not()])
 
     for pair in request.contract.decoupling:
         if not pair.cap_endpoint or not pair.target_endpoint:
@@ -216,10 +221,17 @@ def _refine_electrical(model, request, original, layers, xy, rotations):
             # Inscribed octagon gives a conservative Euclidean proximity target.
             dx, dy = (u-v for u,v in zip(a,b))
             radius = floor(pair.max_dist_mm*S)-2
+            excess = model.new_int_var(0, 10**9, "proximity_excess")
+            missed = model.new_bool_var("proximity_missed")
+            model.add(excess == 0).only_enforce_if(missed.Not())
+            penalties.extend((10 * S * missed, excess))
             for x in (-dx, dx):
                 for y in (-dy, dy):
-                    model.add(1000*x + 415*y <= 1000*radius)
-                    model.add(415*x + 1000*y <= 1000*radius)
+                    model.add(1000*x + 415*y <= 1000*(radius + excess))
+                    model.add(415*x + 1000*y <= 1000*(radius + excess))
+    if not soft:
+        model.add(sum(penalties) == 0)
+    return penalties
 
 
 class NoLegalPlacement(ValueError):
@@ -426,20 +438,22 @@ class CPSATPlacementEngineV2(PlacementEngineV2):
 
         elapsed = solver.wall_time
         candidates = [extract(True)] if solved else []
+        refined = None
         # Reserve a short second search for the electrically critical neighbourhood.
-        # Fix only unrelated blocks and retain the incumbent objective as an upper bound.
-        if solved and len(blocks) >= 20 and not request.local_window and not request.target_nets:
+        # Fix unrelated blocks and bound base-cost degradation.
+        if solved and not request.local_window and not request.target_nets:
             critical = {e.comp_id for p in contract.decoupling for e in (p.cap_endpoint, p.target_endpoint)
-                        if e and any(b.anchor == e.comp_id and len(b.offsets) == 1 for b in blocks)}
+                        if e}
             critical.update(s.comp_id for p in contract.diff_pairs for s in p.stages)
             remaining = params.max_time_in_seconds - elapsed
-            if critical and remaining > .2:
+            if critical and remaining > .1:
                 if not fresh:
                     # Leave room to turn an interposed stage by including adjacent components.
                     points = [(base[s.comp_id].x_mm, base[s.comp_id].y_mm)
                               for pair in contract.diff_pairs for s in pair.stages[1:-1]]
                     critical.update(i for i,p in base.items() if any(
                         abs(p.x_mm-x) <= 5 and abs(p.y_mm-y) <= 5 for x,y in points))
+                critical.update(b.anchor for b in blocks if critical.intersection(b.offsets))
                 model.clear_hints()
                 for anchor, variables in decisions.items():
                     for var in variables:
@@ -447,29 +461,64 @@ class CPSATPlacementEngineV2(PlacementEngineV2):
                             model.add(var == solver.value(var))
                         else:
                             model.add_hint(var, solver.value(var))
-                _refine_electrical(model, request, original, layers, xy, rotations)
-                model.add(sum(costs) < round(solver.objective_value))
+                penalties = _refine_electrical(model, request, original, layers, xy, rotations, soft=True)
+                incumbent_obj = round(solver.objective_value)
+                delta = max(500, round(.02 * abs(incumbent_obj)))
+                model.add(sum(costs) <= incumbent_obj + delta)
+                # Keep even the unconstrained slack domains inside CP-SAT's
+                # integer objective range when many capacitors share a rail.
+                weight = min(abs(incumbent_obj) + delta + 1, 10**6)
+                model.minimize(sum(costs) + weight * sum(penalties))
                 params.max_time_in_seconds = remaining
                 params.max_deterministic_time = .12
-                if solver.solve(model) in (cp.FEASIBLE, cp.OPTIMAL):
-                    candidates.insert(0, extract(True))
+                refined_status = solver.solve(model)
+                if refined_status == cp.MODEL_INVALID:
+                    raise ValueError(model.validate())
+                if refined_status in (cp.FEASIBLE, cp.OPTIMAL):
+                    refined = extract(True)
+                    refined_obj = solver.value(sum(costs))
                 elapsed += solver.wall_time
         if fresh and all(b.fixed or b.anchor in seed for b in blocks):
             candidates.append(extract(False))
         if not fresh and scope is None:
             candidates.append(PlacementPlanV2(poses=list(base.values())))
+        reports = {}
+
+        def report_for(plan):
+            if refined is None or (plan is not refined and plan is not candidates[0]):
+                return audit_board_v2(board, plan, contract=contract, rigid_edge_unlocks=authorized)
+            key = plan is refined
+            if key not in reports:
+                reports[key] = audit_board_v2(board, plan, contract=contract, rigid_edge_unlocks=authorized)
+            return reports[key]
+
         def verified(plan):
             baseline = scope.source_audit if scope is not None else None
             if not scorer.legal(plan, authorized, source_audit=baseline):
                 return False
             if board.tracks or board.vias or any(r.is_filled and r.kind == "copper_zone"
                                                  for r in board.geometry_regions):
-                audit = audit_board_v2(board, plan, contract=contract, rigid_edge_unlocks=authorized)
+                audit = report_for(plan)
                 if baseline is not None:
                     changes = audit.compare_defects(baseline)
                     return not changes.new and not changes.worsened
                 return not audit.lexicographic_key()[0]
             return True
+
+        def quality(plan):
+            ports = evaluate_port_inversions(board, plan, contract)
+            passed = sum(item.geom_pass for item in report_for(plan).decoupling_reports)
+            return ports.polarity_crossings, ports.inversions, -passed, round(scorer.hpwl(scorer.positions(plan)), 9)
+
+        if refined is not None:
+            incumbent = candidates[0]
+            incumbent_ok = verified(incumbent)
+            if verified(refined) and not report_for(refined).lexicographic_key()[0]:
+                if not incumbent_ok or (
+                    report_for(refined).lexicographic_key()[1] <= report_for(incumbent).lexicographic_key()[1]
+                    and (quality(refined), refined_obj) <= (quality(incumbent), incumbent_obj)
+                ):
+                    candidates[0] = refined
 
         for index, plan in enumerate(candidates):
             if verified(plan):

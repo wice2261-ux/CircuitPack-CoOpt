@@ -3,6 +3,7 @@ from collections import defaultdict
 from itertools import pairwise, product
 from math import cos, radians, sin
 
+from ..protocol.rules import dedicated_plane_nets
 from .._geometry import courtyard_world
 from ..planner.placement import component_refs, pose_map
 from ..planner.topology import _port_map, _stage_chords, _tree_chords, count_inversions
@@ -158,9 +159,10 @@ def objective_terms(model, request, xy, rotations, bounds, scale, layers=None):
                 continue
             by_net[pad.net].append(positions[key])
     paired = {net for pair in contract.diff_pairs for net in (pair.positive_net, pair.negative_net)}
+    planes = dedicated_plane_nets(board, contract)
     for net, points in by_net.items():
         if len(points) > 1:
-            weight = 8 if net in paired else 1 if net in board.plane_layer_nets.values() else 4
+            weight = 8 if net in paired else 1 if net in planes else 4
             terms.extend(weight * span(axis) for axis in zip(*points))
 
     def endpoint(e):

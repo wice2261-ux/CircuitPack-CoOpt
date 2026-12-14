@@ -10,6 +10,7 @@ from math import cos, dist, radians, sin
 from shapely import STRtree
 from shapely.geometry import LineString
 
+from ..protocol.rules import layer_allows_tracks, layer_cost_multiplier, preferred_nets
 from ..eval.copper import _with_copper_layers
 from ..protocol import BoardIRv2, ComponentPoseV2, Contractv2, ModuleGroupV2, PadV2, PlacementPlanV2
 from ..protocol.board import XY
@@ -259,13 +260,14 @@ def assign_layer_hints(board: BoardIRv2, placement: PlacementPlanV2, contract: C
                 neighbors[b].add(a)
     colors = {}
     for bundle in sorted(neighbors, key=lambda value: (-len(neighbors[value]), value)):
-        planes = [layer for layer in board.active_copper_layers if board.plane_layer_nets.get(layer) in bundle]
-        signals = [layer for layer in board.active_copper_layers if layer not in board.plane_layer_nets]
-        choices = planes if len(bundle) == 1 and planes else signals
+        choices = [layer for layer in board.active_copper_layers
+                   if all(layer_allows_tracks(board, contract, layer, net) for net in bundle)]
         if not choices:
             continue
         colors[bundle] = min(choices, key=lambda layer: (
             sum(colors.get(neighbor) == layer for neighbor in neighbors[bundle]),
+            sum(layer_cost_multiplier(board, contract, layer, net) for net in bundle),
+            -sum(net in preferred_nets(board, contract, layer, net) for net in bundle),
             -sum(layer in port.layers for net in bundle for port in ports[net]),
             board.active_copper_layers.index(layer),
         ))

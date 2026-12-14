@@ -116,11 +116,39 @@ pub fn ends(t: &Value) -> (Pt, Pt) {
 pub fn xy(v: &Value) -> Pt {
     (f(&v["x_mm"]), f(&v["y_mm"]))
 }
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub struct Rule {
     pub width: f64,
+    pub neck_width: Option<f64>,
+    pub neck_max_len: f64,
+    pub neck_clearance: Option<f64>,
     pub drill: f64,
     pub diameter: f64,
+}
+pub(crate) fn class_rule(c: &Value) -> Rule {
+    let profile = &c["width_profile"];
+    let neck = &profile["neck_down"];
+    let width = profile["nominal_width_mm"]
+        .as_f64()
+        .unwrap_or_else(|| f(&c["width_mm"]));
+    let neck_max_len = f(&neck["max_length_mm"]);
+    Rule {
+        width,
+        neck_width: neck["min_width_mm"].as_f64().filter(|&w| {
+            w > 0.
+                && w < width
+                && neck_max_len > 0.
+                && neck["scope"]
+                    .as_str()
+                    .is_none_or(|scope| scope == "pad_entry")
+        }),
+        neck_max_len,
+        neck_clearance: neck["min_clearance_mm"]
+            .as_f64()
+            .filter(|&gap| gap >= 0. && gap <= f(&c["clearance_mm"])),
+        drill: c["via_drill_mm"].as_f64().unwrap_or(0.3),
+        diameter: c["via_diameter_mm"].as_f64().unwrap_or(0.6),
+    }
 }
 pub fn rule(r: &Value, n: &str) -> Rule {
     let b = &r["board"];
@@ -128,16 +156,13 @@ pub fn rule(r: &Value, n: &str) -> Rule {
         .iter()
         .find(|c| arr(&c["nets"]).iter().any(|v| v == n))
     {
-        Rule {
-            width: f(&c["width_mm"]),
-            drill: c["via_drill_mm"].as_f64().unwrap_or(0.3),
-            diameter: c["via_diameter_mm"].as_f64().unwrap_or(0.6),
-        }
+        class_rule(c)
     } else {
         Rule {
             width: b["default_track_width_mm"].as_f64().unwrap_or(0.2),
             drill: b["default_via_drill_mm"].as_f64().unwrap_or(0.3),
             diameter: b["default_via_diameter_mm"].as_f64().unwrap_or(0.6),
+            ..Default::default()
         }
     }
 }
@@ -256,6 +281,7 @@ impl Permission {
 pub struct LayerOperationPolicy {
     pub area: Option<Bounds>,
     filter: Vec<usize>,
+    preferred_nets: Vec<usize>,
     pub track: Permission,
     pub drill: Permission,
     pub land: Permission,
@@ -264,18 +290,21 @@ pub struct LayerOperationPolicy {
 impl LayerOperationPolicy {
     pub fn compile(v: &Value, names: &mut HashMap<String, usize>) -> Self {
         let op = |k: &str| Permission::from(&v[k], f(&v["overflow_cost_multiplier"]));
-        let filter = arr(&v["net_filter"])
-            .iter()
-            .map(|n| {
-                let next = names.len() + 1;
-                *names.entry(s(n).to_owned()).or_insert(next)
-            })
-            .collect();
+        let mut selectors = |key: &str| {
+            arr(&v[key])
+                .iter()
+                .map(|n| {
+                    let next = names.len() + 1;
+                    *names.entry(s(n).to_owned()).or_insert(next)
+                })
+                .collect()
+        };
         Self {
             area: v["region_bbox"]
                 .as_object()
                 .map(|_| Bounds::parse(&v["region_bbox"])),
-            filter,
+            filter: selectors("net_filter"),
+            preferred_nets: selectors("preferred_nets"),
             track: op("route_track"),
             drill: op("drill_through"),
             land: op("place_via_land"),
@@ -284,6 +313,17 @@ impl LayerOperationPolicy {
     }
     pub fn matches(&self, id: usize) -> bool {
         self.filter.is_empty() || self.filter.contains(&id)
+    }
+    pub fn track_cost(&self, id: usize) -> Permission {
+        if self.preferred_nets.is_empty() || !self.track.permits() {
+            self.track
+        } else if self.preferred_nets.contains(&id) {
+            Permission::Allow
+        } else if matches!(self.track, Permission::Allow) {
+            Permission::Avoid(1.15)
+        } else {
+            self.track
+        }
     }
 }
 

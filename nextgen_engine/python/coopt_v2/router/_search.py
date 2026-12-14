@@ -9,6 +9,7 @@ from time import monotonic
 import numpy as np
 from shapely import contains_xy
 
+from ..protocol.rules import layer_allows_tracks, layer_cost_multiplier, routable_layers
 from ._clearance import path_shape
 
 
@@ -115,17 +116,18 @@ class Search:
         else:
             self.bounds = (0, 0, 1, 1)
         self.board = board
+        self.contract = request.contract
 
     @property
     def timed_out(self):
         return monotonic() >= self.deadline
 
     def layers(self, net, terminal_layers=()):
-        return tuple(layer for layer in self.index.active
-                     if layer in terminal_layers or self.board.plane_layer_nets.get(layer, net) == net)
+        return routable_layers(self.board, self.contract, net)
 
     def cost(self, net, layer, point):
-        return self._area_cost(layer, point) + (0.12 if self.hints.get(net, layer) != layer else 0)
+        penalty = layer_cost_multiplier(self.board, self.contract, layer, net) - 1
+        return penalty + self._area_cost(layer, point) + (0.12 if self.hints.get(net, layer) != layer else 0)
 
     def _area_cost(self, layer, point):
         if not self.price_areas:
@@ -155,6 +157,8 @@ class Search:
                      min(x1, max(xs) + margin), min(y1, max(ys) + margin)), pitch or self.pitch)
 
     def track_ok(self, net, points, layer, width):
+        if not layer_allows_tracks(self.board, self.contract, layer, net):
+            return False
         return self.index.permits(net, points, width / 2, (layer,), "TRACK")
 
     def via_ok(self, net, point, diameter):

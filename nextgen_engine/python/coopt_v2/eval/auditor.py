@@ -71,6 +71,7 @@ class AuditReportV2(ProtocolModel):
     component_keepout_violations: list[dict] = Field(default_factory=list)
     copper_keepout_violations: list[dict] = Field(default_factory=list)
     copper_clearance_violations: list[dict] = Field(default_factory=list)
+    track_width_violations: list[dict] = Field(default_factory=list)
     copper_out_of_board_violations: list[dict] = Field(default_factory=list)
     invalid_copper_layers: list[dict] = Field(default_factory=list)
     fixed_comp_violations: list[str] = Field(default_factory=list)
@@ -183,6 +184,7 @@ class AuditReportV2(ProtocolModel):
             self.copper_keepout_violations, self.copper_clearance_violations, self.copper_out_of_board_violations,
             self.invalid_copper_layers, self.fixed_comp_violations, self.locked_copper_violations,
             self.drill_clearance_violations, self.via_in_pad_violations, self.preserved_feature_violations,
+            self.track_width_violations,
         )))
         rule_violations = sum(map(len, (self.layer_policy_violations, self.board_edge_violations,
                                        self.rigid_drift_violations)))
@@ -409,7 +411,89 @@ def _check_templates(contract, refs, originals, poses, report, rigid_edge_unlock
     report.template_mean_drift_mm = mean(drift_values) if drift_values else 0
 
 
-def _copper_checks(board, contract, copper, outline, cutouts, report, rules):
+def _segment_identity(track):
+    return (track.id, track.net, track.layer_id, track.width_mm, track.start_x_mm,
+            track.start_y_mm, track.end_x_mm, track.end_y_mm, track.arc_angle_deg or 0)
+
+
+def _neck_components(graph, narrow):
+    """Walk only narrow copper. Full-width trunks and vias cannot relay a pad anchor."""
+    indices = {i for i, obj in enumerate(graph.copper) if obj.kind == "TRACK" and obj.ref in narrow}
+    links = defaultdict(set)
+    anchored = set()
+    for a, b in graph.contacts:
+        if a in indices and b in indices:
+            links[a].add(b)
+            links[b].add(a)
+        elif a in indices and graph.copper[b].kind == "PAD":
+            anchored.add(a)
+        elif b in indices and graph.copper[a].kind == "PAD":
+            anchored.add(b)
+    seen = set()
+    while indices:
+        stack = [indices.pop()]
+        component = set()
+        while stack:
+            i = stack.pop()
+            component.add(i)
+            stack.extend(links[i] & indices)
+            indices.difference_update(links[i])
+        refs = {graph.copper[i].ref for i in component}
+        seen.update(refs)
+        yield sorted(refs), bool(component & anchored)
+    for ref in sorted(narrow.keys() - seen):
+        yield [ref], False
+
+
+def _width_checks(baseline, routing, contract, graph, report):
+    """Return per-track clearances only after independently certifying the entire neck."""
+    original = {_segment_identity(track) for track in baseline.tracks}
+    by_net = defaultdict(list)
+    for track in routing.tracks:
+        by_net[track.net].append(track)
+    effective = {}
+    for rule in contract.net_classes:
+        profile = rule.width_profile
+        nominal = profile.nominal_width_mm if profile else rule.width_mm
+        neck = profile.neck_down if profile else None
+        strict = profile is None or profile.enforcement == "strict"
+        legacy = profile is None and rule.provenance == "legacy_derived_contract"
+        for net in set(rule.nets):
+            narrow = {}
+            for t in by_net[net]:
+                if t.width_mm + GEOMETRY_EPS_MM >= nominal or (legacy and _segment_identity(t) in original):
+                    continue
+                if neck and t.width_mm + GEOMETRY_EPS_MM >= neck.min_width_mm:
+                    narrow[t.id] = t
+                    continue
+                if strict:
+                    report.track_width_violations.append(dict(
+                        object_ref=t.id, net=net, layer_id=t.layer_id, actual_mm=t.width_mm,
+                        min_mm=neck.min_width_mm if neck else nominal,
+                        reason="below_min_neck_width" if neck else "unauthorized_neck_down"))
+            valid = set(narrow)
+            if narrow:
+                for refs, anchored in _neck_components(graph, narrow):
+                    length = fsum(track_length_mm(narrow[ref]) for ref in refs)
+                    info = dict(objects=refs, net=net, layer_id=narrow[refs[0]].layer_id)
+                    if not anchored:
+                        valid.difference_update(refs)
+                        if strict:
+                            report.track_width_violations.append(dict(**info, reason="unanchored_neck_down"))
+                    if length > neck.max_length_mm + GEOMETRY_EPS_MM:
+                        valid.difference_update(refs)
+                        if strict:
+                            report.track_width_violations.append(dict(
+                                **info, reason="neck_length_exceeded", actual_mm=length, max_mm=neck.max_length_mm))
+            for t in by_net[net]:
+                gap = rule.clearance_mm
+                if t.id in valid and neck.min_clearance_mm is not None:
+                    gap = neck.min_clearance_mm
+                effective[t.id] = max(effective.get(t.id, 0), gap)
+    return effective
+
+
+def _copper_checks(board, contract, copper, outline, cutouts, report, rules, track_clearances):
     clearance = {}
     for rule in contract.net_classes:
         for net in rule.nets:
@@ -449,12 +533,17 @@ def _copper_checks(board, contract, copper, outline, cutouts, report, rules):
                 report.copper_keepout_violations.append(dict(object_ref=item.ref, kind=item.kind,
                                                              layer_ids=layers, region_id=region.region_id))
 
+    def requirement(obj):
+        if obj.kind == "TRACK" and obj.ref in track_clearances:
+            return track_clearances[obj.ref]
+        return clearance.get(obj.net, board.default_clearance_mm)
+
     for i, j, layer in nearby_copper(copper, radius):
         a, b = copper[i], copper[j]
         if a.net == b.net:
             continue
         gap = copper_gap(a, b)
-        minimum = max(clearance.get(a.net, board.default_clearance_mm), clearance.get(b.net, board.default_clearance_mm))
+        minimum = max(requirement(a), requirement(b))
         short = gap == 0
         # Footprint pin pitch is governed by the land pattern; still detect pad-to-pad shorts.
         if short or (a.kind != "PAD" or b.kind != "PAD") and gap + GEOMETRY_EPS_MM < minimum:
@@ -598,12 +687,13 @@ def audit_board_v2(
     check_preserved(board, baseline, routing, report)
     check_layer_operations(baseline, contract, routing, copper, report)
     check_manufacturing(board, poses, routing, copper, outline, cutouts, rules, report)
-    _copper_checks(board, contract, copper, outline, cutouts, report, rules)
     baseline_copper = copper if original else copper_primitives(
         baseline, {c.id: ComponentPoseV2.from_component(c) for c in baseline.components},
         baseline,
     )
     graph = ElectricalConnectivityView(copper, baseline_copper=baseline_copper)
+    clearances = _width_checks(baseline, routing, contract, graph.certain, report)
+    _copper_checks(board, contract, copper, outline, cutouts, report, rules, clearances)
     report.electrical_partition_digest = digest(graph.electrical_partition())
     _connectivity_checks(graph, routing, contract, report, target_nets, target_endpoints)
     locked = {item.id: item for item in (*baseline.tracks, *baseline.vias) if item.locked}

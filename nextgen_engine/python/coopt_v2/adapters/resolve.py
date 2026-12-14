@@ -3,6 +3,7 @@
 from collections import defaultdict
 
 from pydantic import BaseModel
+from shapely.geometry import MultiPoint
 
 from cpco.ir import BoardIR
 from cpco.orchestrator.coopt import derive_default_contract
@@ -30,9 +31,24 @@ def _unique_endpoints(endpoints):
     return list({(e.comp_id, e.pad_number, e.pad_id, e.net, e.role): e for e in endpoints}.values())
 
 
+def _boundary_lands(comp, adjacent, pair, candidates):
+    """Order redundant lands by distance to the adjacent differential port."""
+    if adjacent is None:
+        return candidates
+    pose = ComponentPoseV2.from_component(adjacent)
+    points = [pad_center_world(p, pose) for p in adjacent.pads if p.net in (pair.positive_net, pair.negative_net)]
+    if not points:
+        return candidates
+    center = MultiPoint(points).centroid
+    pose = ComponentPoseV2.from_component(comp)
+    # Stable sort preserves the pad-number / pad-ID tie break.
+    return sorted(candidates, key=lambda p: round(pad_center_world(p, pose).distance(center), 9))
+
+
 def resolve_contract_v2(board: BoardIRv2, legacy_contract=None) -> tuple[Contractv2, list[str]]:
     """Convert a legacy or v2 contract, retaining unresolved references as diagnostics."""
-    if legacy_contract is None:
+    derived = legacy_contract is None
+    if derived:
         legacy_contract = derive_default_contract(_legacy_board(board))
     if isinstance(legacy_contract, Contractv2):
         contract = legacy_contract.model_copy(deep=True)
@@ -41,6 +57,9 @@ def resolve_contract_v2(board: BoardIRv2, legacy_contract=None) -> tuple[Contrac
         if raw.get("schema_version", "1.0") not in ("1.0", "2.0"):
             raise ValueError(f"Unsupported contract schema version {raw['schema_version']!r}")
         contract = Contractv2.model_validate({**raw, "schema_version": "2.0"})
+    if derived:
+        for rule in contract.net_classes:
+            rule.provenance = "legacy_derived_contract"
     warnings = list(contract.ambiguities)
     by_id = {comp.id: comp for comp in board.components}
     by_designator = defaultdict(list)
@@ -86,25 +105,42 @@ def resolve_contract_v2(board: BoardIRv2, legacy_contract=None) -> tuple[Contrac
                 if any(e.comp_id != stage.comp_id for e in stage.endpoint_refs):
                     raise ValueError(f"Differential endpoints do not belong to stage {stage.designator!r}")
         else:
-            for index, ref in enumerate(pair.flow_chain):
-                comp = lookup(ref, f"Diff pair {pair.name}")
+            parts = [lookup(ref, f"Diff pair {pair.name}") for ref in pair.flow_chain]
+            for index, comp in enumerate(parts):
                 if comp is None:
                     continue
-                members = [e for e in explicit if e.comp_id == comp.id]
+                members = [e for e in explicit if e.comp_id == comp.id and e.role != "generic"]
+                interior = 0 < index < len(parts) - 1
                 for polarity, net in (("pos", pair.positive_net), ("neg", pair.negative_net)):
-                    if any(e.net == net for e in members):
-                        continue
+                    typed = {e.role for e in members if e.net == net}
                     candidates = sorted((p for p in comp.pads if p.net == net),
                                         key=lambda p: (p.pad_number, p.pad_id))
-                    if len(candidates) != 1:
-                        labels = ", ".join(f"{p.pad_number}/{p.pad_id}" for p in candidates) or "no pads"
-                        warnings.append(f"Diff pair {pair.name}: {comp.designator} on {net}: {labels}"
-                                        + (" (ambiguous stage; specify typed endpoints)" if candidates else ""))
+                    context = f"Diff pair {pair.name}: {comp.designator} on {net}"
+                    if not candidates:
+                        warnings.append(f"{context}: no pads")
                         continue
-                    if index:
-                        members.append(_endpoint(comp, candidates[0], f"diff_{polarity}_in"))
-                    if index < len(pair.flow_chain) - 1 or not index:
-                        members.append(_endpoint(comp, candidates[0], f"diff_{polarity}_out"))
+                    roles = [f"diff_{polarity}_in"] if index else []
+                    if index < len(parts) - 1 or not index:
+                        roles.append(f"diff_{polarity}_out")
+                    if len(candidates) > 1:
+                        labels = ", ".join(f"{p.pad_number}/{p.pad_id}" for p in candidates)
+                        if interior:
+                            if not typed.issuperset(roles):
+                                pair.intent_status = "ambiguous"
+                                warnings.append(f"{context}: {labels} (ambiguous stage; specify typed endpoints)")
+                            continue
+                        if roles[0] not in typed:
+                            adjacent = parts[1 if index == 0 else -2] if len(parts) > 1 else None
+                            candidates = _boundary_lands(comp, adjacent, pair, candidates)
+                            primary = candidates[0]
+                            warnings.append(f"{context}: {labels} (ambiguous boundary, selected "
+                                            f"{primary.pad_number}/{primary.pad_id} as primary)")
+                        assigned = {(e.pad_number, e.pad_id) for e in members if e.role in roles and e.net == net}
+                        if not assigned:
+                            assigned.add((candidates[0].pad_number, candidates[0].pad_id))
+                        extras = [p for p in candidates if (p.pad_number, p.pad_id) not in assigned]
+                        explicit.extend(_endpoint(comp, p, "generic") for p in extras)
+                    members.extend(_endpoint(comp, candidates[0], role) for role in roles if role not in typed)
                 pair.stages.append(DiffPairStageRef(comp_id=comp.id, designator=comp.designator, endpoint_refs=members))
         pair.endpoint_refs = _unique_endpoints([*explicit, *(e for stage in pair.stages for e in stage.endpoint_refs)])
         endpoints.extend(pair.endpoint_refs)

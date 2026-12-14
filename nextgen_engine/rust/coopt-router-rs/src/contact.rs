@@ -28,6 +28,10 @@ pub(crate) fn quality(p: &Pad, q: Pt, width: f64) -> bool {
 }
 
 pub(crate) fn contacts(p: &Pad, w: &World, rule: Rule) -> Vec<Pt> {
+    contacts_with_clearance(p, w, rule, w.clearance(&p.net))
+}
+
+pub(crate) fn contacts_with_clearance(p: &Pad, w: &World, rule: Rule, gap: f64) -> Vec<Pt> {
     let net = w.bind(&p.net);
     let mut points = Vec::new();
     let add = |points: &mut Vec<Pt>, q: Pt| {
@@ -36,7 +40,7 @@ pub(crate) fn contacts(p: &Pad, w: &World, rule: Rule) -> Vec<Pt> {
             && quality(p, q, rule.width)
             && p.layers
                 .iter()
-                .any(|&l| w.validate_track(net, l, q, q, rule.width))
+                .any(|&l| w.validate_track_with_clearance(net, l, q, q, rule.width, gap))
         {
             points.push(q);
         }

@@ -12,6 +12,7 @@ from .board import (
 from .constraints import (
     ConstraintTier, Contractv2, DecouplingV2Constraint, DiffPairStageRef,
     DiffPairV2Constraint, EquityWaiver, LayerPolicyV2, ModuleGroupV2, NetClassV2,
+    NeckDownPolicyV2, WidthProfileV2,
     MobilityPolicy, SpatialLockV2, TypedEndpointRef, ZoneHint, resolve_mobility_policies,
 )
 from .feedback import (
@@ -33,6 +34,7 @@ __all__ = [
     "DecouplingV2Constraint", "DiffPairStageRef", "DiffPairV2Constraint", "EquityWaiver",
     "LayerPolicyV2", "ModuleGroupV2", "NetClassV2", "SpatialLockV2", "TypedEndpointRef",
     "MobilityPolicy", "resolve_mobility_policies",
+    "NeckDownPolicyV2", "WidthProfileV2",
     "ZoneHint", "BendersCut", "ChannelEdgeLoad", "ConflictWitness", "Feedbackv2",
     "RelocationQuote", "RoutingOutputV2", "RoutingResultV2", "ComponentPoseV2",
     "EngineCapabilities", "PlacementEngineV2", "PlacementPlanV2", "PlacementRequestV2",

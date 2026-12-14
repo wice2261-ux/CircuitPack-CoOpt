@@ -570,6 +570,7 @@ def _apply_routes(stream, index, records, board, routing, replace_unlocked, move
         raise ValueError("Route IDs must be nonempty and unique")
     changed_tracks, changed_vias, changed_arcs = [], [], []
     via_fields = []
+    retired = set()
     changed_ids = set()
     spans = board.native_rules.authorized_blind_spans
     for item in requested:
@@ -578,6 +579,15 @@ def _apply_routes(stream, index, records, board, routing, replace_unlocked, move
             continue
         if existing is not None and (existing.locked or existing.mutation_policy == "preserve"):
             raise ValueError(f"Cannot change locked or protected copper {item.id!r}")
+        if existing is not None and isinstance(existing, ViaV2) != isinstance(item, ViaV2):
+            # A cleared reroute can reuse a generated ID for a different
+            # primitive. Retire all revisions of the old kind before insertion.
+            if not replace_unlocked or item.ownership != "router_generated":
+                raise ValueError(f"Route {item.id!r} collides with a different PCB primitive")
+            kinds = {"VIA"} if isinstance(existing, ViaV2) else {"LINE", *_ARC_RECORDS}
+            retired.update((kind, item.id) for kind in kinds)
+            by_id.pop(item.id, None)
+            existing = None
         changed_ids.add(item.id)
         if isinstance(item, TrackV2):
             if item.layer_id not in board.active_copper_layers:
@@ -622,6 +632,10 @@ def _apply_routes(stream, index, records, board, routing, replace_unlocked, move
                 if value != getattr(existing, field, None):
                     extra[side + "SolderExpansion"] = None if value is None else mm_to_mil(value)
             via_fields.append((item.id, extra))
+    if retired:
+        stream.records[:] = [
+            r for r in stream.records if r.doc_index != index or (r.kind, r.id) not in retired
+        ]
     apply_routing_to_epcb2(stream, RoutingResult(tracks=changed_tracks, vias=changed_vias, engine_name=routing.engine_name))
     ticket = max((r.header.get("ticket", 0) for r in stream.section_records(index)), default=0)
     new_arcs = []

@@ -22,6 +22,7 @@ pub(crate) fn take_s2_invocations() -> usize {
     S2_INVOCATIONS.replace(0)
 }
 
+const TURN_COST: f64 = 0.07;
 const S2_BUCKET_SIZE: usize = 4;
 const S2_NODE_LIMIT: usize = 4_000;
 const S2_LABEL_LIMIT: usize = 24_000;
@@ -75,6 +76,7 @@ pub fn prices(req: &Value) -> Vec<Price> {
 
 #[derive(Debug, Default, Serialize, Clone, Copy)]
 pub struct SearchMetrics {
+    pub s1_fallbacks: usize,
     pub expanded_nodes: usize,
     pub peak_labels: usize,
     pub anchor_count: usize,
@@ -159,6 +161,7 @@ struct SearchArena {
     labels: Vec<Label>,
     alive: Vec<bool>,
     frontier: BinaryHeap<Reverse<(i64, u16, NodeId, LabelId)>>,
+    cheapest: HashMap<(NodeId, u16), f64>,
     best: HashMap<(NodeId, u8, u16), LabelId>,
     pareto: HashMap<(NodeId, u8), Vec<LabelId>>,
     label_truncated: bool,
@@ -166,7 +169,7 @@ struct SearchArena {
 impl Label {
     fn state(self, mode: Mode) -> (NodeId, u8, u16) {
         match mode {
-            Mode::S0 => (self.node, NONE, 0),
+            Mode::S0 => (self.node, self.heading, 0),
             Mode::S1 | Mode::Shortest => (self.node, self.heading, self.vias_used),
             Mode::S2 => unreachable!("S2 has a separate Pareto frontier"),
         }
@@ -187,8 +190,6 @@ impl SearchArena {
                 .is_some_and(|bucket| bucket.iter().any(|id| self.labels[id.0].dominates(label)));
         }
         let (node, heading, used) = label.state(mode);
-        // With a single upper bound on via count, fewer vias and no
-        // greater cost dominate only within the same heading.
         (0..=used).rev().any(|k| {
             self.best
                 .get(&(node, heading, k))
@@ -222,6 +223,12 @@ impl SearchArena {
             bucket.push(id);
         } else if let Some(old) = self.best.insert(label.state(mode), id) {
             self.alive[old.0] = false;
+        }
+        if matches!(mode, Mode::S0 | Mode::S1) {
+            self.cheapest
+                .entry((label.node, label.state(mode).2))
+                .and_modify(|c| *c = c.min(label.cost))
+                .or_insert(label.cost);
         }
         self.labels.push(label);
         self.alive.push(true);
@@ -435,6 +442,14 @@ impl Search<'_> {
         // its entire node and label budget in that graph.
         let attempts = if mode == Mode::S2 { 1 } else { 2 };
         for retry in 0..attempts {
+            // Spend the existing focused retry on exact resource labels.
+            // Keep the original absolute deadline and bounded retry allowance.
+            let mode = if retry > 0 && mode == Mode::S0 {
+                progress.metrics.s1_fallbacks += 1;
+                Mode::S1
+            } else {
+                mode
+            };
             let focus = if mode == Mode::S2 {
                 Some(to[0].0)
             } else if retry > 0 {
@@ -526,7 +541,8 @@ impl Search<'_> {
         const NODE_LIMIT: usize = 6500;
         let limit = if mode == Mode::S2 {
             S2_NODE_LIMIT
-        } else if mode == Mode::S0 && progress.metrics.expanded_nodes >= NODE_LIMIT {
+        } else if progress.metrics.s1_fallbacks > 0 && progress.metrics.expanded_nodes >= NODE_LIMIT
+        {
             NODE_LIMIT / 4
         } else {
             NODE_LIMIT
@@ -604,7 +620,7 @@ impl Search<'_> {
                         && edge.start != NONE
                         && edge.start != label.heading
                     {
-                        0.07
+                        TURN_COST
                     } else {
                         0.
                     };
@@ -630,6 +646,17 @@ impl Search<'_> {
                     phys_len,
                     cost: label.cost + cost,
                 };
+                // A more costly arrival can save at most one turn by changing
+                // heading. Keep near ties, and compare only equal via
+                // counts on the resource-aware pass.
+                if matches!(mode, Mode::S0 | Mode::S1)
+                    && arena
+                        .cheapest
+                        .get(&(next.node, next.state(mode).2))
+                        .is_some_and(|cost| *cost + TURN_COST <= next.cost + 1e-10)
+                {
+                    continue;
+                }
                 if arena.dominated(next, mode) {
                     continue;
                 }
@@ -960,6 +987,72 @@ mod regressions {
         assert_eq!(failure.code, FailureCode::NodeLimit);
         assert!(failure.expanded_nodes > 6500 && failure.expanded_nodes < 13000);
     }
+    #[test]
+    fn heading_trap_keeps_the_straight_continuation() {
+        let mut arena = SearchArena::default();
+        let turning = Label {
+            node: NodeId::Anchor(7),
+            heading: 1,
+            cost: 2.,
+            vias_used: 5,
+            phys_len: 2.,
+            incoming_bend: None,
+            parent: None,
+        };
+        let straight = Label {
+            heading: 2,
+            cost: 2.04,
+            ..turning
+        };
+        arena.push(turning, Mode::S0, 0.);
+        assert!(!arena.dominated(straight, Mode::S0));
+        arena.push(straight, Mode::S0, 0.);
+        let continuation = std::iter::from_fn(|| arena.pop())
+            .map(|(_, l)| {
+                l.cost
+                    + if l.heading == straight.heading {
+                        0.
+                    } else {
+                        TURN_COST
+                    }
+            })
+            .reduce(f64::min);
+        assert_eq!(continuation, Some(straight.cost));
+    }
+
+    #[test]
+    fn five_via_trap_retries_with_resource_labels() {
+        // An inexpensive start on the other side consumes a via before
+        // the first wall. Five more switches are mandatory beyond it.
+        let mut regions = vec![json!({"kind":"board_outline",
+            "outer_ring_mm":[[0,0],[22,0],[22,1.2],[0,1.2]]})];
+        for i in 0..6 {
+            let x = 4 + i * 3;
+            regions.push(json!({"kind":"keepout","layer_ids":[2-i%2],
+                "prohibit_types":["track","via"],
+                "outer_ring_mm":[[x,0],[x+1,0],[x+1,1.2],[x,1.2]]}));
+        }
+        let w =
+            World::new(&json!({"board":{"active_copper_layers":[1,2],"geometry_regions":regions}}));
+        let s = Search {
+            layers: &[1, 2],
+            prices: &[([0., 0., 3., 1.2], Some(1), 4.)],
+            via_limit: 5,
+            ..search(&w)
+        };
+        let from = [((1., 0.6), 1), ((1., 0.6), 2)];
+        let path = s.wire(&from, &[((21., 0.6), 2)]).unwrap();
+        assert_eq!(path.metrics.s1_fallbacks, 1);
+        assert_eq!(path.vertices.first(), Some(&from[0]));
+        assert_eq!(
+            path.vertices
+                .windows(2)
+                .filter(|p| p[0].1 != p[1].1)
+                .count(),
+            5
+        );
+    }
+
     #[test]
     fn f12_resource_labels_and_stale_heap() {
         let mut arena = SearchArena::default();
