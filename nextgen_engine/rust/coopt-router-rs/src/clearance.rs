@@ -355,6 +355,7 @@ impl Layer {
 
 #[derive(Clone)]
 pub struct World {
+    pub(crate) congestion: Option<std::sync::Arc<crate::congestion::CongestionMap>>,
     layers: Vec<(i64, Layer)>,
     window: Option<Bounds>,
     outlines: Vec<Polygon>,
@@ -402,6 +403,7 @@ impl World {
             .max(rules.hole_copper)
             .max(BORE_PAD_MARGIN);
         let mut world = Self {
+            congestion: None,
             layers: active
                 .iter()
                 .map(|&layer| (layer, Layer::default()))
@@ -639,6 +641,7 @@ impl World {
         }
     }
     pub fn add_track(&mut self, t: &Value) {
+        self.record_demand(t, false);
         for edge in track_points(t).windows(2) {
             self.insert(
                 (label(&t["id"]), true),
@@ -652,6 +655,7 @@ impl World {
         }
     }
     pub fn add_via(&mut self, v: &Value) {
+        self.record_demand(v, true);
         let p = (num(&v["x_mm"]), num(&v["y_mm"]));
         let unknown = v["span_kind"] == "unknown_span";
         let layers: Vec<_> = self
@@ -828,6 +832,15 @@ impl World {
 
     pub fn hole_copper(&self) -> f64 {
         self.rules.hole_copper
+    }
+    pub(crate) fn pricing_bounds(&self) -> Option<Bounds> {
+        self.window.or_else(|| {
+            self.outlines.iter().map(|p| p.bounds).reduce(
+                |Bounds((x, y), (u, v)), Bounds((a, b), (c, d))| {
+                    Bounds((x.min(a), y.min(b)), (u.max(c), v.max(d)))
+                },
+            )
+        })
     }
     pub(crate) fn window(&self) -> Option<Bounds> {
         self.window

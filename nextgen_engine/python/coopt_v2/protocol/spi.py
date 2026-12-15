@@ -124,6 +124,7 @@ class RoutingRequestV2(ProtocolModel):
     target_nets: list[str] | None = None
     target_endpoints: list[TypedEndpointRef] = Field(default_factory=list)
     layer_hints: dict[str, int] = Field(default_factory=dict)
+    negotiation_mode: Literal["full", "present_only", "off"] = "full"
     channel_loads: list[ChannelEdgeLoad] = Field(default_factory=list)
     channel_prices: dict[str, float] = Field(default_factory=dict)
     channel_regions: dict[str, BBox2D] = Field(default_factory=dict)

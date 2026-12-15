@@ -67,6 +67,8 @@ fn common(p: Ports, l: i64) -> bool {
 
 #[derive(Default)]
 pub(crate) struct RouteOutput {
+    pub dp_backtrack_attempts: usize,
+    pub dp_backtrack_commits: usize,
     pub tracks: Vec<Value>,
     pub vias: Vec<Value>,
     pub dp_diagnostics: Vec<Value>,
@@ -130,10 +132,9 @@ impl Trace<'_> {
             "outcome": outcome
         }));
     }
-    fn finish(self, output: &mut RouteOutput, winner: Option<usize>, complete: bool) {
-        for mut row in self.rows {
-            if winner.is_some()
-                && row["template_id"] == json!(winner)
+    fn finish(self, output: &mut RouteOutput, winner: Option<Vec<usize>>, complete: bool) {
+        for (index, mut row) in self.rows.into_iter().enumerate() {
+            if winner.as_ref().is_some_and(|rows| rows.contains(&index))
                 && row["failure_reason"].is_null()
             {
                 row["outcome"] = json!("committed");
@@ -168,6 +169,92 @@ struct Pair<'a> {
     diameter: f64,
     drill: f64,
     layers: Vec<i64>,
+}
+
+struct PartialRoute {
+    rows: Vec<usize>,
+    added: Vec<crate::transaction::PhysicalObject>,
+    world: World,
+    remaining: [usize; 2],
+    length: f64,
+    blocked: usize,
+}
+
+const PITCH: f64 = 1.75;
+type Cell = (i32, i32);
+fn cell(p: Pt) -> Cell {
+    ((p.0 / PITCH).round() as i32, (p.1 / PITCH).round() as i32)
+}
+
+impl Pair<'_> {
+    // Optimistic projection across layers. Even obstructed edges are
+    // traversable here: only the fine search decides legality.
+    fn corridor(
+        &self,
+        w: &World,
+        src: Pt,
+        dst: Pt,
+        future: &[Ports],
+        deadline: Instant,
+    ) -> std::collections::HashSet<Cell> {
+        let point = |(x, y): Cell| (x as f64 * PITCH, y as f64 * PITCH);
+        let start = cell(src);
+        let goal = cell(dst);
+        let mut queue = BinaryHeap::from([Reverse((0, 0, start))]);
+        let mut best = HashMap::from([(start, 0)]);
+        let mut prev = HashMap::new();
+        let mut path = std::collections::HashSet::new();
+        let width = self.width + 2. * self.radius;
+        while let Some(Reverse((_, g, u))) = queue.pop() {
+            if g != best[&u] {
+                continue;
+            }
+            if u == goal {
+                let mut at = u;
+                path.insert(at);
+                while let Some(&a) = prev.get(&at) {
+                    path.insert(a);
+                    at = a;
+                }
+                break;
+            }
+            if best.len() > 512 || Instant::now() >= deadline {
+                break;
+            }
+            for (x, y) in DIR {
+                let v = (u.0 + x, u.1 + y);
+                let mut cost = g + if x * y == 0 { 10 } else { 14 };
+                if best.get(&v).is_some_and(|&c| c <= cost) {
+                    continue;
+                }
+                let (a, b) = (point(u), point(v));
+                if u != start
+                    && v != goal
+                    && !self.layers.iter().any(|&l| {
+                        self.bound
+                            .iter()
+                            .all(|&n| w.validate_track(n, l, a, b, width))
+                    })
+                {
+                    cost += 30;
+                }
+                if future.iter().any(|&p| dist(b, mid(p)) < PITCH) {
+                    cost += 16;
+                }
+                if best.get(&v).is_some_and(|&c| c <= cost) {
+                    continue;
+                }
+                prev.insert(v, u);
+                best.insert(v, cost);
+                queue.push(Reverse((
+                    cost + (dist(b, dst) * 10. / PITCH) as i32,
+                    cost,
+                    v,
+                )));
+            }
+        }
+        path
+    }
 }
 impl Pair<'_> {
     fn center(&self, s: State) -> Pt {
@@ -250,6 +337,8 @@ impl Pair<'_> {
         budget: usize,
         deadline: Instant,
         stats: &mut Stats,
+        future: &[Ports],
+        avoid: &[Vec<Move>],
     ) -> Result<Vec<Move>, &'static str> {
         if Instant::now() >= deadline {
             return Err("deadline");
@@ -271,6 +360,35 @@ impl Pair<'_> {
             stats.reject("via_budget");
             return Err("via_budget_exhausted");
         }
+        let corridor = self.corridor(w, src, dst, future, deadline);
+        let bias = |p: Pt, l: i64| {
+            let mut factor = if corridor.is_empty() || corridor.contains(&cell(p)) {
+                1.
+            } else {
+                1.15
+            };
+            if future
+                .iter()
+                .any(|&ports| common(ports, l) && dist(p, mid(ports)) < PITCH)
+            {
+                factor *= 1.35;
+            }
+            // Repel only the middle span. Endpoints often have just one
+            // legal breakout, which must remain available to every branch.
+            if !avoid.is_empty() && dist(p, src).min(dist(p, dst)) > self.step * 4. {
+                for path in avoid {
+                    if path.iter().any(|m| {
+                        m.0 == l && {
+                            let center = |i: usize| mul(add(m.2[0][i], m.2[1][i]), 0.5);
+                            segment_distance(p, p, center(0), center(2)) < PITCH * 0.75
+                        }
+                    }) {
+                        factor += 4.;
+                    }
+                }
+            }
+            factor
+        };
         let templates: [[_; 3]; 8] =
             std::array::from_fn(|h| [0, 1, 7].map(|d| self.template(h, (h + d) % 8)));
         let mut queue = BinaryHeap::new();
@@ -326,7 +444,8 @@ impl Pair<'_> {
                                     visit(
                                         s,
                                         (dist(start[0].p, tips[0]) + dist(start[1].p, tips[1]))
-                                            * 0.5,
+                                            * 0.5
+                                            * bias(self.center(s), layer),
                                         None,
                                         paths,
                                         &mut queue,
@@ -410,7 +529,9 @@ impl Pair<'_> {
                     .bound
                     .map(|n| w.cost(n, s.layer, c, self.center(next), self.width));
                 let cost = g
-                    + dist(c, self.center(next)) * mult[0].max(mult[1])
+                    + dist(c, self.center(next))
+                        * mult[0].max(mult[1])
+                        * bias(self.center(next), s.layer)
                     + if turn == 0 { 0. } else { 0.09 };
                 if best.get(&next).is_some_and(|&v| v <= cost + 1e-8) {
                     continue;
@@ -522,6 +643,7 @@ struct Node {
     parent: Option<usize>,
     lanes: Lanes,
 }
+#[derive(PartialEq)]
 struct Move(i64, i64, Lanes);
 
 use crate::protocol::{arr as list, matches, rule, s};
@@ -818,14 +940,16 @@ impl Pair<'_> {
         tx: &mut Transaction,
         w: &mut World,
         before: &ElectricalConnectivityView,
-        intent: &TopologyIntent,
-        candidate: Template,
+        j: usize,
+        avoid: &mut Vec<Vec<Move>>,
+        candidate: &Template,
         trace: &mut Trace,
         remaining: &mut [usize; 2],
         deadline: Instant,
     ) -> bool {
         let roots = before.terminals();
-        for (j, link) in candidate.ports.windows(2).enumerate() {
+        {
+            let link = &candidate.ports[j..];
             let now = Instant::now();
             let (start, end) = (link[0], link[1]);
             let prior = *remaining;
@@ -858,7 +982,7 @@ impl Pair<'_> {
                     }
                     return Ok(());
                 }
-                let direct = if j % 2 == 1 {
+                let direct = if j % 2 == 1 && avoid.is_empty() {
                     self.layers
                         .iter()
                         .copied()
@@ -873,13 +997,24 @@ impl Pair<'_> {
                 let budget = remaining[0].min(remaining[1]);
                 let path = match direct {
                     Some(path) => path,
-                    None => self.search(w, start, end, budget, deadline, &mut stats)?,
+                    None => self.search(
+                        w,
+                        start,
+                        end,
+                        budget,
+                        deadline,
+                        &mut stats,
+                        &candidate.ports[j + 2..],
+                        avoid,
+                    )?,
                 };
                 let used = path.iter().filter(|m| m.0 != m.1).count();
                 for count in remaining.iter_mut() {
                     *count -= used;
                 }
-                emit(self, &path, w, tx)
+                let staged = emit(self, &path, w, tx);
+                avoid.push(path);
+                staged
                     .then_some(())
                     .ok_or("transaction_validation_rejected")
             })();
@@ -935,6 +1070,145 @@ impl Pair<'_> {
                 return false;
             }
         }
+        true
+    }
+
+    fn beam(
+        &self,
+        base: &mut ImmutableBase,
+        w: &World,
+        before: &ElectricalConnectivityView,
+        candidate: &Template,
+        trace: &mut Trace,
+        available: [usize; 2],
+        deadline: Instant,
+    ) -> Vec<PartialRoute> {
+        let mut beam = vec![PartialRoute {
+            rows: vec![],
+            added: vec![],
+            world: w.clone(),
+            remaining: available,
+            length: 0.,
+            blocked: 0,
+        }];
+        for j in 0..candidate.ports.len() - 1 {
+            let mut next = vec![];
+            for state in beam {
+                let mut paths = Vec::new();
+                for _ in 0..if j + 2 == candidate.ports.len() { 1 } else { 3 } {
+                    if Instant::now() >= deadline {
+                        break;
+                    }
+                    let mut tx = base.begin();
+                    if state
+                        .added
+                        .iter()
+                        .any(|item| tx.stage_add(item.kind, item.data.clone()).is_err())
+                    {
+                        break;
+                    }
+                    let mut trial = state.world.clone();
+                    let mut remaining = state.remaining;
+                    if !self.connect(
+                        &mut tx,
+                        &mut trial,
+                        before,
+                        j,
+                        &mut paths,
+                        candidate,
+                        trace,
+                        &mut remaining,
+                        deadline,
+                    ) {
+                        break;
+                    }
+                    if let Some(last) = paths.last() {
+                        if paths[..paths.len() - 1].contains(last) {
+                            continue;
+                        }
+                    }
+                    let added = tx.delta().added.clone();
+                    let length = state.length
+                        + added[state.added.len()..]
+                            .iter()
+                            .filter(|o| o.kind == ObjectKind::Track)
+                            .map(|o| {
+                                let points = crate::geometry::track_points(&o.data);
+                                dist(points[0], points[1])
+                            })
+                            .sum::<f64>();
+                    let blocked = candidate.ports[j + 1..]
+                        .iter()
+                        .flatten()
+                        .filter(|pad| {
+                            !crate::terminal(
+                                pad,
+                                &trial,
+                                Rule {
+                                    width: self.width,
+                                    ..Default::default()
+                                },
+                            )
+                            .into_iter()
+                            .any(|(p, l)| {
+                                self.layers.contains(&l)
+                                    && DIR.iter().any(|&(x, y)| {
+                                        trial.validate_track(
+                                            trial.bind(&pad.net),
+                                            l,
+                                            p,
+                                            add(p, mul((x as f64, y as f64), 2. * self.step)),
+                                            self.width,
+                                        )
+                                    })
+                            })
+                        })
+                        .count();
+                    let mut rows = state.rows.clone();
+                    rows.push(trace.rows.len() - 1);
+                    next.push(PartialRoute {
+                        rows,
+                        added,
+                        world: trial,
+                        remaining,
+                        length,
+                        blocked,
+                    });
+                    if paths.is_empty() {
+                        break;
+                    }
+                }
+            }
+            next.sort_by(|a, b| {
+                let rank = |s: &PartialRoute| {
+                    (
+                        s.blocked,
+                        available[0] - s.remaining[0] + (available[1] - s.remaining[1]),
+                    )
+                };
+                rank(a)
+                    .cmp(&rank(b))
+                    .then_with(|| a.length.total_cmp(&b.length))
+            });
+            next.truncate(4);
+            beam = next;
+            if beam.is_empty() {
+                break;
+            }
+        }
+        beam
+    }
+
+    fn attach_extras(
+        &self,
+        tx: &mut Transaction,
+        w: &mut World,
+        intent: &TopologyIntent,
+        candidate: &Template,
+        trace: &mut Trace,
+        remaining: &mut [usize; 2],
+        deadline: Instant,
+    ) {
         for lane in [candidate.first, 1 - candidate.first] {
             for &(j, _, extra) in intent.extras.iter().filter(|x| x.1 == lane) {
                 let launch = candidate.ports[j][lane];
@@ -991,7 +1265,6 @@ impl Pair<'_> {
                 );
             }
         }
-        true
     }
 
     // Local, same-polarity closure only. Taps are restricted to the two
@@ -1215,73 +1488,139 @@ pub fn route(
                 );
                 break;
             }
-            let mut tx = base.begin();
-            let mut trial = w.clone();
-            let mut remaining = used.map(|count| limit - count);
-            if !pair.connect(
-                &mut tx,
-                &mut trial,
-                &before,
-                &intent,
-                candidate,
-                &mut trace,
-                &mut remaining,
-                pair_deadline,
-            ) {
-                tx.rollback();
-                continue;
-            }
-            let audit = Instant::now();
-            let view = ElectricalConnectivityView::new(&tx.view());
-            let result = intent.missing_extras(&view);
-            trace.record(
-                audit,
-                0,
-                "topology_audit",
-                &[],
-                remaining,
-                remaining,
-                Stats::default(),
-                result.err(),
-            );
-            let Ok(missing) = result else {
-                tx.rollback();
-                continue;
-            };
-            if missing >= fewest_missing {
-                tx.rollback();
-                continue;
-            }
-            let started = Instant::now();
-            let added = tx.delta().added.clone();
-            let ok = if missing == 0 {
-                tx.commit().is_ok()
-            } else {
-                let valid = tx.validate().is_ok();
-                tx.rollback();
-                valid
-            };
-            if !ok {
+            let mut greedy = true;
+            let mut alternatives: Option<std::vec::IntoIter<PartialRoute>> = None;
+            loop {
+                let backtracked = !greedy;
+                let state = if greedy {
+                    greedy = false;
+                    None
+                } else {
+                    let paths = alternatives.get_or_insert_with(|| {
+                        output.dp_backtrack_attempts += 1;
+                        pair.beam(
+                            &mut base,
+                            &w,
+                            &before,
+                            &candidate,
+                            &mut trace,
+                            available,
+                            pair_deadline,
+                        )
+                        .into_iter()
+                    });
+                    let Some(state) = paths.next() else {
+                        break;
+                    };
+                    Some(state)
+                };
+                let mut tx = base.begin();
+                let first_row = trace.rows.len();
+                let (mut trial, mut remaining, mut rows) = if let Some(state) = state {
+                    if state
+                        .added
+                        .iter()
+                        .any(|item| tx.stage_add(item.kind, item.data.clone()).is_err())
+                    {
+                        continue;
+                    }
+                    (state.world, state.remaining, state.rows)
+                } else {
+                    let mut trial = w.clone();
+                    let mut remaining = available;
+                    let failed = (0..candidate.ports.len() - 1).find(|&j| {
+                        !pair.connect(
+                            &mut tx,
+                            &mut trial,
+                            &before,
+                            j,
+                            &mut vec![],
+                            &candidate,
+                            &mut trace,
+                            &mut remaining,
+                            pair_deadline,
+                        )
+                    });
+                    if let Some(j) = failed {
+                        tx.rollback();
+                        if j == 0 || Instant::now() >= pair_deadline {
+                            break;
+                        }
+                        continue;
+                    }
+                    (trial, remaining, vec![])
+                };
+                pair.attach_extras(
+                    &mut tx,
+                    &mut trial,
+                    &intent,
+                    &candidate,
+                    &mut trace,
+                    &mut remaining,
+                    pair_deadline,
+                );
+                let audit = Instant::now();
+                let view = ElectricalConnectivityView::new(&tx.view());
+                let result = intent.missing_extras(&view);
                 trace.record(
-                    started,
+                    audit,
                     0,
-                    "transaction_commit",
+                    "topology_audit",
                     &[],
                     remaining,
                     remaining,
                     Stats::default(),
-                    Some("transaction_validation_rejected"),
+                    result.err(),
                 );
-                continue;
+                let Ok(missing) = result else {
+                    tx.rollback();
+                    if candidate.ports.len() <= 2 || Instant::now() >= pair_deadline {
+                        break;
+                    }
+                    continue;
+                };
+                if missing >= fewest_missing {
+                    tx.rollback();
+                    if !backtracked {
+                        break;
+                    }
+                    continue;
+                }
+                let started = Instant::now();
+                let added = tx.delta().added.clone();
+                let ok = if missing == 0 {
+                    tx.commit().is_ok()
+                } else {
+                    let valid = tx.validate().is_ok();
+                    tx.rollback();
+                    valid
+                };
+                if !ok {
+                    trace.record(
+                        started,
+                        0,
+                        "transaction_commit",
+                        &[],
+                        remaining,
+                        remaining,
+                        Stats::default(),
+                        Some("transaction_validation_rejected"),
+                    );
+                    continue;
+                }
+                fewest_missing = missing;
+                rows.extend(first_row..trace.rows.len());
+                best = Some((added, trial, id, remaining, started, backtracked, rows));
+                if !backtracked || missing == 0 {
+                    break;
+                }
             }
-            fewest_missing = missing;
-            best = Some((added, trial, id, remaining, started));
-            if missing == 0 {
+            if fewest_missing == 0 {
                 break;
             }
         }
         let mut winner = None;
-        if let Some((added, trial, id, remaining, started)) = best {
+        if let Some((added, trial, id, remaining, started, backtracked, mut rows)) = best {
             trace.template = Some(id);
             let started = if fewest_missing == 0 {
                 started
@@ -1319,7 +1658,9 @@ pub fn route(
                 Stats::default(),
                 None,
             );
-            winner = Some(id);
+            output.dp_backtrack_commits += usize::from(backtracked);
+            rows.push(trace.rows.len() - 1);
+            winner = Some(rows);
             for item in added {
                 if item.kind == ObjectKind::Via {
                     output.vias.push(item.data);

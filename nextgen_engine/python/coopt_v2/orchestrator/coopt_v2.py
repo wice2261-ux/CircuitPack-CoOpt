@@ -19,7 +19,7 @@ from ..planner.placement import (
     resolve_mobility_policies,
     pose_map, rotate_component, translate,
 )
-from ..planner.topology import assign_layer_hints, rotate_rigid_group
+from ..planner.topology import assign_layer_hints, port_face_misalignments, rank_port_orientations, rotate_rigid_group
 from ..protocol import (
     BBox2D, BendersCut, ConflictWitness, Contractv2, EquityWaiver, PlacementPlanV2, PlacementRequestV2, RoutingOutputV2,
     RoutingRequestV2, RoutingResultV2, assert_capabilities_compatible,
@@ -394,6 +394,38 @@ def _docket_board(board, plan):
         c.model_copy(update=poses[c.id].model_dump(include={"x_mm", "y_mm", "angle_deg", "layer"}))
         for c in board.components
     ]})
+
+
+def _joint_shifts(board, rotated, members, vector, step):
+    """Try edge push-in, a separating displacement and witness repulsion."""
+    from .._geometry import courtyard_world
+    from ..placer.micro_perturb import _separate
+
+    poses = pose_map(board, rotated)
+    shapes = {c.id: courtyard_world(c, poses[c.id]) for c in board.components if c.id in members}
+    if board.board_outline_bbox:
+        left, bottom, right, top = board.board_outline_bbox.bounds
+        xs, ys, us, vs = zip(*(shape.bounds for shape in shapes.values()))
+        dx = max(0., left - min(xs)) + min(0., right - max(us))
+        dy = max(0., bottom - min(ys)) + min(0., top - max(vs))
+        length = hypot(dx, dy)
+        if length > 1e-8:
+            for margin in (board.default_clearance_mm, step):
+                yield dx * (1 + margin / length), dy * (1 + margin / length)
+    for comp in board.components:
+        if comp.id in members:
+            continue
+        obstacle = courtyard_world(comp, poses[comp.id])
+        for ref, shape in shapes.items():
+            if poses[ref].layer == poses[comp.id].layer and shape.intersects(obstacle):
+                nx, ny, depth = _separate(shape, obstacle, board.default_clearance_mm)
+                if depth > 0:
+                    yield nx * depth, ny * depth
+    dx, dy = vector
+    length = hypot(dx, dy)
+    if length:
+        for distance in (step, 2 * step):
+            yield dx * distance / length, dy * distance / length
 
 
 class CounterfactualOrchestratorV2:
@@ -893,18 +925,36 @@ class CounterfactualOrchestratorV2:
             break
         quote_by_id = {quote.comp_id: quote for quote in best.routing.feedback.relocation_quotes
                        if quote.witness_signature == witness.signature}
+        joint_count = probes = 0
         for group, members in cfg:
-            if (group is None or group.allow_rotation) and scorer.rotation_allowed(members):
-                ref = next(iter(sorted(members)))
-                for angle in (90, 180, 270):
-                    rotated = (rotate_rigid_group(board, plan, group, angle) if group else
-                               rotate_component(plan, ref, angle))
-                    candidates.append(Trial("rotate_rigid_group" if group else "rotate_component",
-                                            rotated, unlocks=unlocks))
             ref = refs.get(group.anchor_ref) if group else None
             pose = poses[ref or min(members)]
             quote = quote_by_id.get(pose.comp_id)
             dx, dy = (quote.dx_mm, quote.dy_mm) if quote else (pose.x_mm - cx, pose.y_mm - cy)
+            if (group is None or group.allow_rotation) and scorer.rotation_allowed(members):
+                if contract.diff_pairs and joint_count < 3 and probes < 12:
+                    turns = rank_port_orientations(board, plan, contract, group or min(members), active)
+                    turns.sort(key=lambda t: (t[2].polarity_crossings, t[2].inversions,
+                                              port_face_misalignments(board, t[1], contract)))
+                    rotations = [turn for angle, turn, _ in turns if angle]
+                else:
+                    rotations = [rotate_rigid_group(board, plan, group, angle) if group else
+                                 rotate_component(plan, min(members), angle) for angle in (90, 180, 270)]
+                for rotated in rotations:
+                    candidates.append(Trial("rotate_rigid_group" if group else "rotate_component",
+                                            rotated, unlocks=unlocks))
+                    if joint_count >= 3 or probes >= 12:
+                        continue
+                    for sx, sy in _joint_shifts(board, rotated, members, (dx, dy), step):
+                        if probes >= 12:
+                            break
+                        probes += 1
+                        candidate = translate(rotated, members, sx, sy)
+                        if scorer.legal(candidate, unlocks, source_audit=best.source_audit):
+                            action = "translate_and_rotate_group" if group else "translate_and_rotate_component"
+                            candidates.append(Trial(action, candidate, nets, unlocks))
+                            joint_count += 1
+                            break
             norm = hypot(dx, dy)
             if norm:
                 shifted = translate(plan, members, step * dx / norm, step * dy / norm)

@@ -263,6 +263,7 @@ impl<'a> ImmutableBase<'a> {
     pub(crate) fn publish_ledger(&self, ledger: &mut Ledger) {
         ledger.exits = self.exit_leases.clone();
         ledger.revision = self.world_revision.0;
+        ledger.users.clear();
         for o in &self.objects {
             if let Some(r) = self.resource_users.get(&o.id) {
                 ledger
@@ -443,6 +444,7 @@ impl<'a> ImmutableBase<'a> {
             added: vec![],
             index: OverlayIndex::default(),
             exterior_stubs: BTreeMap::new(),
+            preserve_islands: BTreeSet::new(),
             tombstones: HashSet::new(),
             resource_changes: vec![],
             reservation_changes: vec![],
@@ -467,6 +469,7 @@ pub struct TransactionDelta {
     pub added: Vec<PhysicalObject>,
     index: OverlayIndex,
     exterior_stubs: BTreeMap<ObjectId, ObjectId>,
+    preserve_islands: BTreeSet<ObjectId>,
     pub tombstones: HashSet<ObjectId>,
     pub resource_changes: Vec<ResourceChange>,
     pub reservation_changes: Vec<ReservationChange>,
@@ -758,6 +761,9 @@ impl<'a> Transaction<'_, 'a> {
     }
     pub fn authorize_deletion(&mut self, scope: DeletionScope) {
         self.scope.extend(scope);
+    }
+    pub(crate) fn preserve_islands(&mut self, ids: &BTreeSet<ObjectId>) {
+        self.delta.preserve_islands.extend(ids);
     }
     fn dirty(&mut self, net: String) {
         self.delta.generation += 1;
@@ -1063,13 +1069,18 @@ impl<'a> Transaction<'_, 'a> {
         self.replay_additions(view.validation_world(view.added()))?;
         let before = ElectricalConnectivityView::new(&self.base.view());
         let after = ElectricalConnectivityView::new(&view);
-        if !self.delta.exterior_stubs.is_empty()
-            && !before.same_boundary_connections(&after, &self.delta.exterior_stubs)
+        if (!self.delta.exterior_stubs.is_empty() || !self.delta.preserve_islands.is_empty())
+            && !before.same_boundary_connections(
+                &after,
+                &self.delta.exterior_stubs,
+                &self.delta.preserve_islands,
+            )
         {
             return Err(Rejection::Constraint("boundary_connectivity".into()));
         }
         for obj in self.base.objects.iter().filter(|o| !view.visible(o.id)) {
             if obj.kind == ObjectKind::Via
+                && !self.delta.preserve_islands.contains(&obj.id)
                 && before
                     .dependencies
                     .physical_dependents(obj.id)

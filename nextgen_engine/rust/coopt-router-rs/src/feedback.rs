@@ -14,6 +14,8 @@ pub(crate) struct Telemetry {
 
 #[derive(Default, Clone, Copy, serde::Serialize)]
 pub(crate) struct Metrics {
+    pub dp_backtrack_attempts: usize,
+    pub dp_backtrack_commits: usize,
     expanded_nodes: usize,
     peak_labels: usize,
     anchor_count: usize,
@@ -22,6 +24,13 @@ pub(crate) struct Metrics {
     pub leaf_ripup_attempts: usize,
     pub leaf_ripup_commits: usize,
     pub leaf_ripup_rollbacks: usize,
+    pub trunk_repair_attempts: usize,
+    pub trunk_repair_commits: usize,
+    pub trunk_repair_rollbacks: usize,
+    pub multinet_repair_attempts: usize,
+    pub multinet_repair_commits: usize,
+    pub congestion_history_updates: usize,
+    pub congestion_overused_cells_peak: usize,
     pub s1_fallbacks: usize,
     pub s2_invocations: usize,
 }
@@ -36,6 +45,8 @@ impl Metrics {
         })
     }
     pub fn merge(&mut self, m: Self) {
+        self.dp_backtrack_attempts += m.dp_backtrack_attempts;
+        self.dp_backtrack_commits += m.dp_backtrack_commits;
         self.expanded_nodes += m.expanded_nodes;
         self.peak_labels = self.peak_labels.max(m.peak_labels);
         self.anchor_count += m.anchor_count;
@@ -44,6 +55,13 @@ impl Metrics {
         self.leaf_ripup_attempts += m.leaf_ripup_attempts;
         self.leaf_ripup_commits += m.leaf_ripup_commits;
         self.leaf_ripup_rollbacks += m.leaf_ripup_rollbacks;
+        self.trunk_repair_attempts += m.trunk_repair_attempts;
+        self.trunk_repair_commits += m.trunk_repair_commits;
+        self.trunk_repair_rollbacks += m.trunk_repair_rollbacks;
+        self.multinet_repair_attempts += m.multinet_repair_attempts;
+        self.multinet_repair_commits += m.multinet_repair_commits;
+        self.congestion_history_updates += m.congestion_history_updates;
+        self.congestion_overused_cells_peak = self.congestion_overused_cells_peak.max(m.congestion_overused_cells_peak);
         self.s1_fallbacks += m.s1_fallbacks;
         self.s2_invocations += m.s2_invocations;
     }

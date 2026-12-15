@@ -838,24 +838,30 @@ pub(crate) fn allocate(run: &mut Session, pads: &[&Pad], plane: Option<i64>) -> 
 /// Keep prospective neck copper out of both the routing index and the
 /// electrical partition until its complete branch passes validation.
 #[derive(Clone, Copy)]
-struct Entry {
-    landing: Vertex,
-    transition: Vertex,
+pub(crate) struct Entry {
+    pub(crate) landing: Vertex,
+    pub(crate) transition: Vertex,
 }
 
-fn transitions(run: &Session, p: &Pad, r: Rule, width: f64, gap: f64) -> Vec<Entry> {
+pub(crate) fn transitions(
+    w: &World,
+    deadline: Instant,
+    p: &Pad,
+    r: Rule,
+    width: f64,
+    gap: f64,
+) -> Vec<Entry> {
     let mut entries = Vec::new();
-    let w = &run.world;
     let n = w.bind(&p.net);
     let radius = r.neck_max_len - 0.02;
     if radius <= 0. {
         return entries;
     }
-    let steps = ((radius / 0.025).ceil() as usize).clamp(1, 128);
+    let steps = ((radius / 0.04).ceil() as usize).clamp(1, 64);
     let narrow = Rule { width, ..r };
     let full = crate::terminal(p, w, r);
     for q in crate::contact::contacts_with_clearance(p, w, narrow, gap) {
-        if Instant::now() >= run.deadline {
+        if Instant::now() >= deadline {
             break;
         }
         for &layer in &p.layers {
@@ -895,6 +901,7 @@ fn transitions(run: &Session, p: &Pad, r: Rule, width: f64, gap: f64) -> Vec<Ent
 
 fn publish_entry(
     run: &mut Session,
+    state: (&mut ImmutableBase<'_>, &mut crate::views::ElectricalConnectivityView),
     pad: &Pad,
     pads: &[&Pad],
     r: Rule,
@@ -903,8 +910,7 @@ fn publish_entry(
 ) -> bool {
     use crate::views::ElectricalConnectivityView as View;
     let n = &pad.net;
-    let mut base = ImmutableBase::from_routing(run.req, &run.tracks, &run.vias);
-    let before = View::on_net(&base.view(), n);
+    let (base, before) = state;
     let mut tx = base.begin();
     for (item, via) in run.path_objects(n, trunk, r) {
         let kind = if via {
@@ -940,7 +946,7 @@ fn publish_entry(
         }
     }
     let after = View::on_net(&tx.view(), n);
-    if !crate::connectivity::gained_endpoint(&before, &after, pad, pads) {
+    if !crate::connectivity::gained_endpoint(before, &after, pad, pads) {
         return false;
     }
     let ledger = run.escapes.clone();
@@ -952,8 +958,11 @@ fn publish_entry(
         run.escapes = ledger;
         return false;
     }
+    *before = after;
     // Rebuild to pick up certified neck margins and invalidate derived fills.
-    run.world = base.view().routing_world();
+    let mut rebuilt = base.view().routing_world();
+    rebuilt.congestion = run.world.congestion.take();
+    run.world = rebuilt;
     for o in additions {
         run.ids.insert(s(&o.data["id"]).to_string());
         if o.kind == ObjectKind::Via {
@@ -962,10 +971,13 @@ fn publish_entry(
             run.tracks.push(o.data);
         }
     }
+    run.world.seed_demand(&run.tracks, &run.vias);
     true
 }
 
-pub(crate) fn recover_pad_entries(run: &mut Session, n: &str, pads: &[&Pad], r: Rule) -> bool {
+pub(crate) fn recover_pad_entries(
+    run: &mut Session, n: &str, pads: &[&Pad], missing: &[&Pad], r: Rule,
+) -> bool {
     use crate::views::{pad_key, ElectricalConnectivityView as View};
     let Some(width) = r.neck_width else {
         return false;
@@ -977,17 +989,23 @@ pub(crate) fn recover_pad_entries(run: &mut Session, n: &str, pads: &[&Pad], r: 
         .copied()
         .filter(|&l| run.world.route_layer(n, l))
         .collect();
-    // Full-width Prim growth has already run. Retry only still-isolated pads,
-    // starting with those that had no legal full-width contact at all.
-    let mut jobs = pads.to_vec();
-    jobs.sort_by_key(|p| !crate::terminal(p, &run.world, r).is_empty());
+    // A successful transaction advances both base and view. Failed attempts
+    // leave the connectivity snapshot valid for the next singleton.
+    let mut base = ImmutableBase::from_routing(run.req, &run.tracks, &run.vias);
+    let mut view = View::on_net(&base.view(), n);
+    let mut roots = view.terminals();
+    let mut counts = BTreeMap::new();
+    for p in pads {
+        *counts.entry(roots[&pad_key(p)]).or_insert(0usize) += 1;
+    }
+    let others = pads.iter().filter(|p| !missing.iter().any(|q| std::ptr::eq(**p, *q)));
+    let jobs: Vec<_> = missing.iter().chain(others).copied()
+        .filter(|p| counts[&roots[&pad_key(p)]] == 1)
+        .collect();
     for p in jobs {
         if Instant::now() >= run.deadline {
             break;
         }
-        let base = ImmutableBase::from_routing(run.req, &run.tracks, &run.vias);
-        let view = View::on_net(&base.view(), n);
-        let roots = view.terminals();
         let root = roots[&pad_key(p)];
         let mut peers: Vec<_> = pads
             .iter()
@@ -1015,10 +1033,10 @@ pub(crate) fn recover_pad_entries(run: &mut Session, n: &str, pads: &[&Pad], r: 
                     }),
             );
         }
-        let starts = transitions(run, p, r, width, gap);
+        let starts = transitions(&run.world, run.deadline, p, r, width, gap);
         let mut ends = vec![];
         if targets.is_empty() {
-            ends = transitions(run, peers[0], r, width, gap);
+            ends = transitions(&run.world, run.deadline, peers[0], r, width, gap);
             targets.extend(ends.iter().map(|e| e.transition));
         }
         if !starts.is_empty() && !targets.is_empty() {
@@ -1034,8 +1052,9 @@ pub(crate) fn recover_pad_entries(run: &mut Session, n: &str, pads: &[&Pad], r: 
                         }
                     }
                     if stubs.len() == 1 + usize::from(!ends.is_empty())
-                        && publish_entry(run, p, pads, r, &path, &stubs)
+                        && publish_entry(run, (&mut base, &mut view), p, pads, r, &path, &stubs)
                     {
+                        roots = view.terminals();
                         continue;
                     }
                 }
@@ -1076,8 +1095,9 @@ pub(crate) fn recover_pad_entries(run: &mut Session, n: &str, pads: &[&Pad], r: 
                                 width,
                                 gap,
                             )
-                            && publish_entry(run, p, pads, r, &[], &[entry])
+                            && publish_entry(run, (&mut base, &mut view), p, pads, r, &[], &[entry])
                         {
+                            roots = view.terminals();
                             break 'direct;
                         }
                     }
@@ -1085,8 +1105,6 @@ pub(crate) fn recover_pad_entries(run: &mut Session, n: &str, pads: &[&Pad], r: 
             }
         }
     }
-    let base = ImmutableBase::from_routing(run.req, &run.tracks, &run.vias);
-    let roots = View::on_net(&base.view(), n).terminals();
     pads.windows(2)
         .all(|pair| roots[&pad_key(pair[0])] == roots[&pad_key(pair[1])])
 }

@@ -1,5 +1,6 @@
 pub mod boundary;
 mod clearance;
+mod congestion;
 mod connectivity;
 mod contact;
 mod diff_pair;
@@ -15,6 +16,12 @@ mod signature;
 mod smooth;
 pub mod transaction;
 pub mod views;
+#[cfg(test)]
+mod wave1_tests;
+#[cfg(test)]
+mod wave2_tests;
+#[cfg(test)]
+mod joint_pose_tests;
 use clearance::World;
 use geometry::{Pad, Pt};
 use pathfinder::{FailureCode, Search};
@@ -160,6 +167,22 @@ impl Session<'_> {
             }
             Err(err) => {
                 self.metrics.observe(err.metrics);
+                if !matches!(err.code, FailureCode::NoLegalContact | FailureCode::LayerPolicyBlocked) {
+                    if matches!(err.code, FailureCode::NodeLimit | FailureCode::OpenSetExhausted
+                        | FailureCode::ViaSiteBlocked | FailureCode::ViaBudgetExhausted)
+                    {
+                        // b is the unattached group even when search direction is reversed.
+                        if let Some(&site) = b.iter().min_by(|u, v| {
+                            let cost = |p: &Vertex| err.closest_probe.map_or(0., |q| distance(p.0, q.0));
+                            cost(u).total_cmp(&cost(v))
+                        }) {
+                            self.world.failed_escape(n, site);
+                        }
+                    }
+                    let chokes = err.closest_probe.into_iter()
+                        .chain(err.top_blockers.iter().map(|hit| (hit.point, hit.layer_id)));
+                    self.world.failed_demand(n, &a, &b, rule, chokes);
+                }
                 self.failures.push(json!(err));
                 return None;
             }
@@ -187,7 +210,8 @@ impl Session<'_> {
             self.failure(&net, FailureCode::ReservationConflict)
         }
     }
-    fn branch(&mut self, n: &str, pads: &[&Pad]) -> Vec<Vertex> {
+    fn branch<'p>(&mut self, n: &str, pads: &[&'p Pad]) -> Vec<&'p Pad> {
+        let mut missing = Vec::new();
         let rule = rule(self.req, n);
         let plane = self
             .layers
@@ -214,6 +238,7 @@ impl Session<'_> {
                 if p.layers.iter().all(|&l| !self.world.route_layer(n, l)) {
                     self.failure(n, FailureCode::LayerPolicyBlocked);
                 } else {
+                    missing.push(*p);
                     let probes: Group = p.layers.iter().map(|&l| (p.p, l)).collect();
                     let failure = self.search(n, rule, &p.layers, 0).blocked_contact(&probes);
                     self.failures.push(json!(failure));
@@ -301,11 +326,10 @@ impl Session<'_> {
             }
         }
         groups.retain(|g| !g.is_empty());
-        let mut failed = vec![];
         // Prim growth with every sampled branch available as a source.
         groups.sort_by_key(Vec::len);
         let Some(mut tree) = groups.pop() else {
-            return vec![];
+            return missing;
         };
         while !groups.is_empty() {
             if Instant::now() >= self.deadline {
@@ -338,14 +362,9 @@ impl Session<'_> {
                         tree.extend(self.layers.iter().map(|&l| (w[0].0, l)))
                     }
                 }
-            } else {
-                failed.push(g[0])
             }
         }
-        if !failed.is_empty() {
-            failed.push(tree[0])
-        }
-        failed
+        missing
     }
 }
 
@@ -458,6 +477,14 @@ pub fn route(request: Request) -> Result<Value, &'static str> {
         escapes: Default::default(),
     };
     let preserve_all = req["contract"]["run_policy"]["routing_retention"] == "preserve_existing";
+    let total_budget = deadline.duration_since(started);
+    let repair_reserve = if !preserve_all && total_budget >= Duration::from_secs(8) {
+        total_budget.mul_f64(0.15).min(Duration::from_secs(6))
+    } else {
+        Duration::ZERO
+    };
+    let pass_deadline = deadline - repair_reserve;
+    base.deadline = pass_deadline;
     let moved_nets: BTreeSet<String> = if window.is_some() && !preserve_all {
         let poses: BTreeMap<_, _> = arr(&req["placement"]["poses"])
             .iter()
@@ -554,7 +581,7 @@ pub fn route(request: Request) -> Result<Value, &'static str> {
     length_budget::route(&mut base, &pads, &paired);
     let has_other_nets = nets.keys().any(|n| !paired.contains(n));
     let dp_start = Instant::now();
-    let dp_rem = deadline.saturating_duration_since(dp_start);
+    let dp_rem = pass_deadline.saturating_duration_since(dp_start);
     let dp_cap = if paired.is_empty() {
         Duration::ZERO
     } else if !has_other_nets {
@@ -572,6 +599,8 @@ pub fn route(request: Request) -> Result<Value, &'static str> {
         dp_failures,
         dp_diagnostics,
         skipped_ambiguous_pairs,
+        dp_backtrack_attempts,
+        dp_backtrack_commits,
     } = diff_pair::route(
         &req,
         &base.world,
@@ -580,6 +609,8 @@ pub fn route(request: Request) -> Result<Value, &'static str> {
         &base.vias,
         dp_start + dp_cap,
     );
+    base.metrics.dp_backtrack_attempts = dp_backtrack_attempts;
+    base.metrics.dp_backtrack_commits = dp_backtrack_commits;
     base.telemetry.dp_elapsed_ms = dp_start.elapsed().as_secs_f64() * 1000.;
     base.telemetry.dp_diagnostics = dp_diagnostics;
     base.failures.extend(dp_failures);
@@ -606,6 +637,7 @@ pub fn route(request: Request) -> Result<Value, &'static str> {
     let mut priority = BTreeSet::new();
     let mut fail_counts: BTreeMap<&str, usize> = BTreeMap::new();
     let mut totals = base.metrics;
+    base.world.congestion = congestion::CongestionMap::new(&req, &base.world, &base.layers);
     let mut passes = 0;
     for pitch in [0.15, 0.125, 0.18, 0.1, 0.16, 0.12, 0.09, 0.075] {
         passes += 1;
@@ -623,6 +655,7 @@ pub fn route(request: Request) -> Result<Value, &'static str> {
             escapes: base.escapes.clone(),
             ..base
         };
+        run.world.seed_demand(&run.tracks, &run.vias);
         let mut order: Vec<_> = nets
             .keys()
             .copied()
@@ -673,7 +706,7 @@ pub fn route(request: Request) -> Result<Value, &'static str> {
         });
 
         for n in order {
-            if Instant::now() >= deadline {
+            if Instant::now() >= pass_deadline {
                 if nets[n].len() > 1 {
                     run.failure(n, FailureCode::Deadline)
                 }
@@ -681,22 +714,16 @@ pub fn route(request: Request) -> Result<Value, &'static str> {
                 continue;
             }
             let prior_failures = run.failures.len();
-            let mut failed = run.branch(n, &nets[n]);
+            let missing = run.branch(n, &nets[n]);
             let r = rule(run.req, n);
             if r.neck_width.is_some()
-                && (!failed.is_empty() || run.failures.len() > prior_failures)
-                && escape::recover_pad_entries(&mut run, n, &nets[n], r)
+                && (!missing.is_empty() || run.failures.len() > prior_failures)
+                && escape::recover_pad_entries(&mut run, n, &nets[n], &missing, r)
             {
-                failed.clear();
+                run.world.clear_failed(n);
                 run.failures.truncate(prior_failures);
             }
             escape::release(&mut run, n);
-            if !failed.is_empty() {
-                for &((x, y), layer) in &failed {
-                    base.prices
-                        .push(([x - 0.8, y - 0.8, x + 0.8, y + 0.8], Some(layer), 0.65))
-                }
-            }
         }
         let check = Instant::now();
         let (errors, failed_constraints) = connectivity::disconnected(&mut run, false, endpoints);
@@ -722,16 +749,22 @@ pub fn route(request: Request) -> Result<Value, &'static str> {
             failed_constraints,
             run.vias.len(),
         );
+        base.world.congestion = run.world.finish_pass(&mut run.metrics);
         totals.merge(run.metrics);
         if key < score {
             score = key;
             best = Some((run, errors))
         }
-        if (priority.is_empty() && failed_constraints == 0) || Instant::now() >= deadline {
+        if (priority.is_empty() && failed_constraints == 0)
+            || Instant::now() >= pass_deadline
+        {
             break;
         }
     }
     let (mut run, mut errors) = best.unwrap();
+    run.deadline = deadline;
+    // Local repair removes blockers, invalidating the global congestion prices.
+    run.world.congestion = None;
     run.metrics = totals;
     run.telemetry = base.telemetry;
     let mut failed_constraints = score.3;

@@ -124,6 +124,23 @@ def _stage_chords(contract, ports):
                 yield pair, source, target, chords
 
 
+def port_face_misalignments(board, placement, contract) -> int:
+    """Count typed pair midpoints facing away from the opposite stage."""
+    poses = _pose_map(board, placement)
+    nets = {n for pair in contract.diff_pairs for n in (pair.positive_net, pair.negative_net)}
+    ports = _port_map(board, poses, nets, None)
+    count = 0
+    for _, source, target, chords in _stage_chords(contract, ports):
+        if len(chords) != 2:
+            continue
+        a, b = poses[source.comp_id], poses[target.comp_id]
+        for index, start, end in ((1, a, b), (2, b, a)):
+            mx = sum(chord[index].xy[0] - start.x_mm for chord in chords)
+            my = sum(chord[index].xy[1] - start.y_mm for chord in chords)
+            count += (end.x_mm - start.x_mm) * mx + (end.y_mm - start.y_mm) * my < -1e-10
+    return count
+
+
 def _tree_chords(ports):
     """Euclidean Prim tree used only to estimate which terminal chords interact."""
     if len(ports) < 2:

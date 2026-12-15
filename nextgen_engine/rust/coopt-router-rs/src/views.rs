@@ -677,6 +677,7 @@ impl ElectricalConnectivityView {
         &self,
         after: &Self,
         stubs: &BTreeMap<ObjectId, ObjectId>,
+        removed: &BTreeSet<ObjectId>,
     ) -> bool {
         let pieces = |view: &Self| {
             let mut by_id = BTreeMap::<ObjectId, Vec<usize>>::new();
@@ -699,11 +700,25 @@ impl ElectricalConnectivityView {
                 return false;
             }
         }
+        // A fully interior cut has no stubs. Anchor each affected old root
+        // at its first surviving piece and require every other piece to follow.
+        let affected: BTreeSet<_> = removed
+            .iter()
+            .filter_map(|id| old.get(id))
+            .flatten()
+            .copied()
+            .collect();
         // Unmodified pieces retain their per-object order across a rebuild,
         // including the distinct layers of an unplated pad or a zone.
         old.iter().all(|(id, roots)| {
             new.get(id).is_none_or(|survivors| {
                 roots.iter().enumerate().all(|(i, root)| {
+                    if affected.contains(root) {
+                        let Some(&r) = survivors.get(i) else {
+                            return false;
+                        };
+                        required.entry(*root).or_insert(r);
+                    }
                     required
                         .get(root)
                         .is_none_or(|r| survivors.get(i) == Some(r))

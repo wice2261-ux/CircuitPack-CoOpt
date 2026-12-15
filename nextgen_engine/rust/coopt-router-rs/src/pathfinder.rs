@@ -111,6 +111,8 @@ impl FailureCode {
 }
 #[derive(Debug, Serialize)]
 pub struct BlockerHit {
+    #[serde(skip)]
+    pub(crate) point: Pt,
     pub object_id: String,
     pub net: String,
     pub layer_id: i64,
@@ -125,6 +127,8 @@ pub struct RouteFailure {
     pub top_blockers: Vec<BlockerHit>,
     pub expanded_nodes: usize,
     pub closest_dist_mm: Option<f64>,
+    #[serde(skip)]
+    pub(crate) closest_probe: Option<Vertex>,
     pub metrics: SearchMetrics,
 }
 #[derive(Debug)]
@@ -278,7 +282,7 @@ impl SearchArena {
 
 #[derive(Default)]
 struct Progress {
-    closest: Option<(f64, Pt)>,
+    closest: Option<(f64, Vertex)>,
     metrics: SearchMetrics,
     probes: Vec<(Pt, Pt, i64)>,
 }
@@ -326,7 +330,29 @@ impl Search<'_> {
                 };
                 let gap = radius + clearance.max(c) + r - d;
                 if gap > 0. {
+                    // Locate the nearest part of the blocker, even when a
+                    // long rejected step crosses a track far from its ends.
+                    let (mut p, mut q) = match shape {
+                        Shape::Segment(p, q) => (*p, *q),
+                        Shape::Area(poly) => poly.edges.iter().copied()
+                            .min_by(|&(p, q), &(u, v)| {
+                                segment_distance(a, b, p, q)
+                                    .total_cmp(&segment_distance(a, b, u, v))
+                            }).unwrap_or((a, a)),
+                    };
+                    for _ in 0..20 {
+                        if distance(p, q) <= 0.01 {
+                            break;
+                        }
+                        let mid = ((p.0 + q.0) * 0.5, (p.1 + q.1) * 0.5);
+                        if segment_distance(a, b, p, mid) <= segment_distance(a, b, mid, q) {
+                            q = mid;
+                        } else {
+                            p = mid;
+                        }
+                    }
                     top_blockers.push(BlockerHit {
+                        point: p,
                         object_id: id.into(),
                         net: n.into(),
                         layer_id: l,
@@ -351,21 +377,69 @@ impl Search<'_> {
             top_blockers,
             expanded_nodes: progress.metrics.expanded_nodes,
             closest_dist_mm: progress.closest.map(|(d, _)| d),
+            closest_probe: progress.closest.map(|(_, p)| p),
             metrics: progress.metrics,
         }
     }
-    fn bias(&self, p: Pt, l: i64) -> f64 {
-        1. + if self.hint.is_some_and(|h| h != l) {
-            0.12
-        } else {
-            0.
-        } + self
-            .prices
-            .iter()
-            .filter(|(b, k, _)| k.is_none_or(|k| l == k) && inside(p, *b))
-            .map(|(_, _, c)| *c)
-            .sum::<f64>()
+    fn routing_prices(&self) -> RoutingPrices<'_> {
+        RoutingPrices {
+            congestion: self.world.congestion.as_ref().map(|m| m.prepare_net(self.net)),
+            hint: self.hint,
+            prices: self.prices,
+        }
     }
+}
+
+struct RoutingPrices<'a> {
+    congestion: Option<crate::congestion::NetPenalty<'a>>,
+    hint: Option<i64>,
+    prices: &'a [Price],
+}
+
+impl RoutingPrices<'_> {
+    fn bias(&self, p: Pt, l: i64) -> f64 {
+        1. + self
+            .congestion
+            .as_ref()
+            .map_or(0., |map| map.penalty_fast(p, Some(l)))
+            + if self.hint.is_some_and(|h| h != l) {
+                0.12
+            } else {
+                0.
+            }
+            + self
+                .prices
+                .iter()
+                .filter(|(b, k, _)| k.is_none_or(|k| l == k) && inside(p, *b))
+                .map(|(_, _, c)| *c)
+                .sum::<f64>()
+    }
+    // Overlay edges and post-search shortcuts may cross several cells.
+    fn passage_bias(&self, a: Pt, b: Pt, l: i64, initial: f64) -> f64 {
+        let Some(map) = &self.congestion else {
+            return initial;
+        };
+        let samples = map.samples(distance(a, b));
+        let mut total = initial;
+        for i in 1..samples {
+            let t = i as f64 / samples as f64;
+            total += self.bias((a.0 + t * (b.0 - a.0), a.1 + t * (b.1 - a.1)), l);
+        }
+        total / samples as f64
+    }
+
+    fn passage_cost(&self, path: &[Vertex]) -> f64 {
+        path.windows(2)
+            .map(|w| {
+                let ((a, l), (b, _)) = (w[0], w[1]);
+                distance(a, b) * self.passage_bias(a, b, l, self.bias(a, l))
+            })
+            .sum()
+    }
+
+}
+
+impl Search<'_> {
     fn separated(&self, path: &[Vertex]) -> bool {
         let vias: Vec<_> = path
             .windows(2)
@@ -437,6 +511,7 @@ impl Search<'_> {
         if let Some(code) = invalid {
             return Err(self.failure(code, progress));
         }
+        let prices = self.routing_prices();
         let mut code = OpenSetExhausted;
         // S2 is itself a local retry. Build a focused overlay once and spend
         // its entire node and label budget in that graph.
@@ -453,7 +528,7 @@ impl Search<'_> {
             let focus = if mode == Mode::S2 {
                 Some(to[0].0)
             } else if retry > 0 {
-                progress.closest.map(|(_, p)| p)
+                progress.closest.map(|(_, (p, _))| p)
             } else {
                 None
             };
@@ -472,7 +547,7 @@ impl Search<'_> {
                 continue;
             }
             let mut arena = SearchArena::default();
-            let result = self.run(&mut graph, mode, bound, &mut progress, &mut arena);
+            let result = self.run(&prices, &mut graph, mode, bound, &mut progress, &mut arena);
             progress.metrics.peak_labels = progress.metrics.peak_labels.max(arena.labels.len());
             match result {
                 Ok((vertices, unsmoothed)) => {
@@ -499,6 +574,7 @@ impl Search<'_> {
 
     fn run(
         &self,
+        prices: &RoutingPrices<'_>,
         graph: &mut UnifiedNeighborProvider,
         mode: Mode,
         bound: Option<f64>,
@@ -569,7 +645,7 @@ impl Search<'_> {
                 .map(|&(b, _)| distance(a, b))
                 .fold(f64::INFINITY, f64::min);
             if progress.closest.is_none_or(|(d, _)| d > closest) {
-                progress.closest = Some((closest, a))
+                progress.closest = Some((closest, (a, l)))
             }
             if (label.parent.is_none() || graph.target(label.node)) && !graph.legal(l, a, a) {
                 if progress.probes.len() < 24 {
@@ -580,13 +656,22 @@ impl Search<'_> {
             if graph.target(label.node) {
                 let points = arena.path(id, graph);
                 let protected = graph.protected_indices(&points);
-                let path =
+                let mut path =
                     smooth_protected(&points, &protected, |l, a, b| graph.legal(l, a, b), 1.5);
+                let raw = crate::length_budget::coalesce(points, &protected);
+                // A purely geometric shortcut can undo the negotiated detour.
+                // Both paths retain the same vias and protected vertices.
+                if mode != Mode::Shortest
+                    && self.world.congestion.is_some()
+                    && prices.passage_cost(&path) > prices.passage_cost(&raw) * 1.25 + 0.25
+                {
+                    path = raw.clone();
+                }
                 if mode == Mode::S2 && Instant::now() >= self.deadline {
                     return Err(Deadline);
                 }
                 if self.separated(&path) {
-                    return Ok((path, crate::length_budget::coalesce(points, &protected)));
+                    return Ok((path, raw));
                 }
                 via_blocked = true;
                 continue;
@@ -594,7 +679,7 @@ impl Search<'_> {
             let bias = if mode == Mode::Shortest {
                 1.
             } else {
-                self.bias(a, l)
+                prices.bias(a, l)
             };
             graph.neighbors(
                 label.node,
@@ -614,7 +699,10 @@ impl Search<'_> {
                 let cost = if mode == Mode::Shortest {
                     edge.length
                 } else if via {
-                    1.6
+                    1.6 * (1.
+                        + prices.congestion.as_ref().map_or(0., |map| {
+                            0.5 * map.penalty_fast(a, None).min(1.5)
+                        }))
                 } else {
                     let turn = if label.heading != NONE
                         && edge.start != NONE
@@ -626,11 +714,13 @@ impl Search<'_> {
                     };
                     let cost = |p, q| self.world.cost(net, l, p, q, self.rule.width);
                     turn + if let Some(c) = edge.bend {
-                        distance(a, c) * bias * cost(a, c)
-                            + distance(c, b) * self.bias(c, l) * cost(c, b)
+                        distance(a, c) * prices.passage_bias(a, c, l, bias) * cost(a, c)
+                            + distance(c, b)
+                                * prices.passage_bias(c, b, l, prices.bias(c, l))
+                                * cost(c, b)
                             + 0.07
                     } else {
-                        edge.length * bias * cost(a, b)
+                        edge.length * prices.passage_bias(a, b, l, bias) * cost(a, b)
                     }
                 };
                 let next = Label {
@@ -751,8 +841,8 @@ mod regressions {
             layers: &[1, 2],
             ..search(&w)
         };
-        assert_eq!(s.bias((2., 1.), 1), 5.);
-        assert_eq!(s.bias((2., 1.), 2), 1.);
+        assert_eq!(s.routing_prices().bias((2., 1.), 1), 5.);
+        assert_eq!(s.routing_prices().bias((2., 1.), 2), 1.);
         let route = s
             .wire(
                 &[((1., 1.), 1), ((1., 1.), 2)],
@@ -1143,8 +1233,8 @@ mod regressions {
             prices: &p,
             ..search(&w)
         };
-        assert_eq!(s.bias((1., 2.), 1), 1.);
-        assert_eq!(s.bias((1., 2.), 2), 3.);
+        assert_eq!(s.routing_prices().bias((1., 2.), 1), 1.);
+        assert_eq!(s.routing_prices().bias((1., 2.), 2), 3.);
         let from = [((1., 1.), 1)];
         let goals = [((1.95, 1.), 1), ((2.05, 1.), 1)];
         let g = UnifiedNeighborProvider::new(&s, &from, &goals, None);

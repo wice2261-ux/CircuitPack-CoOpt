@@ -127,7 +127,10 @@ fn publish(run: &mut Session, base: &ImmutableBase) {
         }
         run.ids.insert(s(&o.data["id"]).to_owned());
     }
-    run.world = base.view().routing_world();
+    let mut world = base.view().routing_world();
+    world.congestion = run.world.congestion.clone();
+    world.seed_demand(&run.tracks, &run.vias);
+    run.world = world;
     base.publish_ledger(&mut run.escapes);
 }
 
@@ -200,11 +203,28 @@ fn bridge(
     to: &Group,
     window: Option<Bounds>,
     deadline: Instant,
-) -> Option<()> {
+    displaced: bool,
+) -> Option<Group> {
     if Instant::now() >= deadline || from.is_empty() || to.is_empty() {
         return None;
     }
     let mut world = tx.view().routing_world();
+    // Give the victim first use of the passage it just freed. Its own
+    // failed probes can dominate the history there. Price the displaced
+    // nets against that history and the newly staged victim copper.
+    if displaced && run.world.congestion.is_some() {
+        let mut tracks = Vec::new();
+        let mut vias = Vec::new();
+        for o in tx.view().visible_objects() {
+            match o.kind {
+                ObjectKind::Track => tracks.push(o.data.clone()),
+                ObjectKind::Via => vias.push(o.data.clone()),
+                _ => {}
+            }
+        }
+        world.congestion = run.world.congestion.clone();
+        world.seed_demand(&tracks, &vias);
+    }
     world.set_window(window);
     let layers: Vec<_> = run
         .layers
@@ -244,8 +264,24 @@ fn bridge(
     };
     let path = match result {
         Ok(path) => path,
-        Err(err) => {
+        Err(mut err) => {
             run.metrics.observe(err.metrics);
+            // The bounded A* probe list can fill near a launch pad. Also
+            // sample the direct corridor to find walls deeper in the cut.
+            let mut probes = Vec::new();
+            for &l in &layers {
+                if let (Some(&(a, _)), Some(&(b, _))) = (
+                    from.iter().find(|v| v.1 == l),
+                    to.iter().find(|v| v.1 == l),
+                ) {
+                    probes.push((a, b, l));
+                }
+            }
+            for hit in search.blockers(probes) {
+                if !err.top_blockers.iter().any(|b| b.object_id == hit.object_id) {
+                    err.top_blockers.push(hit);
+                }
+            }
             run.failures.push(json!(err));
             return None;
         }
@@ -264,7 +300,7 @@ fn bridge(
         )
         .ok()?;
     }
-    Some(())
+    Some(path.vertices)
 }
 
 fn connect_victim(
@@ -305,7 +341,46 @@ fn connect_victim(
     } else {
         outer
     };
-    bridge(run, tx, net, &to, &from, bounds, deadline).ok_or("victim_connect_failed")?;
+    if bridge(run, tx, net, &to, &from, bounds, deadline, false).is_none() {
+        let r = rule(run.req, net);
+        let width = r.neck_width.ok_or("victim_connect_failed")?;
+        let mut world = tx.view().routing_world();
+        world.set_window(bounds);
+        let gap = r.neck_clearance.unwrap_or_else(|| world.clearance(net));
+        let mut entries = Vec::new();
+        for &p in pads {
+            let root = roots[&pad_key(p)];
+            if root != start && !others.contains(&root) {
+                continue;
+            }
+            let group = if root == start { &mut from } else { &mut to };
+            for e in crate::escape::transitions(&world, deadline, p, r, width, gap) {
+                if !group.contains(&e.transition) {
+                    group.push(e.transition);
+                    entries.push((root == start, e));
+                }
+            }
+        }
+        if entries.is_empty() {
+            return Err("victim_connect_failed");
+        }
+        let path =
+            bridge(run, tx, net, &to, &from, bounds, deadline, false).ok_or("victim_connect_failed")?;
+        for (is_start, entry) in entries {
+            let end = if is_start { path.last() } else { path.first() };
+            if end == Some(&entry.transition) {
+                let ((a, layer), (b, _)) = (entry.landing, entry.transition);
+                tx.stage_add(
+                    ObjectKind::Track,
+                    json!({
+                        "net":net,"layer_id":layer,"width_mm":width,
+                        "start_x_mm":a.0,"start_y_mm":a.1,"end_x_mm":b.0,"end_y_mm":b.1
+                    }),
+                )
+                .map_err(|_| "victim_connect_failed")?;
+            }
+        }
+    }
     let after = Graph::on_net(&tx.view(), net);
     crate::connectivity::gained_endpoint(&graph, &after, victim, pads)
         .then_some(())
@@ -317,7 +392,7 @@ fn repair(
     tx: &mut Transaction,
     before: &Graph,
     plan: &BoundaryPlan,
-    net: &str,
+    order: &[&str],
     window: Bounds,
     victim: Option<(&Pad, &[&Pad])>,
     deadline: Instant,
@@ -327,53 +402,78 @@ fn repair(
     if let Some((p, pads)) = victim {
         connect_victim(run, tx, p, pads, window, deadline)?;
     }
-    for ids in groups.values() {
-        // Includes padless stubs and branch tips, which endpoint-only validation
-        // cannot protect. Re-evaluate after every bridge (a path may tap a third island).
-        for _ in 0..ids.len() {
-            if Instant::now() >= deadline {
-                return Err("deadline");
-            }
-            let graph = Graph::on_net(&tx.view(), net);
-            let mut roots = BTreeSet::new();
-            for &id in ids {
-                let components = graph.object_roots(id);
-                if components.len() != 1 {
+    for &net in order {
+        let net_ids: BTreeSet<_> = tx
+            .view()
+            .visible_objects()
+            .into_iter()
+            .filter(|o| {
+                o.pad
+                    .as_ref()
+                    .map_or_else(|| s(&o.data["net"]) == net, |p| p.net == net)
+            })
+            .map(|o| o.id)
+            .collect();
+        for ids in groups.values().filter(|ids| !ids.is_disjoint(&net_ids)) {
+            // Includes padless stubs and branch tips, which endpoint-only validation
+            // cannot protect. Re-evaluate after every bridge (a path may tap a third island).
+            for _ in 0..ids.len() {
+                if Instant::now() >= deadline {
+                    return Err("deadline");
+                }
+                let graph = Graph::on_net(&tx.view(), net);
+                let mut roots = BTreeSet::new();
+                for &id in ids {
+                    let components = graph.object_roots(id);
+                    if components.len() != 1 {
+                        return Err("rebridge_failed");
+                    }
+                    roots.extend(components);
+                }
+                if roots.len() < 2 {
+                    break;
+                }
+                let mut taps = sites(&tx.view(), &graph, net, Some(window));
+                let mut ports = BTreeMap::<usize, Group>::new();
+                for (port, &stub) in plan.ports.iter().zip(&stubs) {
+                    if port.net != net {
+                        continue;
+                    }
+                    let root = *graph.object_roots(stub).first().ok_or("rebridge_failed")?;
+                    ports
+                        .entry(root)
+                        .or_default()
+                        .push((port.position, port.layer));
+                }
+                for (root, points) in ports {
+                    taps.entry(root).or_default().extend(points);
+                }
+                let a = roots.pop_first().ok_or("rebridge_failed")?;
+                let from = taps.remove(&a).ok_or("rebridge_failed")?;
+                let to: Group = roots
+                    .iter()
+                    .filter_map(|r| taps.remove(r))
+                    .flatten()
+                    .collect();
+                bridge(run, tx, net, &from, &to, Some(window), deadline, true)
+                    .ok_or("rebridge_failed")?;
+                let after = Graph::on_net(&tx.view(), net);
+                if ids
+                    .iter()
+                    .flat_map(|&id| after.object_roots(id))
+                    .collect::<BTreeSet<_>>()
+                    .len()
+                    > roots.len()
+                {
                     return Err("rebridge_failed");
                 }
-                roots.extend(components);
             }
-            if roots.len() < 2 {
-                break;
-            }
-            let mut taps = sites(&tx.view(), &graph, net, Some(window));
-            let mut ports = BTreeMap::<usize, Group>::new();
-            for (port, &stub) in plan.ports.iter().zip(&stubs) {
-                let root = *graph.object_roots(stub).first().ok_or("rebridge_failed")?;
-                ports
-                    .entry(root)
-                    .or_default()
-                    .push((port.position, port.layer));
-            }
-            taps.extend(ports);
-            let a = roots.pop_first().ok_or("rebridge_failed")?;
-            let from = taps.remove(&a).ok_or("rebridge_failed")?;
-            let to: Group = roots
-                .iter()
-                .filter_map(|r| taps.remove(r))
-                .flatten()
-                .collect();
-            bridge(run, tx, net, &from, &to, Some(window), deadline).ok_or("rebridge_failed")?;
-            let after = Graph::on_net(&tx.view(), net);
-            if ids
-                .iter()
-                .flat_map(|&id| after.object_roots(id))
-                .collect::<BTreeSet<_>>()
-                .len()
-                > roots.len()
-            {
-                return Err("rebridge_failed");
-            }
+        }
+    }
+    if let Some((p, pads)) = victim {
+        let after = Graph::new(&tx.view());
+        if !crate::connectivity::gained_endpoint(before, &after, p, pads) {
+            return Err("no_connectivity_gain");
         }
     }
     (Instant::now() < deadline).then_some(()).ok_or("deadline")
@@ -402,6 +502,11 @@ fn attempt(
         return reject(run, "transaction_rejected");
     }
     let plan = boundary::plan(&base.view(), ids, window);
+    // An intact interior route has no cut to heal. Keep its topology and
+    // identity until an actual blocked endpoint justifies displacement.
+    if victim.is_none() && plan.ports.is_empty() {
+        return false;
+    }
     if &plan.removable != ids || Instant::now() >= deadline {
         return reject(run, "transaction_rejected");
     }
@@ -427,7 +532,16 @@ fn attempt(
         return reject(run, "no_connectivity_gain");
     }
     let mut tx = base.begin();
-    if let Err(reason) = repair(run, &mut tx, before, &plan, net, window, victim, deadline) {
+    if let Err(reason) = repair(
+        run,
+        &mut tx,
+        before,
+        &plan,
+        &[net],
+        window,
+        victim,
+        deadline,
+    ) {
         tx.rollback();
         return reject(run, reason);
     }
@@ -475,8 +589,8 @@ pub(crate) fn repair_window(
     }
 }
 
-fn choke_window(run: &Session, p: Pt) -> Bounds {
-    let mut b = Bounds::around(p, p, 3.5);
+fn choke_window(run: &Session, p: Pt, radius: f64) -> Bounds {
+    let mut b = Bounds::around(p, p, radius);
     if run.req["local_window"].is_object() {
         let Bounds((x, y), (u, v)) = Bounds::parse(&run.req["local_window"]);
         // Keep the original stubs and their end caps outside a second cut.
@@ -500,6 +614,133 @@ fn choke_window(run: &Session, p: Pt) -> Bounds {
     }
 }
 
+// Each queue entry contains one seed per displaced net. Rebuild the plan
+// against the untouched baseline after every failed speculative ordering.
+fn repair_conflict_set(
+    run: &mut Session,
+    base: &mut ImmutableBase,
+    before: &Graph,
+    victim: &Pad,
+    pads: &[&Pad],
+    targets: &BTreeSet<String>,
+    seed: ObjectId,
+    window: Bounds,
+    deadline: Instant,
+    budget: &mut usize,
+) -> bool {
+    use std::collections::VecDeque;
+    let mut eligible = BTreeMap::new();
+    for o in base.view().visible_objects() {
+        let net = s(&o.data["net"]);
+        if net != victim.net
+            && targets.contains(net)
+            && boundary::can_remove(o, window)
+            && !base
+                .view()
+                .constraint_ids(net)
+                .iter()
+                .any(|k| k.starts_with("diff_pair:"))
+        {
+            eligible.insert(o.id, (net.to_owned(), s(&o.data["id"]).to_owned()));
+        }
+    }
+    if !eligible.contains_key(&seed) {
+        return false;
+    }
+    let mut queue = VecDeque::from([vec![seed]]);
+    let mut visited = BTreeSet::new();
+    while let Some(seeds) = queue.pop_front() {
+        if *budget == 0 || Instant::now() >= deadline {
+            break;
+        }
+        let mut order: Vec<_> = seeds.iter().map(|id| eligible[id].0.as_str()).collect();
+        let mut ids = BTreeSet::new();
+        // Start every blocking net before spending the shared object budget on bends.
+        let mut frontier: VecDeque<_> = seeds.iter().copied().collect();
+        while let Some(id) = frontier.pop_front() {
+            if ids.len() == 24 {
+                break;
+            }
+            if ids.insert(id) {
+                let net = &eligible[&id].0;
+                frontier.extend(before.dependencies.physical_dependents(id).into_iter()
+                    .filter(|next| eligible.get(next).is_some_and(|o| &o.0 == net)));
+            }
+        }
+        if !visited.insert(ids.clone()) {
+            continue;
+        }
+        let plan = boundary::plan_subgraph(&base.view(), &ids, window, true);
+        if plan.removable != ids {
+            continue;
+        }
+        let impact = analyze(&base.view(), before, &plan, &ids);
+        if !impact.affected_pairs.is_empty() || impact.repair_lower_bound > 6 {
+            continue;
+        }
+        let failure_start = run.failures.len();
+        let multi = order.len() > 1;
+        for _ in 0..order.len() {
+            if *budget == 0 || Instant::now() >= deadline {
+                break;
+            }
+            *budget -= 1;
+            run.metrics.trunk_repair_attempts += 1;
+            if multi {
+                run.metrics.multinet_repair_attempts += 1;
+            }
+            let mut tx = base.begin();
+            let end = deadline.min(Instant::now() + Duration::from_millis(600));
+            let result = repair(
+                run,
+                &mut tx,
+                before,
+                &plan,
+                &order,
+                window,
+                Some((victim, pads)),
+                end,
+            );
+            if result.is_ok() && tx.commit_before(end) {
+                run.metrics.trunk_repair_commits += 1;
+                if multi {
+                    run.metrics.multinet_repair_commits += 1;
+                }
+                publish(run, base);
+                return true;
+            }
+            run.metrics.trunk_repair_rollbacks += 1;
+            *run.telemetry
+                .rollbacks
+                .entry(result.err().unwrap_or("transaction_rejected"))
+                .or_default() += 1;
+            order.rotate_right(1);
+        }
+        if seeds.len() < 3 {
+            let mut seen = BTreeSet::new();
+            for hit in run.failures[failure_start..]
+                .iter()
+                .flat_map(|f| arr(&f["top_blockers"]))
+            {
+                let n = s(&hit["net"]);
+                if order.contains(&n) || seen.contains(n) {
+                    continue;
+                }
+                if let Some((&id, _)) = eligible
+                    .iter()
+                    .find(|(_, (net, key))| net == n && key == s(&hit["object_id"]))
+                {
+                    let mut next = seeds.clone();
+                    next.push(id);
+                    queue.push_back(next);
+                    seen.insert(n);
+                }
+            }
+        }
+    }
+    false
+}
+
 pub(crate) fn repair_blocked_endpoints(
     run: &mut Session,
     errors: &BTreeMap<&str, Vec<Pt>>,
@@ -510,8 +751,16 @@ pub(crate) fn repair_blocked_endpoints(
         return false;
     }
     let now = Instant::now();
-    let deadline =
-        now + (run.deadline.saturating_duration_since(now) / 2).min(Duration::from_secs(4));
+    let cap = if run.req["local_window"].is_object() {
+        2
+    } else {
+        8
+    };
+    let deadline = now
+        + run
+            .deadline
+            .saturating_duration_since(now)
+            .min(Duration::from_secs(cap));
     let mut hits: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for f in &run.failures {
         for b in arr(&f["top_blockers"]) {
@@ -528,121 +777,152 @@ pub(crate) fn repair_blocked_endpoints(
     let mut base = ImmutableBase::resume(run.req, &run.escapes, Some((&run.tracks, &run.vias)));
     let mut changed = false;
     let mut cached_graph = None;
-    for p in victims {
-        if Instant::now() >= deadline {
-            break;
-        }
-        let n = p.net.as_str();
-        let paired = |net: &str| {
-            base.view()
-                .constraint_ids(net)
-                .iter()
-                .any(|k| k.starts_with("diff_pair:"))
-        };
-        if paired(n) {
-            continue;
-        }
-        let window = choke_window(run, p.p);
-        let mut seen = BTreeSet::new();
-        let mut ranked = Vec::new();
-        for &l in &p.layers {
-            for o in base.view().query_copper(l, window) {
-                let net = s(&o.data["net"]);
-                if net == n
-                    || !targets.contains(net)
-                    || !seen.insert(o.id)
-                    || !boundary::can_remove(o, window)
-                    || paired(net)
-                {
-                    continue;
-                }
-                let d = if o.kind == ObjectKind::Via {
-                    distance(p.p, xy(&o.data))
-                } else {
-                    let line = track_points(&o.data);
-                    segment_distance(p.p, p.p, line[0], line[1])
-                };
-                let rank = hits
-                    .get(n)
-                    .and_then(|h| h.iter().position(|k| o.data["id"] == *k));
-                if d <= 1.25 || rank.is_some() {
-                    ranked.push((rank.unwrap_or(usize::MAX), d, net.to_owned(), o.id));
-                }
-            }
-        }
-        if ranked.is_empty() {
-            *run.telemetry
-                .rollbacks
-                .entry("no_blocker_candidate")
-                .or_default() += 1;
-            continue;
-        }
-        ranked.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)).then(a.3.cmp(&b.3)));
-        let graph = cached_graph.get_or_insert_with(|| Graph::new(&base.view()));
-        let roots = graph.terminals();
-        if nets[n]
-            .iter()
-            .all(|q| roots[&pad_key(q)] == roots[&pad_key(p)])
-        {
-            continue;
-        }
-        let mut tried = BTreeSet::new();
-        for (_, _, net, id) in &ranked {
-            if Instant::now() >= deadline || tried.len() >= 2 {
+    for _ in 0..2 {
+        let mut progress = false;
+        for &p in &victims {
+            if Instant::now() >= deadline {
                 break;
             }
-            if !tried.insert(net) {
+            let n = p.net.as_str();
+            let paired = |net: &str| {
+                base.view()
+                    .constraint_ids(net)
+                    .iter()
+                    .any(|k| k.starts_with("diff_pair:"))
+            };
+            if paired(n) {
                 continue;
             }
-            let mut ids = BTreeSet::from([*id]);
-            // Follow short polyline bends on the same branch, never flood
-            // across a junction. Via GC requires both kinds of user to be gone.
-            for (_, _, other, next) in &ranked {
-                if other == net
-                    && ids.len() < 4
-                    && graph.dependencies.physical_dependents(*next).len() <= 2
-                    && graph
-                        .dependencies
-                        .physical_dependents(*next)
-                        .iter()
-                        .any(|a| {
-                            ids.contains(a) && graph.dependencies.physical_dependents(*a).len() <= 2
-                        })
-                {
-                    ids.insert(*next);
+            let window = choke_window(run, p.p, 3.5);
+            let expanded = choke_window(run, p.p, 5.);
+            let mut seen = BTreeSet::new();
+            let mut ranked = Vec::new();
+            for &l in &run.layers {
+                for o in base.view().query_copper(l, expanded) {
+                    let net = s(&o.data["net"]);
+                    if net == n
+                        || !targets.contains(net)
+                        || !seen.insert(o.id)
+                        || !boundary::can_remove(o, expanded)
+                        || paired(net)
+                    {
+                        continue;
+                    }
+                    let d = if o.kind == ObjectKind::Via {
+                        distance(p.p, xy(&o.data))
+                    } else {
+                        let line = track_points(&o.data);
+                        segment_distance(p.p, p.p, line[0], line[1])
+                    };
+                    let rank = hits
+                        .get(n)
+                        .and_then(|h| h.iter().position(|k| o.data["id"] == *k));
+                    if (d <= 1.25 && o.layers.iter().any(|layer| p.layers.contains(layer)))
+                        || rank.is_some()
+                    {
+                        ranked.push((rank.unwrap_or(usize::MAX), d, net.to_owned(), o.id));
+                    }
                 }
             }
-            for o in base.view().visible_objects().into_iter().filter(|o| {
-                o.kind == ObjectKind::Via
-                    && o.data["net"] == *net
-                    && boundary::can_remove(o, window)
-            }) {
-                let dep = graph.dependencies.removal_impact(o.id);
-                if dep.explicit_users.is_empty()
-                    && !dep.physical_dependents.is_empty()
-                    && dep.physical_dependents.is_subset(&ids)
-                {
-                    ids.insert(o.id);
+            if ranked.is_empty() {
+                *run.telemetry
+                    .rollbacks
+                    .entry("no_blocker_candidate")
+                    .or_default() += 1;
+                continue;
+            }
+            ranked.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)).then(a.3.cmp(&b.3)));
+            let graph = cached_graph.get_or_insert_with(|| Graph::new(&base.view()));
+            let roots = graph.terminals();
+            if nets[n]
+                .iter()
+                .all(|q| roots[&pad_key(q)] == roots[&pad_key(p)])
+            {
+                continue;
+            }
+            let mut tried = BTreeSet::new();
+            let mut budget = 12;
+            for (_, _, net, id) in &ranked {
+                if Instant::now() >= deadline || tried.len() >= 3 {
+                    break;
+                }
+                if !tried.insert(net) {
+                    continue;
+                }
+                let mut ids = BTreeSet::from([*id]);
+                // Follow short polyline bends on the same branch, never flood
+                // across a junction. Via GC requires both kinds of user to be gone.
+                for (_, _, other, next) in &ranked {
+                    if other == net
+                        && ids.len() < 4
+                        && graph.dependencies.physical_dependents(*next).len() <= 2
+                        && graph
+                            .dependencies
+                            .physical_dependents(*next)
+                            .iter()
+                            .any(|a| {
+                                ids.contains(a)
+                                    && graph.dependencies.physical_dependents(*a).len() <= 2
+                            })
+                    {
+                        ids.insert(*next);
+                    }
+                }
+                for o in base.view().visible_objects().into_iter().filter(|o| {
+                    o.kind == ObjectKind::Via
+                        && o.data["net"] == *net
+                        && boundary::can_remove(o, window)
+                }) {
+                    let dep = graph.dependencies.removal_impact(o.id);
+                    if dep.explicit_users.is_empty()
+                        && !dep.physical_dependents.is_empty()
+                        && dep.physical_dependents.is_subset(&ids)
+                    {
+                        ids.insert(o.id);
+                    }
+                }
+                run.metrics.leaf_ripup_attempts += 1;
+                let end = deadline.min(Instant::now() + Duration::from_millis(600));
+                if attempt(
+                    run,
+                    &mut base,
+                    graph,
+                    &ids,
+                    net,
+                    window,
+                    Some((p, &nets[n])),
+                    end,
+                ) {
+                    run.metrics.leaf_ripup_commits += 1;
+                    progress = true;
+                    changed = true;
+                    cached_graph = None;
+                    break;
+                }
+                run.metrics.leaf_ripup_rollbacks += 1;
+                if [window, expanded].into_iter().any(|w| {
+                    repair_conflict_set(
+                        run,
+                        &mut base,
+                        graph,
+                        p,
+                        &nets[n],
+                        targets,
+                        *id,
+                        w,
+                        deadline,
+                        &mut budget,
+                    )
+                }) {
+                    progress = true;
+                    changed = true;
+                    cached_graph = None;
+                    break;
                 }
             }
-            run.metrics.leaf_ripup_attempts += 1;
-            let end = deadline.min(Instant::now() + Duration::from_millis(600));
-            if attempt(
-                run,
-                &mut base,
-                graph,
-                &ids,
-                net,
-                window,
-                Some((p, &nets[n])),
-                end,
-            ) {
-                run.metrics.leaf_ripup_commits += 1;
-                changed = true;
-                cached_graph = None;
-                break;
-            }
-            run.metrics.leaf_ripup_rollbacks += 1;
+        }
+        if !progress || Instant::now() >= deadline {
+            break;
         }
     }
     changed
@@ -698,6 +978,37 @@ mod tests {
         }
         run
     }
+    #[test]
+    fn failed_shared_cut_restores_users_and_observable_world() {
+        let cases: Value =
+            serde_json::from_str(include_str!("../../../tests/m5_repairs.json")).unwrap();
+        let req = &cases["rollback"];
+        let prior = &req["previous_routing"];
+        let mut base = ImmutableBase::from_routing(req, arr(&prior["tracks"]), arr(&prior["vias"]));
+        let via = base.view().visible_objects().into_iter()
+            .find(|o| o.kind == ObjectKind::Via).unwrap().id;
+        let mut tx = base.begin();
+        for user in ["left", "right"] {
+            tx.stage_resource_change(crate::transaction::ResourceChange::Bind(via, user.into()))
+                .unwrap();
+        }
+        tx.commit().unwrap();
+        let snapshot = obs_snapshot(&base.view());
+        let before = Graph::new(&base.view());
+        let pads = crate::geometry::pads(req);
+        let victim: Vec<_> = pads.iter().filter(|p| p.net == "V").collect();
+        let mut run = session(req);
+        let end = run.deadline;
+        let mut budget = 1;
+        assert!(!repair_conflict_set(
+            &mut run, &mut base, &before, victim[0], &victim,
+            &BTreeSet::from(["A".into()]), via, Bounds::parse(&req["local_window"]),
+            end, &mut budget,
+        ));
+        assert_eq!(run.metrics.trunk_repair_rollbacks, 1);
+        assert_eq!(snapshot, obs_snapshot(&base.view()));
+    }
+
     fn track(base: &ImmutableBase) -> ObjectId {
         base.view()
             .visible_objects()

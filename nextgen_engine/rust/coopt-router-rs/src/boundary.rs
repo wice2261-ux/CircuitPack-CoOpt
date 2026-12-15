@@ -29,6 +29,7 @@ pub struct BoundaryPlan {
     pub removable: BTreeSet<ObjectId>,
     pub projected: ElectricalConnectivityView,
     stubs: Vec<(ObjectId, PhysicalObject)>,
+    subgraph: bool,
 }
 
 impl BoundaryPlan {
@@ -41,7 +42,15 @@ impl BoundaryPlan {
             return Err(Rejection::OutsideScope);
         }
         tx.authorize_deletion(self.removable.clone());
+        if self.subgraph {
+            tx.preserve_islands(&self.removable);
+        }
         for &id in &self.removable {
+            if self.subgraph {
+                for user in tx.view().explicit_users(id) {
+                    tx.stage_resource_change(crate::transaction::ResourceChange::Unbind(id, user))?;
+                }
+            }
             tx.stage_tombstone(id)?;
         }
         self.stubs
@@ -137,11 +146,22 @@ pub fn can_remove(o: &PhysicalObject, window: Bounds) -> bool {
 }
 
 pub fn plan(view: &WorldView, candidates: &BTreeSet<ObjectId>, window: Bounds) -> BoundaryPlan {
+    plan_subgraph(view, candidates, window, false)
+}
+
+pub(crate) fn plan_subgraph(
+    view: &WorldView,
+    candidates: &BTreeSet<ObjectId>,
+    window: Bounds,
+    subgraph: bool,
+) -> BoundaryPlan {
     let mut removable = BTreeSet::new();
     let mut ports = Vec::new();
     let mut stubs = Vec::new();
     for o in view.visible_objects() {
-        if !candidates.contains(&o.id) || !view.explicit_users(o.id).is_empty() {
+        if !candidates.contains(&o.id)
+            || (!(subgraph && o.kind == ObjectKind::Via) && !view.explicit_users(o.id).is_empty())
+        {
             continue;
         }
         let Some(cuts) = cuts(o, window) else {
@@ -198,6 +218,7 @@ pub fn plan(view: &WorldView, candidates: &BTreeSet<ObjectId>, window: Bounds) -
         port.external_component_id = *projected.object_roots(stub.id).first().expect("uncut stub");
     }
     BoundaryPlan {
+        subgraph,
         ports,
         removable,
         projected,

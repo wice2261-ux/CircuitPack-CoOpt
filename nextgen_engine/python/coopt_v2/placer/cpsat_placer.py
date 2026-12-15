@@ -13,7 +13,7 @@ from shapely.ops import unary_union
 
 from .._geometry import courtyard_world, footprint_to_world
 from ..eval.auditor import audit_board_v2
-from ..planner.topology import evaluate_port_inversions
+from ..planner.topology import evaluate_port_inversions, port_face_misalignments
 from ..waivers import bottom_exemptions, effective_contract
 from ..planner.placement import (
     PlacementScorer, component_refs, cut_boxes, elastic_members, fixed_components, pose_map,
@@ -205,7 +205,14 @@ def _refine_electrical(model, request, original, layers, xy, rotations, *, soft=
                 offsets = [point(e, offsets_only=True) for e in ends]
                 if not all(offsets):
                     continue
+                if soft:
+                    face_away = model.new_bool_var("face_away")
+                    penalties.append(5 * S * face_away)
                 for bit, (a,b), (c,d) in zip(rotations[stage.comp_id], *offsets):
+                    if soft and (a + c or b + d):
+                        dot = dx * (a + c) + dy * (b + d)
+                        model.add(dot >= 0 if direction == "out" else dot <= 0).only_enforce_if(
+                            [bit, face_away.Not()])
                     if (a, b) == (c, d):
                         continue
                     projection = dx*(d-b)-dy*(c-a)
@@ -508,7 +515,8 @@ class CPSATPlacementEngineV2(PlacementEngineV2):
         def quality(plan):
             ports = evaluate_port_inversions(board, plan, contract)
             passed = sum(item.geom_pass for item in report_for(plan).decoupling_reports)
-            return ports.polarity_crossings, ports.inversions, -passed, round(scorer.hpwl(scorer.positions(plan)), 9)
+            return (ports.polarity_crossings, ports.inversions, -passed,
+                    port_face_misalignments(board, plan, contract), round(scorer.hpwl(scorer.positions(plan)), 9))
 
         if refined is not None:
             incumbent = candidates[0]
