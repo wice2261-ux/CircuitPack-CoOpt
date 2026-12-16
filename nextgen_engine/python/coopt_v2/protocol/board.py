@@ -23,6 +23,7 @@ class PhysicalFeature(ProtocolModel):
 
 
 class GeometryRegion(PhysicalFeature):
+    ownership: Literal["imported", "router_generated", "conservative_preview"] = "imported"
     fill_validity: Literal["valid", "stale", "missing", "rebuilt"] | None = None
     input_geometry_digest: str = ""
     pour_parent_id: str = ""

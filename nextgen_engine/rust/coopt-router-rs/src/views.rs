@@ -395,7 +395,7 @@ impl ResourceDependencyView {
 }
 
 type Graph = Vec<BTreeSet<usize>>;
-fn components(graph: &Graph) -> Vec<usize> {
+fn components(graph: &Graph, plane_links: &HashMap<usize, Vec<usize>>) -> Vec<usize> {
     let mut result = vec![usize::MAX; graph.len()];
     for i in 0..graph.len() {
         if result[i] != usize::MAX {
@@ -404,7 +404,10 @@ fn components(graph: &Graph) -> Vec<usize> {
         result[i] = i;
         let mut stack = vec![i];
         while let Some(j) = stack.pop() {
-            for &k in &graph[j] {
+            for &k in graph[j]
+                .iter()
+                .chain(plane_links.get(&j).into_iter().flatten())
+            {
                 if result[k] == usize::MAX {
                     result[k] = i;
                     stack.push(k)
@@ -436,6 +439,8 @@ fn partition(nodes: &[Piece], roots: &[usize], pads_only: bool) -> Partition {
 }
 
 pub struct ElectricalConnectivityView {
+    pub(crate) plane_islands: usize,
+    pub(crate) plane_splits: usize,
     pub version: Version,
     pub partition: Partition,
     pub compat_partition: Partition,
@@ -521,7 +526,27 @@ impl ElectricalConnectivityView {
                 .get(label(&o.data["id"]))
                 .is_some_and(|v| **v == o.data)
         };
+        // Project exactly the transaction's visible copper, including foreign
+        // drills even when only one net's terminals are being scored.
+        let preview = crate::pour::enabled(req);
+        let mut plane_world = (preview
+            && only_net.is_none_or(|net| {
+                list(&board["geometry_regions"])
+                    .iter()
+                    .any(|r| r["feature_role"] == "pour_intent" && r["net"] == net)
+            }))
+        .then(|| crate::clearance::World::with_fills(req, false));
         for (index_id, o) in objects {
+            if let Some(w) = &mut plane_world {
+                match o.kind {
+                    ObjectKind::Track => w.add_track(&o.data),
+                    ObjectKind::Via => w.add_via(&o.data),
+                    _ => {}
+                }
+            }
+            if preview && o.data["feature_role"] == "derived_fill" {
+                continue;
+            }
             if only_net.is_some_and(|n| o.data["net"] != n) {
                 continue;
             }
@@ -641,11 +666,47 @@ impl ElectricalConnectivityView {
                 }
             }
         }
-        let roots = components(&g_certain);
+        // Plane edges affect the partition only. They must never appear
+        // as zero-length tracks in the length or topology graphs.
+        let mut plane_islands = 0;
+        let mut plane_splits = 0;
+        let mut links = HashMap::<usize, Vec<usize>>::new();
+        if let Some(w) = plane_world {
+            let mut pours = crate::pour::plane_pours(req, &w, &crate::geometry::active(board));
+            pours.retain(|p| only_net.is_none_or(|net| p.net == net));
+            let realized = crate::pour::RealizedPlanes::build(req, &w, &pours);
+            plane_islands = realized.islands_count;
+            for p in pours {
+                let mut anchors = BTreeMap::<usize, usize>::new();
+                for (i, n) in nodes.iter().enumerate() {
+                    if n.net != p.net
+                        || !n.layers.contains(&p.layer)
+                        || !matches!(n.kind, ObjectKind::Pad | ObjectKind::Via)
+                    {
+                        continue;
+                    }
+                    let radius = n
+                        .area
+                        .as_ref()
+                        .map_or(n.radius, |a| (-a.signed_distance(n.center)).max(0.));
+                    if let Some(id) = realized.attach_island(p.layer, &n.net, n.center, radius) {
+                        if let Some(j) = anchors.insert(id, i) {
+                            links.entry(i).or_default().push(j);
+                            links.entry(j).or_default().push(i);
+                        }
+                    }
+                }
+                plane_splits += usize::from(anchors.len() > 1);
+            }
+        }
+        let roots = components(&g_certain, &links);
+        let compat_roots = components(&g_compat, &links);
         let mut result = Self {
+            plane_islands,
+            plane_splits,
             version,
             partition: partition(&nodes, &roots, true),
-            compat_partition: partition(&nodes, &components(&g_compat), true),
+            compat_partition: partition(&nodes, &compat_roots, true),
             islands: partition(&nodes, &roots, false),
             constraints: BTreeMap::new(),
             over_length: Vec::new(),
@@ -1120,7 +1181,7 @@ impl RoutedLengthView {
         }
         Self {
             version: view.version,
-            possible: components(&possible),
+            possible: components(&possible, &HashMap::new()),
             names,
             edges,
         }

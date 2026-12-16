@@ -15,7 +15,7 @@ from ..eval._manufacturing import digest
 from .hotspots import FairScheduler, conflict_clusters, priority as witness_priority
 from ..planner.channel_graph import build_channel_graph, price_channel_congestion
 from ..planner.placement import (
-    PlacementScorer, PortChannelPlacerV2, component_refs, elastic_members, movable_blocks,
+    HPWLOnlyPlacerV2, PlacementScorer, PortChannelPlacerV2, component_refs, elastic_members, movable_blocks,
     resolve_mobility_policies,
     pose_map, rotate_component, translate,
 )
@@ -25,6 +25,7 @@ from ..protocol import (
     RoutingRequestV2, RoutingResultV2, assert_capabilities_compatible,
 )
 from ..protocol.feedback import DecouplingFeedback
+from ..protocol.spi import PourRealizationMode
 
 if TYPE_CHECKING:
     from ..advisor import AdvisorDecisionLog, TwoTierAdvisor
@@ -273,7 +274,8 @@ def _route_request(board, contract, placement, target_nets, target_endpoints, *,
 
 def route_and_audit(router, board, contract, placement, target_nets=None, target_endpoints=(),
                     *, affected_nets=None, previous=None, window=None, branch=False, iteration=0,
-                    time_budget_s=None, unlocks=(), stop=None):
+                    time_budget_s=None, unlocks=(), stop=None,
+                    pour_realization_mode: PourRealizationMode = "disabled"):
     started = monotonic()
     request, witnesses = _route_request(
         board, contract, placement, affected_nets if affected_nets is not None else target_nets, list(target_endpoints),
@@ -287,10 +289,12 @@ def route_and_audit(router, board, contract, placement, target_nets=None, target
         if remaining < .001:
             raise TimeoutError("Local routing deadline")
         request.time_budget_s = min(request.time_budget_s or remaining, remaining)
+    request.pour_realization_mode = pour_realization_mode
     output = router.route(request)
     accumulate(output.result.metrics)
     audit = audit_board_v2(board, placement, output.result, contract, target_nets=target_nets,
-                           target_endpoints=target_endpoints, rigid_edge_unlocks=unlocks)
+                           target_endpoints=target_endpoints, rigid_edge_unlocks=unlocks,
+                           pour_realization_mode=pour_realization_mode)
     _refresh_feedback(output, audit)
     feedback = output.feedback
     existing = {w.signature for w in feedback.witnesses}
@@ -429,7 +433,9 @@ def _joint_shifts(board, rotated, members, vector, step):
 
 
 class CounterfactualOrchestratorV2:
-    def __init__(self, router, placer=None, *, rounds=3, candidate_limit=6, polish=False, sync_isomorphic: bool = False):
+    def __init__(self, router, placer=None, *, rounds=3, candidate_limit=6, polish=False, sync_isomorphic: bool = False,
+                 pour_realization_mode: PourRealizationMode = "disabled"):
+        self.pour_realization_mode = pour_realization_mode
         self.router = router
         self.placer = placer or PortChannelPlacerV2()
         self.rounds = rounds
@@ -470,6 +476,7 @@ class CounterfactualOrchestratorV2:
         if initial_routing is None or initial_audit is None:
             initial_routing, initial_audit = route_and_audit(
                 self.router, board, contract, initial, target_nets, target_endpoints,
+                pour_realization_mode=self.pour_realization_mode,
                 time_budget_s=time_budget_s / 3,
             )
         # Never seed the incumbent from a branch with new physical defects.
@@ -480,6 +487,7 @@ class CounterfactualOrchestratorV2:
             initial = PlacementPlanV2.from_board(board)
             initial_routing = RoutingOutputV2(result=RoutingResultV2.from_board(board))
             initial_audit = audit_board_v2(board, initial, initial_routing.result, contract,
+                                           pour_realization_mode=self.pour_realization_mode,
                                            target_nets=target_nets, target_endpoints=target_endpoints)
             _refresh_feedback(initial_routing, initial_audit)
         initial_routing.feedback.witnesses = _observations(board, contract, initial, initial_routing, initial_audit)
@@ -504,6 +512,7 @@ class CounterfactualOrchestratorV2:
         from ..placer.scoped_master_slave import proven_cuts, solve_scoped_master_slave
 
         previous_counts, tabu = {}, set()
+        refined = False
         observations = best.routing.feedback.witnesses
         scheduler = FairScheduler()
         active = set(target_nets) if target_nets is not None else {
@@ -588,6 +597,7 @@ class CounterfactualOrchestratorV2:
                         tabu.add(token)
                         routing, audit = route_and_audit(
                             self.router, board, contract, trial.placement, target_nets, target_endpoints,
+                            pour_realization_mode=self.pour_realization_mode,
                             affected_nets=sorted(subset), previous=parent.result, window=window,
                             branch=trial.action == "reroute_branch", iteration=iteration,
                             time_budget_s=min(2., remaining * .8), unlocks=trial.unlocks,
@@ -646,6 +656,22 @@ class CounterfactualOrchestratorV2:
                                             elapsed_ms=(now - begin) * 1000, total_ms=service.elapsed_ms,
                                             attempts=len(best.trials) - first_trial, improved=bool(improved),
                                             cooldown_until=service.cooldown_until))
+                if (not refined and best.audit.lexicographic_key()[:2] == (0, 0)
+                        and best.audit.total_track_length_mm > 0 and budget_left() and monotonic() < deadline
+                        and (best.placement.poses != initial.poses or any("detour" in w.kind for w in observations))
+                        and any(movable_blocks(board, contract, target_nets))):
+                    refined = True
+                    seed = request.model_copy(update=dict(
+                        contract=contract, previous_placement=best.placement, feedback=best.routing.feedback,
+                        rigid_edge_unlocks=sorted(best.rigid_edge_unlocks), benders_cuts=best.benders_cuts))
+                    refinement = self._refine_feasible(best, seed, active, tabu, deadline, budget_left)
+                    if refinement:
+                        improved = refinement
+                        observations = _observations(board, contract, best.placement, best.routing, best.audit)
+                        best.routing.feedback.witnesses = observations
+                        if capture_snapshots:
+                            best.snapshots.append(build_snapshot(board, contract, best.placement, best.routing,
+                                                                 best.audit, iteration, improved.action, True, None))
                 if improved and selected:
                     # Discard stale placement evidence before dispatching another cluster.
                     fresh = conflict_clusters(board, best.placement, observations, best.audit, best.routing.result)
@@ -660,6 +686,7 @@ class CounterfactualOrchestratorV2:
                                                    rigid_edge_unlocks=best.rigid_edge_unlocks, scorer=scorer)
             if aligned != best.placement:
                 audit = audit_board_v2(board, aligned, best.routing.result, contract, target_nets=target_nets,
+                                       pour_realization_mode=self.pour_realization_mode,
                                        target_endpoints=target_endpoints, rigid_edge_unlocks=best.rigid_edge_unlocks)
                 best.working_branch = Solution(aligned, best.routing, audit, best.rigid_edge_unlocks)
                 accept, reason, deltas = accepts_trial(best.audit, audit, source_audit, allow_equal=True)
@@ -760,13 +787,84 @@ class CounterfactualOrchestratorV2:
                 break
         return checked
 
+    def _refine_feasible(self, best, request, active, tabu, deadline, budget_left):
+        """Compare two global placements from the same feasible seed with fresh routes."""
+        from ..placer.cpsat_placer import NoLegalPlacement
+
+        board, contract = request.board, request.contract
+        seed = request.previous_placement
+        stages = {stage.comp_id for pair in contract.diff_pairs for stage in pair.stages}
+        seed_map = {pose.comp_id: pose for pose in seed.poses}
+        scorer = PlacementScorer(request)
+        improved = None
+        nets = tuple(sorted(active))
+        for action, placer, freeze_stages in (
+            ("post_feasible_hpwl_refine", HPWLOnlyPlacerV2(), True),
+            ("post_feasible_placer_refine", self.placer, False),
+        ):
+            start = monotonic()
+            stop = min(deadline, start + 4.)
+            if not budget_left() or stop - start < .01:
+                break
+            try:
+                with measure("placement_ms"):
+                    plan = placer.place(request.model_copy(update={"time_budget_s": (stop - start) * .4}))
+            except NoLegalPlacement:
+                continue
+            if freeze_stages and stages:
+                plan = plan.model_copy(update={
+                    "poses": [seed_map[p.comp_id] if p.comp_id in stages else p for p in plan.poses]
+                })
+            unlocks = best.rigid_edge_unlocks
+            token = (None, pose_digest(plan.poses), nets, False, tuple(sorted(unlocks)))
+            if (plan.poses == seed.poses or token in tabu or monotonic() >= stop
+                    or not scorer.legal(plan, unlocks, source_audit=best.source_audit)):
+                continue
+            remaining = stop - monotonic()
+            if remaining < .002 or not budget_left():
+                continue
+            tabu.add(token)
+            try:
+                routing, audit = route_and_audit(
+                    self.router, board, contract, plan, request.target_nets, request.target_endpoints,
+                    previous=None, window=None, iteration=request.iteration, unlocks=unlocks,
+                    time_budget_s=remaining, stop=stop, pour_realization_mode=self.pour_realization_mode)
+            except TimeoutError:
+                best.trials.append(dict(round=request.iteration, action=action, accepted=False, nets=list(nets),
+                                        score=None, witness=None, deltas={}, rejection_reason="timeout"))
+                continue
+            accept, reason, deltas = accepts_trial(best.audit, audit, best.source_audit)
+            score = audit.lexicographic_key()
+            if accept and (score[:2] != (0, 0) or score >= best.audit.lexicographic_key()):
+                accept, reason = False, "no_feasible_improvement"
+            best.trials.append(dict(round=request.iteration, action=action, accepted=accept, nets=list(nets),
+                                    score=score, witness=None, deltas=deltas, rejection_reason=reason))
+            if accept:
+                best.working_branch = Solution(plan, routing, audit, unlocks)
+                best.promote()
+                improved = Trial(action, plan, unlocks=unlocks)
+        return improved
+
     def _shortlist(self, best, request, top, counts, active, advisor, tabu, key, cutoff, stop):
         step = .5 ** min(3, request.iteration - 1)
         scorer = PlacementScorer(request)
         actions = self._candidates(best, request, top, counts, step, active)
         checked = self._checked(best, request, top, active, key, tabu, scorer, actions, cutoff)
-        checked.sort(key=lambda item: (item[1].action != "joint_window_cpsat",
-                                       item[0], item[1].action != "port_channel_preview"))
+        face_scores = {
+            token: (port_face_misalignments(request.board, trial.placement, request.contract)
+                    if request.contract.diff_pairs else 0)
+            for _, trial, token, _, _ in checked
+        }
+        # Only defer compound moves when a legal pure turn survives at the same constraint cost.
+        pure_costs = {(*cost[:2], face_scores[token]) for cost, trial, token, *_ in checked
+                      if trial.action in {"rotate_component", "rotate_rigid_group"}}
+
+        def defer_compound(cost, trial, token):
+            return (*cost[:2], face_scores[token]) in pure_costs and trial.action.startswith("translate_and_rotate_")
+
+        checked.sort(key=lambda item: (item[1].action != "joint_window_cpsat", item[0][:2],
+                                       face_scores[item[2]], defer_compound(item[0], item[1], item[2]),
+                                       item[0][2], item[1].action != "port_channel_preview"))
         checked = checked[:self.candidate_limit]
         routing_fault = top is not None and top.kind in {"unconnected_endpoint", "pad_escape_blocked"}
         # Score either every shortlisted item or none, so a mid-sort clock tick never inverts order.
@@ -784,7 +882,9 @@ class CounterfactualOrchestratorV2:
             coarse, trial, token, _, _ = item
             return (trial.action != "joint_window_cpsat", coarse[0],
                     routing_fault and trial.action != "reroute_branch",
-                    coarse[1], coarse[2] + channel_scores[token], trial.action != "port_channel_preview")
+                    coarse[1], face_scores[token], defer_compound(coarse, trial, token),
+                    coarse[2] + channel_scores[token],
+                    trial.action != "port_channel_preview")
 
         checked.sort(key=priority)
         ranked = None
@@ -825,6 +925,7 @@ class CounterfactualOrchestratorV2:
             return None
         routing, audit = route_and_audit(
             self.router, board, contract, plan, request.target_nets, request.target_endpoints,
+            pour_realization_mode=self.pour_realization_mode,
             iteration=request.iteration, time_budget_s=min(2., .8 * remaining), unlocks=best.rigid_edge_unlocks,
         )
         score = entry["score"] = audit.lexicographic_key()

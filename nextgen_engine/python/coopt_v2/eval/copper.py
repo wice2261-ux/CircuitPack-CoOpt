@@ -176,7 +176,7 @@ def track_length_mm(track):
     return chord * sweep / (2 * sin(sweep / 2))
 
 
-def copper_primitives(board, poses, routing):
+def copper_primitives(board, poses, routing, *, preview_fills=None, native_verified=False):
     active = board.active_copper_layers
     yield from _pad_copper(board, poses)
     for track in routing.tracks:
@@ -221,18 +221,31 @@ def copper_primitives(board, poses, routing):
     unchanged = (same_inventory(routing.tracks, board.tracks) and same_inventory(routing.vias, board.vias)
                  and all(unchanged_pose(comp) for comp in board.components))
     for region in board.geometry_regions:
+        if region.feature_role == "derived_fill" and (
+            preview_fills is not None or region.ownership == "conservative_preview"
+            or native_verified and (region.fill_validity != "valid" or region.ownership != "imported")
+        ):
+            continue
         if region.feature_role == "pour_intent" or region.fill_validity in ("stale", "missing"):
             continue
         if region.feature_role in ("derived_fill", "derived_teardrop") and (
             not unchanged or region.feature_role == "derived_fill" and region.fill_validity not in ("valid", "rebuilt")
         ):
             continue
-        if region.kind == "copper_zone" and region.is_filled:
-            for layer in active:
-                if region.applies_to([layer]):
-                    yield Copper(region.region_id, "COPPER", region.net, (layer,), region.polygon,
-                                 pose_key=(region.ownership,), feature_role=region.feature_role,
-                                 uncertainty_mm=WRITEBACK_ERROR_MM + (0 if region.exact else region.approximation_tol_mm))
+        yield from _region_copper(region, active)
+    # These are computed against the proposed pose and routing, even when
+    # the source board's derived geometry was invalidated by edits.
+    for region in preview_fills or ():
+        yield from _region_copper(region, active)
+
+
+def _region_copper(region, active):
+    if region.kind == "copper_zone" and region.is_filled:
+        for layer in active:
+            if region.applies_to([layer]):
+                yield Copper(region.region_id, "COPPER", region.net, (layer,), region.polygon,
+                             pose_key=(region.ownership,), feature_role=region.feature_role,
+                             uncertainty_mm=WRITEBACK_ERROR_MM + (0 if region.exact else region.approximation_tol_mm))
 
 
 def conductive_parts(copper):

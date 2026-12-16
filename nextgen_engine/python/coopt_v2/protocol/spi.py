@@ -31,6 +31,7 @@ from .feedback import BendersCut, ChannelEdgeLoad, EvidenceLevel, Feedbackv2, Ro
 
 
 ContractMode = Literal["fixture_assisted", "generic"]
+PourRealizationMode = Literal["disabled", "conservative_preview", "native_verified"]
 
 
 _dispatch_stop = ContextVar("coopt_dispatch_stop", default=None)
@@ -115,6 +116,7 @@ class PlacementRequestV2(ProtocolModel):
 
 
 class RoutingRequestV2(ProtocolModel):
+    pour_realization_mode: PourRealizationMode = "disabled"
     board: BoardIRv2
     placement: PlacementPlanV2
     contract: Contractv2

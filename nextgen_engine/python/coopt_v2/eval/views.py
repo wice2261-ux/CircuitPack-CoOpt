@@ -28,6 +28,10 @@ class ElectricalConnectivityView:
         radius = max(CONTACT_TOL_MM, 2 * max((obj.uncertainty_mm for obj in objects), default=0))
         for i, j, layer in nearby_copper(objects, radius + 1e-12, same_net_only=True):
             a, b = objects[i], objects[j]
+            # A preview cannot certify a land merely grazing an island edge.
+            if any(fill.pose_key == ("conservative_preview",) and land.kind in {"VIA", "PAD"}
+                   and not fill.geometry.contains(land.center) for fill, land in ((a, b), (b, a))):
+                continue
             evidence = contact_evidence(a, b, layer, measure_width=False, max_gap=radius + 1e-12)
             if evidence is None:
                 continue

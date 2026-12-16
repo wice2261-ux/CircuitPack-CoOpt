@@ -32,6 +32,8 @@ pub(crate) fn disconnected<'a>(
 ) -> (BTreeMap<&'a str, Vec<Pt>>, usize) {
     let base = ImmutableBase::from_routing(run.req, &run.tracks, &run.vias);
     let view = ElectricalConnectivityView::new(&base.view());
+    run.metrics.plane_islands_verified = view.plane_islands;
+    run.metrics.plane_splits_detected = run.metrics.plane_splits_detected.max(view.plane_splits);
     let terminals = view.terminals();
     let mut errors = BTreeMap::new();
     let mut changed = false;

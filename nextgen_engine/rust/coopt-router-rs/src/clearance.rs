@@ -32,6 +32,7 @@ pub struct Net<'a> {
 }
 #[derive(Clone)]
 struct DrillItem {
+    antipad_land: f64,
     shape: DrillShape,
     physical_drill_span: Vec<i64>,
     net: String,
@@ -358,8 +359,8 @@ pub struct World {
     pub(crate) congestion: Option<std::sync::Arc<crate::congestion::CongestionMap>>,
     layers: Vec<(i64, Layer)>,
     window: Option<Bounds>,
-    outlines: Vec<Polygon>,
-    cutouts: Vec<Polygon>,
+    pub(crate) outlines: Vec<Polygon>,
+    pub(crate) cutouts: Vec<Polygon>,
     classes: HashMap<String, f64>,
     // Written only after validating entire narrow components in a physical view.
     pub(crate) certified_necks: HashMap<String, f64>,
@@ -418,7 +419,8 @@ impl World {
             selectors: HashMap::new(),
             drills: DrillIndex::default(),
             rules,
-            legacy_planes: list(&board["layer_operation_policies"]).is_empty()
+            legacy_planes: !crate::pour::enabled(request)
+                && list(&board["layer_operation_policies"]).is_empty()
                 && list(&request["contract"]["layer_policies"]).is_empty(),
             default_clearance,
             clearance_bound,
@@ -456,6 +458,7 @@ impl World {
             if let Some(shape) = pad.drill {
                 world.drills.0.insert(DrillItem {
                     shape,
+                    antipad_land: 0.,
                     physical_drill_span: active.clone(),
                     net: pad.net.clone(),
                     plated: pad.plated,
@@ -477,6 +480,9 @@ impl World {
             );
         }
         for (id, region) in list(&board["geometry_regions"]).iter().enumerate() {
+            if crate::pour::enabled(request) && region["feature_role"] == "derived_fill" {
+                continue;
+            }
             if !keep_derived
                 && matches!(
                     label(&region["feature_role"]),
@@ -675,6 +681,7 @@ impl World {
         if r > 0. {
             self.drills.0.insert(DrillItem {
                 shape: DrillShape::Circle(p, r),
+                antipad_land: num(&v["diameter_mm"]) * 0.5,
                 physical_drill_span: span,
                 net: label(&v["net"]).to_owned(),
                 plated: v["plated"] != false && v["feature_role"] != "mounting_hole",
@@ -709,6 +716,37 @@ impl World {
         }
     }
 
+    pub(crate) fn pour_drills(&self, layer: i64, net: &str) -> Vec<(DrillShape, f64)> {
+        self.drills
+            .0
+            .iter()
+            .filter(|d| d.physical_drill_span.contains(&layer) && (!d.plated || d.net != net))
+            .map(|d| {
+                (
+                    d.shape.clone(),
+                    if d.antipad_land > 0. {
+                        d.antipad_land + self.clearance(&d.net).max(self.clearance(net))
+                    } else {
+                        0.
+                    },
+                )
+            })
+            .collect()
+    }
+    pub(crate) fn allows_drill_through(&self, name: &str, id: i64) -> bool {
+        let net = self.bind(name);
+        self.layers
+            .iter()
+            .find(|(l, _)| *l == id)
+            .is_some_and(|(_, layer)| {
+                layer
+                    .policies
+                    .iter()
+                    .rev()
+                    .find(|op| op.area.is_none() && op.matches(net.selector))
+                    .is_none_or(|op| op.drill.permits())
+            })
+    }
     pub fn route_layer(&self, name: &str, id: i64) -> bool {
         let net = self.bind(name);
         self.layers

@@ -21,7 +21,7 @@ from .feedback import (
 )
 from .spi import (
     ComponentPoseV2, EngineCapabilities, PlacementEngineV2, PlacementPlanV2,
-    PlacementRequestV2, RoutingEngineV2, RoutingRequestV2, SubprocessEngineError,
+    PlacementRequestV2, PourRealizationMode, RoutingEngineV2, RoutingRequestV2, SubprocessEngineError,
     SubprocessEngineV2, assert_capabilities_compatible,
 )
 
@@ -38,6 +38,6 @@ __all__ = [
     "ZoneHint", "BendersCut", "ChannelEdgeLoad", "ConflictWitness", "Feedbackv2",
     "RelocationQuote", "RoutingOutputV2", "RoutingResultV2", "ComponentPoseV2",
     "EngineCapabilities", "PlacementEngineV2", "PlacementPlanV2", "PlacementRequestV2",
-    "RoutingEngineV2", "RoutingRequestV2", "SubprocessEngineError", "SubprocessEngineV2",
+    "PourRealizationMode", "RoutingEngineV2", "RoutingRequestV2", "SubprocessEngineError", "SubprocessEngineV2",
     "assert_capabilities_compatible",
 ]

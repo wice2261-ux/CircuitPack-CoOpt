@@ -83,7 +83,7 @@ impl Request {
 pub fn describe() -> String {
     json!({"engine_name":env!("CARGO_PKG_NAME"),"engine_version":env!("CARGO_PKG_VERSION"),"protocol_version":"2.0","role":"routing",
 "semantic_capabilities":["certain_connectivity.v1","length_metric.trace_2d.v1","manufacturing_rules.v1","drill_geometry.slot.v1","layer_operation_policy.v1","preserved_features.v1","writeback_expressibility.v1"],
-"optimization_capabilities":["delta_transactions.v1","boundary_ports.v1","leaf_ripup.v1","trunk_ripup.v1","negotiated_congestion.v1","pareto_s2.v1","dp_beam_search.v1"], "supports_polygon_regions":true,"supports_typed_endpoints":true,"supports_rigid_rotation":false,"supports_benders_cuts":false,"supports_coupled_diff_pair":true,"supports_4layer_plane_fanout":true,"supports_local_window":true,"supports_witness_levels":["HEURISTIC_CONGESTION","OBSERVED_GEOM_VIOLATION","CAPACITY_CUT_PROOF"]}).to_string()
+"optimization_capabilities":["delta_transactions.v1","boundary_ports.v1","leaf_ripup.v1","trunk_ripup.v1","negotiated_congestion.v1","pareto_s2.v1","dp_beam_search.v1","verified_plane_fanout.v1","joint_package_escape.v1"], "supports_polygon_regions":true,"supports_typed_endpoints":true,"supports_rigid_rotation":false,"supports_benders_cuts":false,"supports_coupled_diff_pair":true,"supports_4layer_plane_fanout":true,"supports_local_window":true,"supports_witness_levels":["HEURISTIC_CONGESTION","OBSERVED_GEOM_VIOLATION","CAPACITY_CUT_PROOF"]}).to_string()
 }
 pub fn arr(v: &Value) -> &[Value] {
     v.as_array().map(Vec::as_slice).unwrap_or_default()
@@ -327,12 +327,16 @@ impl LayerOperationPolicy {
     }
 }
 
+fn includes(span: &Value, l: i64) -> bool {
+    arr(span).is_empty() || arr(span).iter().any(|x| x == l || x == 12)
+}
+pub(crate) fn on_layer(v: &Value, l: i64) -> bool {
+    includes(&v["layer_ids"], l)
+}
 pub fn via_land(v: &Value, l: i64) -> bool {
-    let contains =
-        |key: &str| arr(&v[key]).is_empty() || arr(&v[key]).iter().any(|x| x == l || x == 12);
     v["span_kind"] != "unknown_span"
-        && contains("layer_ids")
-        && contains("conductive_span")
+        && on_layer(v, l)
+        && includes(&v["conductive_span"], l)
         && !arr(&v["unused_inner_layers"]).iter().any(|x| x == l)
 }
 pub fn preserved(v: &Value) -> bool {

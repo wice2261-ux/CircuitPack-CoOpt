@@ -14,6 +14,7 @@ from .._timing import measure
 from ..protocol import BoardIRv2, ComponentPoseV2, Contractv2, PlacementPlanV2, RoutingResultV2
 from ..protocol import DefectDiff, DefectKey, LengthMetricKind, resolve_mobility_policies
 from ..protocol.board import ProtocolModel
+from ..protocol.spi import PourRealizationMode
 from ..protocol.constraints import policy_fixed_ids
 from ..protocol.rules import resolve_effective_rules
 from ..waivers import bottom_exemptions, effective_contract
@@ -21,6 +22,7 @@ from ._manufacturing import ViaPadInteraction as ViaPadInteraction
 from ._manufacturing import check_layer_operations, check_manufacturing, check_preserved, digest
 from .copper import CONTACT_TOL_MM, GEOMETRY_EPS_MM, copper_gap, copper_primitives, nearby_copper, track_length_mm
 from .views import ElectricalConnectivityView, IntendedTopologyView, RoutedLengthView
+from .pour import realize_pours_conservative
 
 _OVERLAP_AREA_MM2 = 1e-4
 _RIGID_TRANSLATION_TOL_MM = 1e-4
@@ -655,6 +657,7 @@ def audit_board_v2(
     board: BoardIRv2, placement: PlacementPlanV2 | None = None, routing: RoutingResultV2 | None = None,
     contract: Contractv2 | None = None, *, baseline_board: BoardIRv2 | None = None,
     target_nets=None, target_endpoints=(), rigid_edge_unlocks=(),
+    pour_realization_mode: PourRealizationMode = "disabled",
 ) -> AuditReportV2:
     """Audit proposed or current geometry in millimeters against the baseline board."""
     baseline = baseline_board if baseline_board is not None else board
@@ -682,7 +685,10 @@ def audit_board_v2(
                            pin_net_digest=digest(reported_pins), ambiguities=contract.ambiguities)
     outline, cutouts = _outline(board)
     _placement_checks(board, baseline, poses, contract, outline, cutouts, report, rigid_edge_unlocks)
-    copper = list(copper_primitives(board, poses, routing))
+    preview = (realize_pours_conservative(board, placement, routing, contract)
+               if pour_realization_mode == "conservative_preview" else None)
+    copper = list(copper_primitives(board, poses, routing, preview_fills=preview,
+                                    native_verified=pour_realization_mode == "native_verified"))
     rules = resolve_effective_rules(board, contract)
     check_preserved(board, baseline, routing, report)
     check_layer_operations(baseline, contract, routing, copper, report)

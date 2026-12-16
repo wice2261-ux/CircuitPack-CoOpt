@@ -14,11 +14,19 @@ pub(crate) struct Telemetry {
 
 #[derive(Default, Clone, Copy, serde::Serialize)]
 pub(crate) struct Metrics {
+    pub plane_fanout_vias: usize,
+    pub plane_islands_verified: usize,
+    pub plane_splits_detected: usize,
+    pub plane_fanout_fallbacks: usize,
     pub dp_backtrack_attempts: usize,
     pub dp_backtrack_commits: usize,
     expanded_nodes: usize,
     peak_labels: usize,
     anchor_count: usize,
+    pub joint_escape_clusters: usize,
+    pub joint_escape_commits: usize,
+    pub joint_escape_backtracks: usize,
+    pub joint_escape_pins_escaped: usize,
     pub escape_commits: usize,
     pub escape_rollbacks: usize,
     pub leaf_ripup_attempts: usize,
@@ -45,11 +53,19 @@ impl Metrics {
         })
     }
     pub fn merge(&mut self, m: Self) {
+        self.plane_fanout_vias += m.plane_fanout_vias;
+        self.plane_islands_verified += m.plane_islands_verified;
+        self.plane_splits_detected += m.plane_splits_detected;
+        self.plane_fanout_fallbacks += m.plane_fanout_fallbacks;
         self.dp_backtrack_attempts += m.dp_backtrack_attempts;
         self.dp_backtrack_commits += m.dp_backtrack_commits;
         self.expanded_nodes += m.expanded_nodes;
         self.peak_labels = self.peak_labels.max(m.peak_labels);
         self.anchor_count += m.anchor_count;
+        self.joint_escape_clusters += m.joint_escape_clusters;
+        self.joint_escape_commits += m.joint_escape_commits;
+        self.joint_escape_backtracks += m.joint_escape_backtracks;
+        self.joint_escape_pins_escaped += m.joint_escape_pins_escaped;
         self.escape_commits += m.escape_commits;
         self.escape_rollbacks += m.escape_rollbacks;
         self.leaf_ripup_attempts += m.leaf_ripup_attempts;
@@ -61,7 +77,9 @@ impl Metrics {
         self.multinet_repair_attempts += m.multinet_repair_attempts;
         self.multinet_repair_commits += m.multinet_repair_commits;
         self.congestion_history_updates += m.congestion_history_updates;
-        self.congestion_overused_cells_peak = self.congestion_overused_cells_peak.max(m.congestion_overused_cells_peak);
+        self.congestion_overused_cells_peak = self
+            .congestion_overused_cells_peak
+            .max(m.congestion_overused_cells_peak);
         self.s1_fallbacks += m.s1_fallbacks;
         self.s2_invocations += m.s2_invocations;
     }

@@ -27,6 +27,10 @@ pub(crate) struct Ledger {
 }
 #[derive(Default)]
 pub(crate) struct EscapeStats {
+    pub joint_escape_clusters: usize,
+    pub joint_escape_commits: usize,
+    pub joint_escape_backtracks: usize,
+    pub joint_escape_pins_escaped: usize,
     pub commits: usize,
     pub rollbacks: usize,
     pub conflicts: Vec<String>,
@@ -290,7 +294,7 @@ impl EscapeBundle {
     }
 }
 
-fn key(p: &Pad) -> String {
+pub(crate) fn key(p: &Pad) -> String {
     format!("{}:{}:{}:{:.6}:{:.6}", p.comp, p.id, p.number, p.p.0, p.p.1)
 }
 
@@ -311,7 +315,37 @@ fn independent(req: &Value, p: &Pad) -> bool {
             .any(|x| x["net"] == p.net && x["independent"] == true)
 }
 
+// Include non-target pads when measuring pitch, even in a local reroute.
+pub(crate) fn dense_pads(run: &Session, pads: &[Pad]) -> BTreeSet<String> {
+    let mut groups = BTreeMap::new();
+    for p in pads.iter().filter(|p| p.smd && p.layers.len() == 1) {
+        groups
+            .entry((&p.comp, p.layers[0]))
+            .or_insert_with(Vec::new)
+            .push(p);
+    }
+    let mut dense = BTreeSet::new();
+    for row in groups.values_mut().filter(|g| g.len() >= 3) {
+        row.sort_by(|a, b| a.p.0.total_cmp(&b.p.0));
+        for p in row.iter() {
+            let limit = 2.2 * (rule(run.req, &p.net).diameter + run.world.clearance(&p.net));
+            let start = row.partition_point(|q| q.p.0 < p.p.0 - limit);
+            if row[start..]
+                .iter()
+                .take_while(|q| q.p.0 <= p.p.0 + limit)
+                .filter(|q| q.net != p.net && distance(q.p, p.p) <= limit)
+                .nth(1)
+                .is_some()
+            {
+                dense.insert(key(p));
+            }
+        }
+    }
+    dense
+}
+
 struct Job<'a> {
+    realized: Option<&'a crate::pour::RealizedPlanes>,
     pad: &'a Pad,
     owner: String,
     share: bool,
@@ -321,7 +355,6 @@ struct Job<'a> {
     radius: f64,
     bottleneck: String,
     bundles: Vec<EscapeBundle>,
-    dof: usize,
 }
 const RAYS: [(f64, f64); 8] = [
     (1., 0.),
@@ -345,7 +378,13 @@ fn gap_to(p: Pt, shape: &Shape, r: f64) -> f64 {
     }
 }
 impl<'a> Job<'a> {
-    fn new(run: &Session, p: &'a Pad, plane: Option<i64>, peers: &[&Pad]) -> Option<Self> {
+    fn new(
+        run: &Session,
+        p: &'a Pad,
+        plane: Option<i64>,
+        peers: &[&Pad],
+        dense: bool,
+    ) -> Option<Self> {
         if p.layers.len() != 1
             || plane == Some(p.layers[0])
             || arr(&run.req["contract"]["diff_pairs"])
@@ -363,7 +402,13 @@ impl<'a> Job<'a> {
             .layers
             .iter()
             .copied()
-            .filter(|&k| k != l && plane.is_none_or(|z| z == k) && w.route_layer(&p.net, k))
+            .filter(|&k| {
+                k != l
+                    && plane.map_or_else(
+                        || w.route_layer(&p.net, k),
+                        |z| z == k && w.allows_drill_through(&p.net, k),
+                    )
+            })
             .collect();
         if layers.is_empty() {
             return None;
@@ -375,7 +420,11 @@ impl<'a> Job<'a> {
             return None;
         }
         let reach = pts.iter().map(|&q| distance(q, p.p)).fold(0., f64::max);
-        let radius = reach + 2. * r.diameter + 2. * w.clearance(&p.net);
+        let radius = if dense && plane.is_none() {
+            reach + 3. * r.diameter + 2.5 * w.clearance(&p.net)
+        } else {
+            reach + 2. * r.diameter + 2. * w.clearance(&p.net)
+        };
         let near = w
             .local_copper(l, Bounds::around(p.p, p.p, radius))
             .into_iter()
@@ -388,7 +437,13 @@ impl<'a> Job<'a> {
             // Probe actual exits. One close neighbour does not make a
             // constrained pad when several planar directions are still open.
             let tight = near.is_some_and(|(d, _)| d < reach + r.width);
-            let threshold = if tight { 3 } else { 2 };
+            let threshold = if dense {
+                5
+            } else if tight {
+                3
+            } else {
+                2
+            };
             let free = RAYS
                 .iter()
                 .filter(|&&d| {
@@ -424,6 +479,7 @@ impl<'a> Job<'a> {
         }
         let share = !independent(run.req, p);
         Some(Self {
+            realized: None,
             pad: p,
             owner: if share {
                 format!("shared:{}", key(p))
@@ -437,7 +493,6 @@ impl<'a> Job<'a> {
             radius,
             bottleneck: near.map_or_else(String::new, |(_, id)| id.into()),
             bundles: vec![],
-            dof: 0,
         })
     }
     fn stub(&self, w: &World, b: Pt, via_op: ViaOp) -> Option<RequiredGeometry> {
@@ -470,6 +525,22 @@ impl<'a> Job<'a> {
     }
     fn candidate(&self, w: &World, geo: RequiredGeometry, layers: &[i64]) -> Option<EscapeBundle> {
         let b = geo.site();
+        if let Some(realized) = self.realized {
+            if !layers.iter().any(|&l| {
+                realized
+                    .attach_island(l, &self.pad.net, b, self.rule.diameter * 0.5)
+                    .is_some()
+            }) {
+                return None;
+            }
+            return Some(EscapeBundle {
+                owner: self.owner.clone(),
+                net: self.pad.net.clone(),
+                geometry: geo,
+                exits: vec![],
+                truncated: false,
+            });
+        }
         let net = w.bind(&self.pad.net);
         let mut exits = Vec::new();
         let bucket = self.rule.diameter.max(self.rule.width);
@@ -508,7 +579,6 @@ impl<'a> Job<'a> {
     }
     fn refresh(&mut self, w: &World, view: &WorldView, plane: Option<i64>, deadline: Instant) {
         self.bundles.clear();
-        self.dof = 0;
         let p = self.pad;
         let r = self.rule;
         let net = w.bind(&p.net);
@@ -552,8 +622,7 @@ impl<'a> Job<'a> {
                 }
             }
         }
-        // First viable site per escape ray. Directional enumeration for
-        // each chosen site is complete, even when radial retries are bounded.
+        let mut rings = [Vec::new(), Vec::new(), Vec::new()];
         let step = (r.diameter * 0.25).max(r.width * 0.5);
         let mut seen = BTreeSet::new();
         for d in RAYS {
@@ -596,13 +665,17 @@ impl<'a> Job<'a> {
                     }
                 }
             }
-            for i in 0..=10 {
+            let mut previous = None;
+            let mut ring = 0;
+            for i in 0..=14 {
                 let b = if i == 0 {
                     self.contacts[0]
                 } else {
                     shift(origin, d, step * i as f64)
                 };
-                if distance(b, p.p) > self.radius
+                if previous
+                    .is_some_and(|q| distance(q, b) < 0.85 * r.diameter + w.clearance(&p.net))
+                    || distance(b, p.p) > self.radius
                     || !seen.insert(((b.0 * 1e3).round() as i64, (b.1 * 1e3).round() as i64))
                 {
                     continue;
@@ -614,60 +687,398 @@ impl<'a> Job<'a> {
                     .stub(w, b, ViaOp::NewVia)
                     .and_then(|g| self.candidate(w, g, &self.layers))
                 {
-                    self.bundles.push(bundle);
+                    rings[ring].push(bundle);
+                    previous = Some(b);
+                    ring += 1;
+                    if ring == rings.len() {
+                        break;
+                    }
+                }
+            }
+        }
+        // Interleave rings after taking the best site on each ray.
+        self.bundles.sort_by_key(rank);
+        // Preserve both kinds of zero-cost launch when many are available.
+        if self.bundles.len() > 4 {
+            if let Some(i) = self
+                .bundles
+                .iter()
+                .position(|b| b.geometry.via_op != self.bundles[0].geometry.via_op)
+            {
+                if i >= 4 {
+                    self.bundles.swap(3, i);
+                }
+            }
+            self.bundles.truncate(4);
+        }
+        for ring in &mut rings {
+            ring.sort_by_key(rank);
+        }
+        let reserve = rings[1].len().min(3) + rings[2].len().min(1);
+        let first = (12 - self.bundles.len() - reserve).min(rings[0].len());
+        self.bundles.extend(rings[0].drain(..first));
+        for i in 0..RAYS.len() {
+            for ring in [&rings[1], &rings[2], &rings[0]] {
+                if self.bundles.len() < 12 {
+                    if let Some(b) = ring.get(i) {
+                        self.bundles.push(b.clone());
+                    }
+                }
+            }
+        }
+        self.bundles.sort_by_key(rank);
+    }
+}
+
+fn segments(g: &RequiredGeometry) -> impl Iterator<Item = (Pt, Pt)> + '_ {
+    std::iter::once(g.contact_pt)
+        .chain(g.stub_segments.iter().copied())
+        .zip(g.stub_segments.iter().copied())
+}
+fn length(b: &EscapeBundle) -> f64 {
+    segments(&b.geometry).map(|(a, b)| distance(a, b)).sum()
+}
+fn rank(b: &EscapeBundle) -> (bool, i64, std::cmp::Reverse<usize>) {
+    (
+        b.geometry.via_op == ViaOp::NewVia,
+        (length(b) * 1e4).round() as i64,
+        std::cmp::Reverse(b.exits.len()),
+    )
+}
+
+// Existing copper was checked by refresh. Only new through lands and
+// drills need testing against the other bundle's incremental copper.
+fn compatible(
+    u: &Job,
+    a: &RequiredGeometry,
+    v: &Job,
+    b: &RequiredGeometry,
+    gap: f64,
+    drill_gap: f64,
+    hole: f64,
+) -> bool {
+    let same = u.pad.net == v.pad.net;
+    let d = distance(a.site(), b.site());
+    let new = ViaOp::NewVia;
+    if a.via_op == new && b.via_op == new {
+        if same && u.share && v.share && d <= 1e-6 {
+            return true;
+        }
+        if d + 1e-9
+            < ((u.rule.diameter + v.rule.diameter) * 0.5 + gap)
+                .max((u.rule.drill + v.rule.drill) * 0.5 + drill_gap)
+        {
+            return false;
+        }
+    }
+    if same {
+        return true;
+    }
+    if a.layer == b.layer
+        && segments(a).any(|(p, q)| {
+            segments(b).any(|(x, y)| {
+                segment_distance(p, q, x, y) + 1e-9 < (u.rule.width + v.rule.width) * 0.5 + gap
+            })
+        })
+    {
+        return false;
+    }
+    for (g, r, h, width) in [(a, u.rule, b, v.rule.width), (b, v.rule, a, u.rule.width)] {
+        if g.via_op == new
+            && segments(h).any(|(p, q)| {
+                segment_distance(p, q, g.site(), g.site()) + 1e-9
+                    < width * 0.5 + (r.diameter * 0.5 + gap).max(r.drill * 0.5 + hole)
+            })
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn envelope(j: &Job) -> Bounds {
+    let (mut x, mut y) = j.pad.p;
+    let (mut u, mut v) = j.pad.p;
+    for b in &j.bundles {
+        for &(a, c) in std::iter::once(&b.geometry.contact_pt).chain(&b.geometry.stub_segments) {
+            x = x.min(a);
+            y = y.min(c);
+            u = u.max(a);
+            v = v.max(c);
+        }
+    }
+    Bounds((x, y), (u, v))
+}
+const MAX_JOBS: usize = 20;
+type Domains = [u16; MAX_JOBS];
+type Picks = Vec<(usize, usize)>;
+
+#[derive(Default, Copy, Clone)]
+struct Cost {
+    vias: usize,
+    mm: f64,
+    dof: usize,
+}
+impl Cost {
+    fn key(self) -> (usize, i64, std::cmp::Reverse<usize>) {
+        (
+            self.vias,
+            (self.mm * 1e4).round() as i64,
+            std::cmp::Reverse(self.dof),
+        )
+    }
+}
+struct Search<'a, 'p> {
+    jobs: &'a [Job<'p>],
+    // One mask of surviving candidates per neighbour, indexed by (job, choice).
+    compat: Vec<Vec<Domains>>,
+    best: Picks,
+    cost: Cost,
+    deadline: Instant,
+    nodes: usize,
+    backtracks: usize,
+}
+fn shared(u: &Job, a: &EscapeBundle, v: &Job, b: &EscapeBundle) -> bool {
+    u.share
+        && v.share
+        && u.pad.net == v.pad.net
+        && a.geometry.via_op == ViaOp::NewVia
+        && b.geometry.via_op == ViaOp::NewVia
+        && distance(a.geometry.site(), b.geometry.site()) <= 1e-6
+}
+impl Search<'_, '_> {
+    fn visit(&mut self, domains: Domains, picks: &mut Picks, cost: Cost) -> bool {
+        if self.nodes >= 3000 || Instant::now() >= self.deadline {
+            return false;
+        }
+        self.nodes += 1;
+        let mut improved = picks.len() > self.best.len()
+            || (picks.len() == self.best.len() && cost.key() < self.cost.key());
+        if improved {
+            self.best.clone_from(picks);
+            self.cost = cost;
+        }
+        let upper = picks.len() + domains.iter().filter(|&&d| d != 0).count();
+        if upper < self.best.len()
+            || (upper == self.best.len()
+                && (cost.vias, cost.key().1) > (self.cost.vias, self.cost.key().1))
+        {
+            return improved;
+        }
+        let Some(i) = (0..self.jobs.len())
+            .filter(|&i| domains[i] != 0)
+            .min_by_key(|&i| (domains[i].count_ones(), &self.jobs[i].owner))
+        else {
+            return improved;
+        };
+        let job = &self.jobs[i];
+        // An exact partner landing now costs zero additional drills.
+        let mut free = 0u16;
+        for (a, b) in job.bundles.iter().enumerate() {
+            if domains[i] & (1 << a) != 0
+                && (b.geometry.via_op != ViaOp::NewVia
+                    || picks
+                        .iter()
+                        .any(|&(j, k)| shared(job, b, &self.jobs[j], &self.jobs[j].bundles[k])))
+            {
+                free |= 1 << a;
+            }
+        }
+        let mut mask = domains[i];
+        while mask != 0 {
+            if self.nodes >= 3000 || Instant::now() >= self.deadline {
+                return improved;
+            }
+            let preferred = mask & free;
+            let a = (if preferred != 0 { preferred } else { mask }).trailing_zeros() as usize;
+            mask &= !(1 << a);
+            let b = &job.bundles[a];
+            let unique = free & (1 << a) == 0;
+            let mut next = domains;
+            for (d, m) in next.iter_mut().zip(self.compat[i][a]) {
+                *d &= m;
+            }
+            picks.push((i, a));
+            if self.visit(
+                next,
+                picks,
+                Cost {
+                    vias: cost.vias + usize::from(unique),
+                    mm: cost.mm + length(b),
+                    dof: cost.dof + b.exits.len(),
+                },
+            ) {
+                improved = true
+            } else {
+                self.backtracks += 1
+            }
+            picks.pop();
+        }
+        if upper > self.best.len() {
+            let mut skip = domains;
+            skip[i] = 0;
+            if self.visit(skip, picks, cost) {
+                improved = true
+            } else {
+                self.backtracks += 1
+            }
+        }
+        improved
+    }
+}
+
+fn solve(
+    jobs: &mut [Job],
+    w: &World,
+    drill_gap: f64,
+    deadline: Instant,
+    stats: &mut EscapeStats,
+) -> Picks {
+    stats.joint_escape_clusters += 1;
+    let deadline = deadline.min(Instant::now() + std::time::Duration::from_millis(120));
+    // Two pads' radial grids need not coincide. Recheck the partner's
+    // landing, stub and island before offering an exact common site.
+    for i in 0..jobs.len() {
+        if Instant::now() >= deadline {
+            return vec![];
+        }
+        if !jobs[i].share {
+            continue;
+        }
+        let mut extra = Vec::new();
+        let u = &jobs[i];
+        for (j, v) in jobs.iter().enumerate() {
+            if i == j || !v.share || u.pad.net != v.pad.net {
+                continue;
+            }
+            for b in &v.bundles {
+                let site = b.geometry.site();
+                if b.geometry.via_op != ViaOp::NewVia
+                    || distance(site, u.pad.p) > u.radius
+                    || u.bundles
+                        .iter()
+                        .chain(&extra)
+                        .any(|c| distance(c.geometry.site(), site) <= 1e-6)
+                {
+                    continue;
+                }
+                if let Some(c) = u
+                    .stub(w, site, ViaOp::NewVia)
+                    .and_then(|g| u.candidate(w, g, &u.layers))
+                {
+                    extra.push(c);
                     break;
                 }
             }
         }
-        let rank = |b: &EscapeBundle| match b.geometry.via_op {
-            ViaOp::None => 0,
-            ViaOp::ShareExistingVia(_) => 1,
-            ViaOp::NewVia => 2,
-        };
-        self.bundles.sort_by(|a, b| {
-            rank(a).cmp(&rank(b)).then_with(|| {
-                distance(p.p, a.geometry.site()).total_cmp(&distance(p.p, b.geometry.site()))
-            })
-        });
-        self.dof = self
-            .bundles
-            .iter()
-            .flat_map(|b| b.exits.iter().map(|e| &e.class))
-            .collect::<BTreeSet<_>>()
-            .len()
-            + self.bundles.iter().filter(|b| b.exits.is_empty()).count();
+        if !extra.is_empty() {
+            extra.sort_by_key(rank);
+            extra.truncate(3);
+            jobs[i].bundles.truncate(12 - extra.len());
+            jobs[i].bundles.extend(extra);
+            jobs[i].bundles.sort_by_key(rank);
+        }
     }
+    let mut domains = [0; MAX_JOBS];
+    for (d, j) in domains.iter_mut().zip(jobs.iter()) {
+        *d = (1 << j.bundles.len()) - 1
+    }
+    let mut compat: Vec<_> = jobs
+        .iter()
+        .map(|j| vec![[0; MAX_JOBS]; j.bundles.len()])
+        .collect();
+    for (i, u) in jobs.iter().enumerate() {
+        if Instant::now() >= deadline {
+            return vec![];
+        }
+        for (j, v) in jobs[..i].iter().enumerate() {
+            let gap = w.clearance(&u.pad.net).max(w.clearance(&v.pad.net));
+            for (a, x) in u.bundles.iter().enumerate() {
+                for (b, y) in v.bundles.iter().enumerate() {
+                    if compatible(
+                        u,
+                        &x.geometry,
+                        v,
+                        &y.geometry,
+                        gap,
+                        drill_gap,
+                        w.hole_copper(),
+                    ) {
+                        compat[i][a][j] |= 1 << b;
+                        compat[j][b][i] |= 1 << a;
+                    }
+                }
+            }
+        }
+    }
+    let mut search = Search {
+        jobs,
+        compat,
+        best: vec![],
+        cost: Cost::default(),
+        deadline,
+        nodes: 0,
+        backtracks: 0,
+    };
+    search.visit(domains, &mut vec![], Cost::default());
+    stats.joint_escape_backtracks += search.backtracks;
+    search.best
 }
 
-// Both legs of a joint escape are staged in the same transaction. A
-// neighbouring same-component pad may share this site only if the branch
-// intent and both contact paths permit it.
-fn cluster(
-    j: &Job,
-    others: &[Job],
-    b: &EscapeBundle,
-    w: &World,
-) -> Option<(usize, RequiredGeometry)> {
-    if !j.share || b.geometry.via_op == ViaOp::None {
-        return None;
+fn commit(
+    tx: &mut Transaction,
+    w: &mut World,
+    jobs: &[Job],
+    picks: &[(usize, usize)],
+) -> Result<(), Rejection> {
+    let start = tx.delta().added.len();
+    tx.try_bundle(|tx| {
+        let mut created: Vec<(usize, usize, ObjectId)> = vec![];
+        let mut prior: Vec<(&str, Rule, Vec<Vertex>)> = Vec::new();
+        for &(i, a) in picks {
+            let j = &jobs[i];
+            let mut b = j.bundles[a].clone();
+            if let Some(&(_, _, id)) = created
+                .iter()
+                .find(|&&(k, c, _)| shared(j, &b, &jobs[k], &jobs[k].bundles[c]))
+            {
+                b.geometry.via_op = ViaOp::ShareExistingVia(id);
+            }
+            // Admission updates earlier holders. The new holder also needs
+            // its exits clipped against geometry staged before it in this trial.
+            for &(net, rule, ref path) in &prior {
+                if net != b.net && !b.exits.is_empty() {
+                    let gap = w.clearance(net).max(w.clearance(&b.net));
+                    b.exits
+                        .retain(|e| !blocks(e, path, rule, gap, w.hole_copper(), j.rule.width));
+                    if b.exits.is_empty() {
+                        return Err(Rejection::ReservationConflict);
+                    }
+                }
+            }
+            let target = b
+                .exits
+                .first()
+                .map_or(j.layers[0], |e| e.class.target_layer);
+            let path = b.geometry.path(target);
+            let next = admission(tx, w, &b.net, std::slice::from_ref(&path), j.rule)?;
+            prior.push((&j.pad.net, j.rule, path));
+            tx.stage_exits(next);
+            let id = b.stage(tx, j.rule)?;
+            if b.geometry.via_op == ViaOp::NewVia {
+                created.push((i, a, id.ok_or(Rejection::InvalidObject)?))
+            }
+        }
+        Ok(())
+    })?;
+    for obj in &tx.delta().added[start..] {
+        if obj.kind == ObjectKind::Via {
+            w.add_via(&obj.data)
+        } else {
+            w.add_track(&obj.data)
+        }
     }
-    let p = j.pad;
-    let site = b.geometry.site();
-    others
-        .iter()
-        .enumerate()
-        .filter(|(_, q)| {
-            q.share
-                && q.pad.comp == p.comp
-                && q.pad.net == p.net
-                && q.pad.layers == p.layers
-                && distance(q.pad.p, site) <= q.radius
-                && q.contacts
-                    .iter()
-                    .any(|&pt| gap_to(pt, &p.shape, p.radius) <= j.rule.width + w.clearance(&p.net))
-        })
-        .filter_map(|(i, q)| q.stub(w, site, ViaOp::None).map(|g| (i, g)))
-        .min_by(|a, b| distance(a.1.contact_pt, site).total_cmp(&distance(b.1.contact_pt, site)))
+    Ok(())
 }
 
 fn plan(
@@ -678,123 +1089,132 @@ fn plan(
     deadline: Instant,
     stats: &mut EscapeStats,
 ) -> usize {
-    let mut count = 0;
     let req = tx.view().request();
     let rules = ResolvedRule::new(req, &crate::geometry::active(&req["board"]));
-    let drill_gap = rules
-        .same
-        .max(rules.diff)
-        .max(rules.plated)
-        .max(rules.hole_copper);
+    let drill_gap = rules.same.max(rules.diff).max(rules.plated);
+    let mut count = 0;
     for j in &mut jobs {
         if Instant::now() >= deadline {
             break;
         }
-        j.refresh(w, &tx.view(), plane, deadline)
+        j.refresh(w, &tx.view(), plane, deadline);
     }
-    while !jobs.is_empty() && Instant::now() < deadline {
-        let idx = jobs
-            .iter()
-            .enumerate()
-            .min_by_key(|(_, j)| (j.dof, &j.owner))
-            .unwrap()
-            .0;
-        let job = jobs.swap_remove(idx);
-        let mut conflict = false;
-        let mut accepted = false;
-        for b in &job.bundles {
+    if Instant::now() >= deadline {
+        relinquish(tx, "", true);
+        return 0;
+    }
+    jobs.sort_by(|a, b| {
+        a.pad
+            .comp
+            .cmp(&b.pad.comp)
+            .then(a.pad.p.0.total_cmp(&b.pad.p.0))
+            .then(a.pad.p.1.total_cmp(&b.pad.p.1))
+            .then(a.owner.cmp(&b.owner))
+    });
+    let areas: Vec<_> = jobs.iter().map(envelope).collect();
+    let mut pending: BTreeSet<_> = (0..jobs.len()).collect();
+    let mut groups = vec![];
+    while let Some(first) = pending.pop_first() {
+        let mut group = vec![first];
+        let mut k = 0;
+        while k < group.len() {
             if Instant::now() >= deadline {
-                break;
+                relinquish(tx, "", true);
+                return 0;
             }
-            let target = b
-                .exits
-                .first()
-                .map_or(job.layers[0], |e| e.class.target_layer);
-            let mut paths = vec![b.geometry.path(target)];
-            let partner = cluster(&job, &jobs, b, w);
-            if let Some((_, g)) = &partner {
-                paths.push(g.path(target))
-            }
-            let Ok(next) = admission(tx, w, &b.net, &paths, job.rule) else {
-                conflict = true;
-                continue;
-            };
-            let start = tx.delta().added.len();
-            let staged = tx.try_bundle(|tx| {
-                tx.stage_exits(next);
-                let id = b.stage(tx, job.rule)?;
-                if let Some((i, mut g)) = partner {
-                    g.via_op = ViaOp::ShareExistingVia(id.ok_or(Rejection::InvalidObject)?);
-                    let joint = EscapeBundle {
-                        owner: jobs[i].owner.clone(),
-                        geometry: g,
-                        ..b.clone()
-                    };
-                    joint.stage(tx, job.rule)?;
-                    return Ok(Some(i));
-                }
-                Ok(None)
-            });
-            let Ok(partner_index) = staged else {
-                stats.rollbacks += 1;
-                continue;
-            };
-            count += 1;
-            if let Some(i) = partner_index {
-                jobs.swap_remove(i);
-                count += 1;
-            }
-            for obj in &tx.delta().added[start..] {
-                if obj.kind == ObjectKind::Via {
-                    w.add_via(&obj.data)
+            let i = group[k];
+            k += 1;
+            let u = &jobs[i];
+            pending.retain(|&j| {
+                let v = &jobs[j];
+                let gap = drill_gap
+                    .max(w.clearance(&u.pad.net))
+                    .max(w.clearance(&v.pad.net))
+                    + u.rule.diameter.max(v.rule.diameter);
+                let expand = |b: Bounds| Bounds::around(b.0, b.1, gap);
+                if expand(areas[i]).intersects(expand(areas[j])) {
+                    group.push(j);
+                    false
                 } else {
-                    w.add_track(&obj.data)
+                    true
                 }
-            }
-            // Invalidate only jobs whose site or launch neighbourhood can
-            // intersect one of the added swept objects.
-            for j in &mut jobs {
-                let gap = w
-                    .clearance(&b.net)
-                    .max(w.clearance(&j.pad.net))
-                    .max(drill_gap);
-                let area = Bounds::around(
-                    j.pad.p,
-                    j.pad.p,
-                    j.radius + gap + j.rule.diameter.max(j.rule.width) + j.rule.width,
-                );
-                if tx.delta().added[start..].iter().any(|obj| {
-                    if !obj.bounds.intersects(area) {
-                        return false;
-                    }
-                    // A new shareable site creates DOF even when it does
-                    // not conflict with any previously sampled ray.
-                    if obj.kind == ObjectKind::Via && j.share && j.pad.net == b.net {
-                        return true;
-                    }
-                    let sweep = Bounds::around(
-                        obj.bounds.0,
-                        obj.bounds.1,
-                        gap + j.rule.diameter.max(j.rule.width) * 0.5,
-                    );
-                    j.bundles.iter().any(|candidate| {
-                        let g = &candidate.geometry;
-                        sweep.intersects(Bounds::around(g.contact_pt, g.site(), 0.))
-                            || candidate
-                                .exits
-                                .iter()
-                                .any(|e| sweep.intersects(Bounds::around(e.from, e.to, 0.)))
-                    })
-                }) {
-                    j.refresh(w, &tx.view(), plane, deadline)
-                }
-            }
-            accepted = true;
+            });
+        }
+        group.sort_unstable();
+        groups.extend(group.chunks(MAX_JOBS).map(|c| c.to_vec()));
+    }
+    let mut slots: Vec<_> = jobs.into_iter().map(Some).collect();
+    let initial = tx.delta().added.len();
+    for group in groups {
+        if Instant::now() >= deadline {
             break;
         }
-        if !accepted && conflict {
-            stats.conflicts.push(job.pad.net.clone());
-            denied(tx, &job.pad.net);
+        let mut chunk: Vec<_> = group.iter().map(|&i| slots[i].take().unwrap()).collect();
+        // Lazy invalidation also covers sites made shareable by an earlier chunk.
+        for j in &mut chunk {
+            if tx.delta().added[initial..].iter().any(|o| {
+                let gap = drill_gap
+                    .max(rules.hole_copper)
+                    .max(w.clearance(&j.pad.net))
+                    .max(w.clearance(s(&o.data["net"])));
+                o.bounds.intersects(Bounds::around(
+                    j.pad.p,
+                    j.pad.p,
+                    j.radius + gap + j.rule.diameter + j.rule.width,
+                ))
+            }) {
+                j.refresh(w, &tx.view(), plane, deadline)
+            }
+        }
+        let mut order = vec![(0, 0)];
+        if chunk.len() > 1 {
+            order = solve(&mut chunk, w, drill_gap, deadline, stats);
+            if order.is_empty() {
+                continue;
+            }
+            if commit(tx, w, &chunk, &order).is_ok() {
+                count += order.len();
+                stats.joint_escape_commits += 1;
+                stats.joint_escape_pins_escaped += order.len();
+                continue;
+            }
+            stats.rollbacks += 1;
+        }
+        let mut changed = false;
+        for (i, a) in order {
+            let preferred = if changed {
+                let site = chunk[i].bundles[a].geometry.site();
+                chunk[i].refresh(w, &tx.view(), plane, deadline);
+                chunk[i]
+                    .bundles
+                    .iter()
+                    .position(|b| distance(b.geometry.site(), site) <= 1e-6)
+            } else {
+                (a < chunk[i].bundles.len()).then_some(a)
+            };
+            let mut conflict = false;
+            for k in preferred
+                .into_iter()
+                .chain((0..chunk[i].bundles.len()).filter(|&k| Some(k) != preferred))
+            {
+                if Instant::now() >= deadline {
+                    break;
+                }
+                match commit(tx, w, &chunk, &[(i, k)]) {
+                    Ok(()) => {
+                        count += 1;
+                        changed = true;
+                        conflict = false;
+                        break;
+                    }
+                    Err(Rejection::ReservationConflict) => conflict = true,
+                    Err(_) => stats.rollbacks += 1,
+                }
+            }
+            if conflict {
+                stats.conflicts.push(chunk[i].pad.net.clone());
+                denied(tx, &chunk[i].pad.net);
+            }
         }
     }
     if Instant::now() >= deadline {
@@ -803,23 +1223,50 @@ fn plan(
     count
 }
 
-pub(crate) fn allocate(run: &mut Session, pads: &[&Pad], plane: Option<i64>) -> EscapeStats {
+pub(crate) fn allocate(
+    run: &mut Session,
+    pads: &[&Pad],
+    plane: Option<i64>,
+    dense: &BTreeSet<String>,
+    deadline: Instant,
+) -> EscapeStats {
+    if Instant::now() >= deadline {
+        return EscapeStats::default();
+    }
     let mut stats = EscapeStats::default();
+    let realized = plane.filter(|_| crate::pour::enabled(run.req)).map(|l| {
+        let pours = crate::pour::plane_pours(run.req, &run.world, &[l]);
+        crate::pour::RealizedPlanes::build(run.req, &run.world, &pours)
+    });
     let jobs: Vec<_> = pads
         .iter()
-        .take_while(|_| Instant::now() < run.deadline)
-        .filter_map(|&p| Job::new(run, p, plane, pads))
+        .take_while(|_| Instant::now() < deadline)
+        .filter_map(|&p| {
+            Job::new(
+                run,
+                p,
+                plane,
+                pads,
+                plane.is_none() && !dense.is_empty() && dense.contains(&key(p)),
+            )
+        })
+        .map(|mut j| {
+            j.realized = realized.as_ref();
+            j
+        })
         .collect();
-    if jobs.is_empty() || Instant::now() >= run.deadline {
+    if jobs.is_empty() || Instant::now() >= deadline {
         return stats;
     }
     let mut base = ImmutableBase::resume(run.req, &run.escapes, Some((&run.tracks, &run.vias)));
     let mut tx = base.begin();
     let mut w = run.world.clone();
-    let count = plan(&mut tx, &mut w, jobs, plane, run.deadline, &mut stats);
+    let count = plan(&mut tx, &mut w, jobs, plane, deadline, &mut stats);
     let ids: BTreeSet<_> = tx.delta().added.iter().map(|o| o.id).collect();
     if tx.commit().is_err() {
         stats.rollbacks += count;
+        stats.joint_escape_commits = 0;
+        stats.joint_escape_pins_escaped = 0;
         return stats;
     }
     base.publish_ledger(&mut run.escapes);
@@ -901,7 +1348,10 @@ pub(crate) fn transitions(
 
 fn publish_entry(
     run: &mut Session,
-    state: (&mut ImmutableBase<'_>, &mut crate::views::ElectricalConnectivityView),
+    state: (
+        &mut ImmutableBase<'_>,
+        &mut crate::views::ElectricalConnectivityView,
+    ),
     pad: &Pad,
     pads: &[&Pad],
     r: Rule,
@@ -976,7 +1426,11 @@ fn publish_entry(
 }
 
 pub(crate) fn recover_pad_entries(
-    run: &mut Session, n: &str, pads: &[&Pad], missing: &[&Pad], r: Rule,
+    run: &mut Session,
+    n: &str,
+    pads: &[&Pad],
+    missing: &[&Pad],
+    r: Rule,
 ) -> bool {
     use crate::views::{pad_key, ElectricalConnectivityView as View};
     let Some(width) = r.neck_width else {
@@ -998,8 +1452,13 @@ pub(crate) fn recover_pad_entries(
     for p in pads {
         *counts.entry(roots[&pad_key(p)]).or_insert(0usize) += 1;
     }
-    let others = pads.iter().filter(|p| !missing.iter().any(|q| std::ptr::eq(**p, *q)));
-    let jobs: Vec<_> = missing.iter().chain(others).copied()
+    let others = pads
+        .iter()
+        .filter(|p| !missing.iter().any(|q| std::ptr::eq(**p, *q)));
+    let jobs: Vec<_> = missing
+        .iter()
+        .chain(others)
+        .copied()
         .filter(|p| counts[&roots[&pad_key(p)]] == 1)
         .collect();
     for p in jobs {
@@ -1344,6 +1803,7 @@ mod tests {
         let mut w = World::new(&req);
         let r = rule(&req, &pad.net);
         let mut job = Job {
+            realized: None,
             pad,
             owner: key(pad),
             share: false,
@@ -1353,7 +1813,6 @@ mod tests {
             radius: 2.,
             bottleneck: String::new(),
             bundles: vec![],
-            dof: 0,
         };
         // Simulate a stale candidate list. Only the transaction sees the
         // foreign track at the first proposed landing.
@@ -1408,8 +1867,8 @@ mod tests {
         let pads = crate::geometry::pads(&req);
         let peers: Vec<_> = pads.iter().collect();
         assert_eq!(peers.len(), 2);
-        assert!(Job::new(&run, peers[0], None, &[]).is_some());
-        assert!(Job::new(&run, peers[0], None, &peers).is_none());
+        assert!(Job::new(&run, peers[0], None, &[], false).is_some());
+        assert!(Job::new(&run, peers[0], None, &peers, false).is_none());
     }
     #[test]
     fn plane_escapes_reuse_a_shared_junction_unless_independent() {
