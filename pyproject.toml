@@ -9,21 +9,23 @@ description = "Bidirectional hardware pack and placement-routing co-optimization
 readme = "README.md"
 requires-python = ">=3.11"
 license = { file = "LICENSE" }
-dependencies = ["pydantic>=2.0"]
+dependencies = ["pydantic>=2.0", "shapely>=2.0", "numpy>=1.26", "ortools>=9.10"]
 
 [project.optional-dependencies]
 dev = ["pytest>=8.0"]
 
 [project.scripts]
 cpco = "cpco.cli:main"
+coopt-v2 = "coopt_v2.cli:main"
 
 [tool.setuptools.packages.find]
-where = ["src", "."]
-include = ["cpco", "cpco.*", "plugins_examples"]
+where = ["src", "nextgen_engine/python", "."]
+include = ["cpco", "cpco.*", "coopt_v2", "coopt_v2.*", "plugins_examples"]
 namespaces = false
 
 [tool.setuptools.package-data]
 cpco = ["viz/templates/*.html"]
+coopt_v2 = ["viz/templates/*.html"]
 
 [tool.pytest.ini_options]
-testpaths = ["tests"]
+testpaths = ["tests", "nextgen_engine/tests"]

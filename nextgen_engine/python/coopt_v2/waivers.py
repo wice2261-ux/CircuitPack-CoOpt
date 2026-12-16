@@ -2,7 +2,7 @@
 
 import re
 
-from .protocol import BoardIRv2, Contractv2
+from .protocol import BoardIRv2, Contractv2, NeckDownPolicyV2, WidthProfileV2
 
 
 def eligible_passives(board: BoardIRv2, contract: Contractv2) -> set[str]:
@@ -52,7 +52,7 @@ def effective_contract(board: BoardIRv2, contract: Contractv2) -> Contractv2:
     """Return a private, idempotent view. Duplicate precedents never stack."""
     if not contract.equity_waivers:
         return contract
-    groups, extra_vias, relax = set(), set(), {}
+    groups, extra_vias, relax, neck_classes = set(), set(), {}, {}
     layers = []
     refs = {ref: c.id for c in board.components for ref in (c.designator, c.id)}
     for waiver in contract.equity_waivers:
@@ -62,6 +62,13 @@ def effective_contract(board: BoardIRv2, contract: Contractv2) -> Contractv2:
             groups.update(waiver.target_refs)
         elif waiver.waived_rule == "allow_extra_diff_via":
             extra_vias.update(waiver.target_refs)
+        elif waiver.waived_rule == "allow_power_neck_down":
+            min_w = waiver.parameters.get("min_width_mm", 0.20)
+            max_l = waiver.parameters.get("max_length_mm", 1.0)
+            if (type(min_w) in (int, float) and 0.15 <= min_w <= 0.5
+                    and type(max_l) in (int, float) and 0.2 <= max_l <= 1.5):
+                for name in waiver.target_refs:
+                    neck_classes[name] = (float(min_w), float(max_l))
         elif waiver.waived_rule == "relax_decoupling_mm":
             delta = waiver.parameters.get("delta_mm", .5)
             if type(delta) in (int, float) and 0 < delta <= .5:
@@ -77,6 +84,27 @@ def effective_contract(board: BoardIRv2, contract: Contractv2) -> Contractv2:
         if key in relax:
             pair = pair.model_copy(update={"max_dist_mm": pair.max_dist_mm + relax[key]})
         decoupling.append(pair)
+    net_classes = []
+    for nc in contract.net_classes:
+        if nc.name in neck_classes and nc.width_mm > 0.25 and (
+            nc.width_profile is None or nc.width_profile.neck_down is None
+        ):
+            min_w, max_l = neck_classes[nc.name]
+            min_w = min(min_w, nc.width_mm)
+            nc = nc.model_copy(update={
+                "width_profile": WidthProfileV2(
+                    nominal_width_mm=nc.width_mm,
+                    neck_down=NeckDownPolicyV2(
+                        min_width_mm=min_w,
+                        max_length_mm=max_l,
+                        min_clearance_mm=None,
+                        provenance="equity_waiver_pad_entry",
+                    ),
+                    enforcement="strict",
+                    provenance="equity_waiver_pad_entry",
+                )
+            })
+        net_classes.append(nc)
     return contract.model_copy(update={
         "equity_waivers": layers,
         "module_groups": [g.model_copy(update={"mode": "elastic"}) if g.pack_id in groups else g
@@ -84,4 +112,5 @@ def effective_contract(board: BoardIRv2, contract: Contractv2) -> Contractv2:
         "diff_pairs": [p.model_copy(update={"max_vias": p.max_vias + 1}) if p.name in extra_vias else p
                        for p in contract.diff_pairs],
         "decoupling": decoupling,
+        "net_classes": net_classes,
     })

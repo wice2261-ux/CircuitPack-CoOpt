@@ -224,12 +224,31 @@ def _coopt_cli(args: argparse.Namespace) -> tuple[dict, str]:
         routing_engine_spec=args.routing_engine, max_iterations=args.iterations, out_dir=args.out_dir,
         write_back=args.write_back, replace_unlocked_routes=not args.keep_existing_routes,
         emit_report_html=not args.no_report, run_validate=args.validate,
+        time_budget_s=args.time_budget, placer_mode=args.placer, repour_mode=args.repour,
+        agent_mode=args.agent_mode, agent_intents=tuple(args.agent_intent),
+        review_rounds=args.review_rounds, agent_harness_dir=args.agent_harness_dir,
     )
     lines = [
-        f"{report.project_name} co-optimization",
+        f"{report.project_name} co-optimization ({report.engine_backend})",
         f"Best iteration {report.best_iteration} | score {report.baseline_metrics.composite_score:.2f}"
         f" → {report.best_metrics.composite_score:.2f} | routed {report.best_metrics.routed_ratio:.1%}",
     ]
+    if report.connected_endpoints is not None and report.total_endpoints is not None:
+        lines.append(
+            f"Endpoints  {report.connected_endpoints}/{report.total_endpoints} "
+            f"({(report.endpoint_connectivity_ratio or 0.0):.1%}) | Tier-0 {report.tier0_violations}"
+        )
+    if report.repour_summary and report.repour_summary.get("status") not in (None, "off"):
+        lines.append(
+            f"Re-pour  {report.repour_summary.get('status')} "
+            f"(agree={report.repour_summary.get('connectivity_agreement')})"
+        )
+    if report.agent_loop:
+        al = report.agent_loop
+        lines.append(
+            f"Agent ({al['mode']})  tokens={al['total_tokens']} "
+            f"(calls={al['total_api_calls']}, estimated={al['estimated']}) | verdict={al['downstream_verdict']}"
+        )
     if report.writeback_pcb_path:
         lines.append(f"PCB  {report.writeback_pcb_path}")
     if report.report_html_path:
@@ -349,6 +368,13 @@ def _parser() -> argparse.ArgumentParser:
     coopt.add_argument("--placement-engine", default="builtin")
     coopt.add_argument("--routing-engine", default="builtin")
     coopt.add_argument("--iterations", type=_positive_iterations, default=3)
+    coopt.add_argument("--time-budget", type=float, default=45.0)
+    coopt.add_argument("--placer", choices=("cpsat", "port_channel"), default="cpsat")
+    coopt.add_argument("--repour", choices=("auto", "native", "off"), default="auto")
+    coopt.add_argument("--agent-mode", choices=("off", "rule", "api", "harness"), default="off")
+    coopt.add_argument("--agent-intent", action="append", default=[])
+    coopt.add_argument("--review-rounds", type=int, default=1)
+    coopt.add_argument("--agent-harness-dir", type=Path)
     coopt.add_argument("--out-dir", type=Path)
     coopt.add_argument("--write-back", action="store_true")
     coopt.add_argument("--keep-existing-routes", action="store_true")

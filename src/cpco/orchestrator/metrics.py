@@ -2,6 +2,10 @@
 
 from itertools import combinations
 from math import hypot
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from coopt_v2.eval.auditor import AuditReportV2
 
 from pydantic import BaseModel
 
@@ -52,6 +56,7 @@ def evaluate_iteration(
     contract: ConstraintContract,
     *,
     elapsed_ms: float = 0.0,
+    audit: "AuditReportV2 | None" = None,
 ) -> IterationMetrics:
     """Measure geometry from the result and connectivity status from routing feedback."""
     poses = {pose.comp_id: pose for pose in placement.poses}
@@ -105,11 +110,24 @@ def evaluate_iteration(
     vias = len(result.vias)
     diff_pairs = len(feedback.diff_pair_violations)
     hotspots = len(feedback.congestion_hotspots)
+    congestion_penalty = hotspots
+    if audit is not None:
+        # Exact polygons and permitted overhangs supersede the SPI bounding-box estimates.
+        overlaps = len(audit.overlap_pairs)
+        outside = len(audit.out_of_board_comps)
+        keepouts = len(audit.component_keepout_violations) + len(audit.copper_keepout_violations)
+        layer_violations = len(audit.layer_policy_violations)
+        decoupling_total = len(audit.decoupling_reports)
+        decoupling_passes = sum(d.geom_pass and d.routed_pass for d in audit.decoupling_reports)
+        decoupling_ratio = decoupling_passes / decoupling_total if decoupling_total else 1.0
+        # The search enriches the winner's witness list. Penalize each unresolved
+        # net once so identical copper scores equally before and after enrichment.
+        congestion_penalty = len(set(audit.unrouted_nets))
     board_span = (outline.max_x_mm - outline.min_x_mm + outline.max_y_mm - outline.min_y_mm
                   if outline else 1.0)
     score = (routed_ratio * 50 + decoupling_ratio * 20 + 30
              - 4 * overlaps - 6 * keepouts - 8 * outside - 5 * layer_violations
-             - 4 * diff_pairs - 2 * hotspots
+             - 4 * diff_pairs - 2 * congestion_penalty
              - min(2.0, vias * 0.02) - min(3.0, track_length / max(1.0, board_span) * 0.1))
     return IterationMetrics(
         iteration=placement.iteration, placement_engine=placement.engine_name, routing_engine=result.engine_name,

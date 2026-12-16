@@ -221,6 +221,12 @@ def _observations(board, contract, plan, output, audit):
             layer_ids=previous.layer_ids if previous else [], region_bbox=previous.region_bbox if previous else bounds,
             suggested_actions=previous.suggested_actions if previous else ["reroute_branch", "relocate_passive"],
         ))
+    from ..advisor.engine import blocking_nets_for_witness
+    for idx, witness in enumerate(observations):
+        if witness.kind in {"unconnected_endpoint", "pad_escape_blocked", "diff_pair_sweep_blocked"} and not witness.blocking_object_ids:
+            obj_ids, _ = blocking_nets_for_witness(board, output.result, witness)
+            if obj_ids:
+                observations[idx] = witness.model_copy(update={"blocking_object_ids": obj_ids})
     return observations
 
 
@@ -509,6 +515,15 @@ class CounterfactualOrchestratorV2:
         def budget_left():
             return trial_budget is None or len(best.trials) < trial_budget
 
+        # Low-cost untouched-copper harvest: directly connect any unrouted net that fits
+        # without ripping up existing copper before spending counterfactual placement trials.
+        if (target_nets is None and len(board.components) >= 10 and best.audit.unconnected_endpoints
+                and self.router.describe().supports_local_window and budget_left()
+                and deadline - monotonic() > 6.0):
+            self._harvest_frozen_direct_routes(best, board, contract, target_endpoints, deadline, budget_left)
+            if best.audit is not initial_audit:
+                best.routing.feedback.witnesses = _observations(board, contract, best.placement, best.routing, best.audit)
+
         from ..placer.scoped_master_slave import proven_cuts, solve_scoped_master_slave
 
         previous_counts, tabu = {}, set()
@@ -629,7 +644,8 @@ class CounterfactualOrchestratorV2:
                         and best.audit.lexicographic_key()[1] and monotonic() < stop):
                     failed = [item["action"] for item in best.trials[first_trial:]]
                     waiver = advisor.issue_equity_waiver(_docket_board(board, best.placement), contract, top,
-                                                         failed, advisor.config.design_intents)
+                                                         failed, advisor.config.design_intents,
+                                                         routing=best.routing.result, audit=best.audit)
                     if waiver and monotonic() < stop:
                         accepted = self._try_waiver(best, request, top, waiver, stop)
                         # The equity trial has a different explicit permission set. Keep the
@@ -893,6 +909,35 @@ class CounterfactualOrchestratorV2:
                                   channel_scores, score_window)
         return checked, ranked, scorer, score_window
 
+    def _harvest_frozen_direct_routes(self, best, board, contract, target_endpoints, deadline, budget_left):
+        """Route unrouted nets one-by-one over frozen copper with full-board freedom."""
+        cap_deadline = min(deadline, monotonic() + 3.5)
+        unrouted = list(dict.fromkeys(best.audit.unrouted_nets))[:6]
+        for net in unrouted:
+            remaining = cap_deadline - monotonic()
+            if remaining < 0.15 or not budget_left():
+                break
+            entry = dict(round=0, action="harvest_direct_route", accepted=False, nets=[net],
+                         score=None, witness=None, deltas={}, rejection_reason="")
+            best.trials.append(entry)
+            try:
+                routing, audit = route_and_audit(
+                    self.router, board, contract, best.placement, None, target_endpoints,
+                    affected_nets=[net], previous=best.routing.result, window=None, iteration=0,
+                    unlocks=best.rigid_edge_unlocks, time_budget_s=min(1.5, remaining),
+                    stop=cap_deadline, pour_realization_mode=self.pour_realization_mode,
+                )
+            except TimeoutError:
+                entry["rejection_reason"] = "timeout"
+                continue
+            accept, reason, deltas = accepts_trial(best.audit, audit, best.source_audit)
+            improved = accept and audit.connected_endpoints > best.audit.connected_endpoints
+            entry.update(accepted=improved, score=audit.lexicographic_key(), deltas=deltas,
+                         rejection_reason="" if improved else reason or "no_connectivity_gain")
+            if improved:
+                best.working_branch = Solution(best.placement, routing, audit, best.rigid_edge_unlocks)
+                best.promote()
+
     def _try_waiver(self, best, request, witness, waiver, deadline):
         from ..placer.cpsat_placer import CPSATPlacementEngineV2, NoLegalPlacement
 
@@ -902,31 +947,35 @@ class CounterfactualOrchestratorV2:
             "equity_waivers": [*request.contract.equity_waivers, active],
         })
         board = request.board
-        local = request.model_copy(update={
-            "contract": contract,
-            "local_window": _joint_window(board, contract, best.placement, witness),
-            "time_budget_s": max(0.001, min(3, (deadline - monotonic()) / 2)),
-        })
         event = best.advisor_decisions[-1]
         event.applied = True
         action = f"equity:{waiver.waived_rule}"
         entry = dict(round=request.iteration, action=action, accepted=False, nets=request.target_nets,
                      score=None, witness=witness.signature, deltas={}, rejection_reason="")
         best.trials.append(entry)
-        try:
-            with measure("placement_ms"):
-                plan = CPSATPlacementEngineV2().place(local)
-        except NoLegalPlacement:
-            entry["rejection_reason"] = "no_legal_placement"
-            return None
+        if waiver.waived_rule == "allow_power_neck_down":
+            plan = best.placement
+        else:
+            local = request.model_copy(update={
+                "contract": contract,
+                "local_window": _joint_window(board, contract, best.placement, witness),
+                "time_budget_s": max(0.001, min(3, (deadline - monotonic()) / 2)),
+            })
+            try:
+                with measure("placement_ms"):
+                    plan = CPSATPlacementEngineV2().place(local)
+            except NoLegalPlacement:
+                entry["rejection_reason"] = "no_legal_placement"
+                return None
         remaining = deadline - monotonic()
         if remaining <= 0:
             entry["rejection_reason"] = "timeout"
             return None
+        route_budget = min(12., .8 * remaining) if waiver.waived_rule == "allow_power_neck_down" else min(2., .8 * remaining)
         routing, audit = route_and_audit(
             self.router, board, contract, plan, request.target_nets, request.target_endpoints,
             pour_realization_mode=self.pour_realization_mode,
-            iteration=request.iteration, time_budget_s=min(2., .8 * remaining), unlocks=best.rigid_edge_unlocks,
+            iteration=request.iteration, time_budget_s=route_budget, unlocks=best.rigid_edge_unlocks,
         )
         score = entry["score"] = audit.lexicographic_key()
         accept, reason, entry["deltas"] = accepts_trial(best.audit, audit, best.source_audit)
@@ -980,6 +1029,12 @@ class CounterfactualOrchestratorV2:
             close = self._competing_branches(board, contract, nets, active)
             if close:
                 candidates.append(Trial("reroute_branch", plan, nets | close, unlocks))
+            from ..advisor.engine import blocking_nets_for_witness
+            _, bnets = blocking_nets_for_witness(board, best.routing.result, witness)
+            dp_nets = {n for pair in contract.diff_pairs for n in (pair.positive_net, pair.negative_net)}
+            safe_blockers = [n for n in bnets if n in active and n not in nets and n not in dp_nets][:4]
+            if safe_blockers:
+                candidates.append(Trial("reroute_branch", plan, nets | set(safe_blockers), unlocks))
         poses = pose_map(board, plan)
         refs = component_refs(board)
         x0, y0, x1, y1 = witness.region_bbox.bounds

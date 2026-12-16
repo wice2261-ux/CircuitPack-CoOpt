@@ -1,0 +1,281 @@
+import json
+from pathlib import Path
+
+from coopt_v2.adapters import load_board_v2
+from coopt_v2.eval.auditor import AuditReportV2, audit_board_v2
+from coopt_v2.protocol import (
+    BoardIRv2, ComponentV2, Contractv2, EquityWaiver, NetClassV2, PadV2,
+    PlacementPlanV2, RoutingResultV2,
+)
+from cpco.cli import main
+from cpco.orchestrator import run_coopt_project
+from cpco.llm.agent_loop import (
+    compile_upstream_semantic_contract, create_shared_agent_client, review_downstream_audit,
+)
+
+
+def test_builtin_and_minimal_engine_selection():
+    from cpco.engines import (
+        CoOptV2PlacementEngine, CoOptV2RoutingEngine, MinimalPlacementEngine, MinimalRoutingEngine,
+    )
+    from cpco.spi import load_placement_engine, load_routing_engine
+
+    assert isinstance(load_placement_engine("builtin"), CoOptV2PlacementEngine)
+    assert isinstance(load_routing_engine("builtin"), CoOptV2RoutingEngine)
+    assert isinstance(load_placement_engine("minimal"), MinimalPlacementEngine)
+    assert isinstance(load_routing_engine("minimal"), MinimalRoutingEngine)
+
+
+def test_keepout_feedback_steers_legalized_escape():
+    from cpco.ir import BBox2D, BoardIR, ComponentInstance, ConstraintContract, KeepoutZone
+    from cpco.orchestrator.metrics import evaluate_iteration
+    from cpco.spi import (
+        CongestionHotspot, PlacementRequest, RoutingFeedback, RoutingOutput, RoutingResult,
+        load_placement_engine,
+    )
+
+    body = BBox2D(min_x_mm=-0.5, min_y_mm=-0.5, max_x_mm=0.5, max_y_mm=0.5)
+    obstacle = BBox2D(min_x_mm=8, min_y_mm=8, max_x_mm=12, max_y_mm=12)
+    board = BoardIR(
+        project_name="Symmetric escape",
+        board_outline_bbox=BBox2D(min_x_mm=0, min_y_mm=0, max_x_mm=20, max_y_mm=20),
+        components=[
+            ComponentInstance(id="free", designator="X1", x_mm=10, y_mm=10, courtyard_bbox=body),
+            ComponentInstance(id="fixed", designator="X2", x_mm=3, y_mm=3, locked=True, courtyard_bbox=body),
+        ],
+        keepouts=[KeepoutZone(id="excluded", bbox=obstacle, prohibit_types=["COMPONENT"])],
+    )
+    contract = ConstraintContract()
+    placer = load_placement_engine("builtin")
+    baseline = placer.place(PlacementRequest(board=board, contract=contract))
+    start = next(p for p in baseline.poses if p.comp_id == "free")
+    # Request the opposite exit regardless of the solver's tie-breaking order.
+    dx = -3.0 if start.x_mm >= 10 else 3.0
+    feedback = RoutingFeedback(congestion_hotspots=[CongestionHotspot(
+        bbox=obstacle, blocking_components=["X1"], push_vectors_mm={"X1": (dx, 0)},
+    )])
+    steered = placer.place(PlacementRequest(board=board, contract=contract, feedback=feedback))
+    end = next(p for p in steered.poses if p.comp_id == "free")
+    assert (end.x_mm - 10) * dx > 0
+    empty = RoutingOutput(result=RoutingResult(engine_name="empty"), feedback=RoutingFeedback())
+    for plan in (baseline, steered):
+        metrics = evaluate_iteration(board, plan, empty, contract)
+        assert metrics.keepout_violation_count == metrics.overlap_count == metrics.out_of_board_count == 0
+
+
+def test_foreign_copper_observations_and_equity_docket():
+    from coopt_v2.advisor import AdvisorConfig, TwoTierAdvisor, estimate_tokens
+    from coopt_v2.advisor.engine import _EQUITY, _docket, blocking_nets_for_witness
+    from coopt_v2.orchestrator.coopt_v2 import _observations
+    from coopt_v2.protocol import (
+        BoardIRv2, ComponentV2, Contractv2, NetClassV2, PadV2, PlacementPlanV2,
+        RoutingOutputV2, RoutingResultV2, TrackV2, ViaV2,
+    )
+
+    board = BoardIRv2(components=[
+        ComponentV2(id="chip", designator="U7", pads=[PadV2(pad_number="1", net="feed")])
+    ])
+    contract = Contractv2(net_classes=[
+        NetClassV2(name="supply", nets=["feed"], width_mm=0.5, clearance_mm=0.2)
+    ])
+    track = TrackV2(id="crossing", net="clk", layer_id=1, width_mm=0.2,
+                    start_x_mm=-5, start_y_mm=0, end_x_mm=5, end_y_mm=0)
+    via = ViaV2(id="barrel", net="sense", x_mm=0.7, y_mm=0, drill_mm=0.3, diameter_mm=0.6)
+    routing = RoutingResultV2(
+        tracks=[track, track.model_copy(update={"id": "own", "net": "feed"})],
+        vias=[via, via.model_copy(update={"id": "far", "net": "remote", "x_mm": 20})],
+    )
+    audit = AuditReportV2(unconnected_endpoints=["U7.1"], unrouted_nets=["feed"])
+    witness, = _observations(board, contract, PlacementPlanV2.from_board(board),
+                             RoutingOutputV2(result=routing), audit)
+    ids, nets = blocking_nets_for_witness(board, routing, witness)
+    assert witness.blocking_object_ids == ids == ["crossing", "barrel"]
+    assert nets == ["clk", "sense"]
+    other_layer = witness.model_copy(update={"layer_ids": [2]})
+    assert blocking_nets_for_witness(board, routing, other_layer) == (["barrel"], ["sense"])
+    docket = _docket(board, contract, witness, [], [], routing=routing, audit=audit)
+    assert docket["blocking_nets"] == nets
+    assert docket["unconnected"] == ["U7.1"]
+    assert docket["allowed"]["allow_power_neck_down"] == ["supply"]
+    assert estimate_tokens(docket) + estimate_tokens(_EQUITY) < 1000
+    advisor = TwoTierAdvisor(AdvisorConfig(mode="rule"))
+    waiver = advisor.issue_equity_waiver(board, contract, witness, [], routing=routing, audit=audit)
+    assert waiver.waived_rule == "allow_power_neck_down" and not waiver.verified
+
+
+def test_neck_down_preserves_clearance_and_rejects_unverified_or_unbounded_waivers():
+    from coopt_v2.protocol import BoardIRv2, Contractv2, EquityWaiver, NetClassV2
+    from coopt_v2.waivers import effective_contract
+
+    board = BoardIRv2()
+    nc = NetClassV2(name="wide", nets=["rail"], width_mm=0.6, clearance_mm=0.25)
+
+    def compile_waiver(verified=True, **params):
+        waiver = EquityWaiver(waiver_id="test", case_signature="cut", verified=verified,
+                              target_refs=[nc.name], waived_rule="allow_power_neck_down",
+                              parameters=params)
+        contract = Contractv2(net_classes=[nc], equity_waivers=[waiver])
+        return effective_contract(board, contract)
+
+    compiled = compile_waiver(min_width_mm=0.18, max_length_mm=1.2, min_clearance_mm=0)
+    assert Contractv2.model_validate(compiled.model_dump()) == compiled
+    assert compiled.preserve_schematic_pins is True
+    assert compiled.net_classes[0].clearance_mm == nc.clearance_mm
+    profile = compiled.net_classes[0].width_profile
+    assert profile.nominal_width_mm == nc.width_mm and profile.enforcement == "strict"
+    neck = profile.neck_down
+    assert (neck.min_width_mm, neck.max_length_mm) == (0.18, 1.2)
+    assert neck.scope == "pad_entry" and neck.min_clearance_mm is None
+    assert effective_contract(board, compiled) == compiled
+    assert nc.width_profile is None
+    for invalid in (dict(verified=False), dict(min_width_mm=0.14), dict(min_width_mm=0.51),
+                    dict(max_length_mm=0.19), dict(max_length_mm=1.51), dict(max_length_mm=True)):
+        assert compile_waiver(**invalid).net_classes == [nc]
+
+
+def _agent_case(pitch=0.65):
+    part = ComponentV2(id="chip", designator="X42", x_mm=3, y_mm=3, pads=[
+        PadV2(pad_number="1", pad_id="a", net="arbitrary", width_mm=.2, height_mm=.2),
+        PadV2(pad_number="2", pad_id="b", net="sense", width_mm=.2, height_mm=.2, rel_x_mm=pitch),
+    ])
+    return BoardIRv2(components=[part]), Contractv2(net_classes=[
+        NetClassV2(name="feed", nets=["arbitrary"], width_mm=.4, clearance_mm=.15),
+    ])
+
+
+def test_rule_pitch_boundary():
+    client, _ = create_shared_agent_client("rule")
+    for pitch, expected in ((.5, True), (.65, True), (.6501, False)):
+        board, base = _agent_case(pitch)
+        contract, _, _, _ = compile_upstream_semantic_contract(board, base, mode="rule", client=client)
+        profile = contract.net_classes[0].width_profile
+        assert bool(profile and profile.neck_down) is expected
+        assert base.net_classes[0].width_profile is None
+
+
+def test_upstream_api_validates_targets_and_usage():
+    patch = {
+        "preserve_schematic_pins": False,
+        "spatial_locks": [{"comp_ref": "ghost", "lock_type": "fixed"}],
+        "decoupling_max_dist_mm": {"no_such_net": 2},
+        "net_class_neck_down": [{"net_class_name": "feed", "min_width_mm": None}, "unknown", "feed"],
+    }
+    client, _ = create_shared_agent_client("api", responder=lambda payload: {
+        "choices": [{"message": {"content": json.dumps(patch)}}],
+        "usage": {"prompt_tokens": 103, "completion_tokens": 27, "total_tokens": 130},
+    })
+    contract, record, changes, warnings = compile_upstream_semantic_contract(
+        *_agent_case(), mode="api", client=client,
+    )
+    assert record.estimated is False
+    assert (record.prompt_tokens, record.completion_tokens, record.total_tokens) == (103, 27, 130)
+    assert contract.preserve_schematic_pins is True and not contract.spatial_locks
+    assert len(changes) == 1 and contract.net_classes[0].width_profile.neck_down.min_width_mm == .2
+    assert all(name in " ".join(warnings) for name in ("ghost", "no_such_net", "unknown"))
+
+
+def test_upstream_harness_matches_digest(tmp_path):
+    client, _ = create_shared_agent_client("harness")
+    board, base = _agent_case()
+    kwargs = dict(mode="harness", client=client, harness_dir=tmp_path)
+    assert not compile_upstream_semantic_contract(board, base, **kwargs)[1].applied
+    prompt, = tmp_path.glob("upstream_constraints-*.prompt.json")
+    assert json.loads(prompt.read_text(encoding="utf-8"))["payload"]["components"][0]["ref"] == "X42"
+    patch = prompt.with_name(prompt.name.replace(".prompt.", ".patch."))
+    patch.write_text(json.dumps({"net_class_neck_down": ["feed"]}), encoding="utf-8")
+    contract, record, _, _ = compile_upstream_semantic_contract(board, base, **kwargs)
+    assert record.applied and contract.net_classes[0].width_profile.neck_down.max_length_mm == 1
+
+
+def test_downstream_clean_and_validation_veto():
+    board, base = _agent_case()
+    client, _ = create_shared_agent_client("rule")
+    audit = AuditReportV2(connected_endpoints=2, total_endpoints=2)
+    for errors, expected in ((0, "approve"), (1, "escalate_to_human")):
+        decision, _, revised = review_downstream_audit(
+            board, PlacementPlanV2.from_board(board), RoutingResultV2(), base, audit,
+            mode="rule", client=client, validation_errors=errors,
+        )
+        assert decision.verdict == expected and revised is None
+
+
+def test_downstream_scopes_revisions_to_residual_pad():
+    board, base = _agent_case()
+    board.components[0].pads[1].pad_number = "1"
+    audit = AuditReportV2(connected_endpoints=1, total_endpoints=2,
+                          endpoint_connectivity_ratio=.5, unconnected_endpoints=["X42.1/a"])
+    for mode in ("rule", "api"):
+        client, _ = create_shared_agent_client(mode, responder=lambda payload: {
+            "verdict": "revise_constraints", "net_class_neck_down": ["ghost", "feed"],
+            "relax_rigid_groups": ["ghost"], "allow_extra_diff_vias": ["ghost"],
+        })
+        decision, record, revised = review_downstream_audit(
+            board, PlacementPlanV2.from_board(board), RoutingResultV2(), base, audit, mode=mode, client=client,
+        )
+        assert decision.verdict == "revise_constraints" and record.applied
+        assert decision.net_class_neck_down == ["feed"] and not base.equity_waivers
+        waiver, = revised.equity_waivers
+        assert isinstance(waiver, EquityWaiver) and waiver.verified
+        assert waiver.waived_rule == "allow_power_neck_down" and waiver.target_refs == ["feed"]
+
+
+
+_PROJECT = Path(__file__).resolve().parents[1] / "benchmarks/boards/BoardA_USB_Power/BoardA_USB_Power.eprj3"
+
+
+def _assert_connected(report):
+    assert report["engine_backend"] == "coopt_v2"
+    assert report["tier0_violations"] == 0
+    assert report["connected_endpoints"] == report["total_endpoints"] == 51
+    assert report["pin_net_invariant"] is True
+
+
+def test_real_board_off():
+    report = run_coopt_project(_PROJECT, agent_mode="off", repour_mode="off")
+    _assert_connected(report.model_dump())
+    assert report.agent_loop is None
+
+
+def test_real_board_api(tmp_path):
+    calls = []
+
+    def responder(payload):
+        calls.append(payload)
+        if "available_revisions" in payload:
+            patch = {"verdict": "approve"}
+        elif "choices" in payload:
+            patch = {"case": payload["case"], "try_first": payload["choices"][0]["id"]}
+        else:
+            patch = {}
+        return {"choices": [{"message": {"content": json.dumps(patch)}}],
+                "usage": {"prompt_tokens": 83, "completion_tokens": 11, "total_tokens": 94}}
+
+    report = run_coopt_project(_PROJECT, out_dir=tmp_path, agent_mode="api", repour_mode="off",
+                               llm_responder=responder, emit_report_html=False)
+    _assert_connected(report.model_dump())
+    summary = report.agent_loop
+    assert summary["downstream_verdict"] == "approve"
+    assert summary["estimated"] is False
+    assert summary["total_api_calls"] == len(calls) >= 3
+    assert any(s["stage"].startswith("midstream_") and s["calls"] for s in summary["stages"])
+    assert all(not s["estimated"] for s in summary["stages"] if s["calls"])
+    assert [summary[k] for k in ("total_prompt_tokens", "total_completion_tokens", "total_tokens")] == [
+        len(calls) * n for n in (83, 11, 94)
+    ]
+    assert "components" in calls[0] and "available_revisions" in calls[-1]
+    pcb = Path(report.writeback_pcb_path)
+    assert pcb.parent == tmp_path and pcb.is_file()
+    written = load_board_v2(pcb)
+    assert any(t.id.startswith("cpco_t_") for t in written.tracks)
+    assert {t.id for t in written.tracks} == {t.id for t in report.iterations[report.best_iteration].routing.tracks}
+    audit = audit_board_v2(written, baseline_board=load_board_v2(_PROJECT))
+    assert audit.pin_net_invariant and audit.connected_endpoints == audit.total_endpoints == 51
+
+
+def test_real_board_cli_rule(tmp_path, capsys):
+    assert main(["coopt", str(_PROJECT), "--agent-mode", "rule", "--repour", "off",
+                 "--out-dir", str(tmp_path), "--no-report", "--json"]) == 0
+    report = json.loads(capsys.readouterr().out)
+    _assert_connected(report)
+    assert report["agent_loop"]["downstream_verdict"] == "approve"
+    assert report["report_html_path"] is None and not (tmp_path / "report.html").exists()

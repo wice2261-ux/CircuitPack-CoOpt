@@ -186,7 +186,7 @@ class EquityWaiver(ProtocolModel):
     target_refs: list[str]
     waived_rule: Literal[
         "top_only_allow_bottom", "rigid_to_elastic", "relax_decoupling_mm", "allow_extra_diff_via",
-        "layer_preference_override",
+        "layer_preference_override", "allow_power_neck_down",
     ]
     parameters: dict[str, Any] = Field(default_factory=dict)
     rationale: str = ""

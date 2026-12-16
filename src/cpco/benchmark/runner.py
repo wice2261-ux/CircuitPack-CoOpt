@@ -65,9 +65,9 @@ class BenchmarkReport(BaseModel):
 def default_benchmark_candidates() -> list[EngineCandidate]:
     return [
         EngineCandidate(label="identity-baseline", placement_engine="identity", routing_engine="builtin",
-                        description="原布局基线 + 内置最简布线器"),
+                        description="原布局基线 + CoOpt-v2 Rust 布线核"),
         EngineCandidate(label="builtin-mvp", placement_engine="builtin", routing_engine="builtin",
-                        description="内置极简摆布协同基线引擎"),
+                        description="内置 CoOpt-v2 Python/Rust 摆布协同主力引擎"),
     ]
 
 

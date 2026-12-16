@@ -131,7 +131,9 @@ def test_placement_pulls_a_decoupling_cap_closer_after_routing_feedback():
 def test_builtin_engine_aliases():
     from cpco.spi import load_placement_engine, load_routing_engine
 
-    assert load_placement_engine("builtin").name == load_placement_engine("default").name == "minimal-placer"
-    assert load_routing_engine("builtin").name == load_routing_engine("default").name == "minimal-router"
+    assert load_placement_engine("builtin").name == load_placement_engine("default").name == "coopt-v2-cpsat"
+    assert load_routing_engine("builtin").name == load_routing_engine("default").name == "coopt-v2-rust"
+    assert load_placement_engine("minimal").name == load_placement_engine("mvp").name == "minimal-placer"
+    assert load_routing_engine("minimal").name == load_routing_engine("mvp").name == "minimal-router"
     assert load_placement_engine("identity").name == "identity"
     assert load_routing_engine("passthrough").name == "passthrough"

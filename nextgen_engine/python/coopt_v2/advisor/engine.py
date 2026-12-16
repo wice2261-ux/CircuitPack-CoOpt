@@ -2,6 +2,7 @@
 
 import hashlib
 from collections import Counter
+from math import hypot
 from pathlib import Path
 from time import perf_counter
 
@@ -15,7 +16,59 @@ from .models import AdvisorConfig, AdvisorDecisionLog, TokenUsage
 _URBAN = 'Return JSON {"zones":[{"hint_id":"...","targets":["pack_id"],"preferred_zone":"NORTH|SOUTH|EAST|WEST|CENTER"}]}.'
 _RANK = 'Rank competitive choices by intent, then lower delta. Return JSON {"case":"same case","try_first":"choice id"}.'
 _EQUITY = 'Choose one allowed exception. Return JSON {"case":"same case","waived_rule":"rule","target_refs":["target"]}.'
-_PARAMS = {"relax_decoupling_mm": {"delta_mm": 0.5}, "allow_extra_diff_via": {"extra_vias": 1}}
+_PARAMS = {
+    "relax_decoupling_mm": {"delta_mm": 0.5},
+    "allow_extra_diff_via": {"extra_vias": 1},
+    "allow_power_neck_down": {"min_width_mm": 0.20, "max_length_mm": 1.0},
+}
+
+
+def blocking_nets_for_witness(board, routing, witness, *, radius_mm: float = 1.35) -> tuple[list[str], list[str]]:
+    """Return concrete nearby foreign copper IDs and net names around a blocked witness."""
+    if routing is None or witness is None or witness.region_bbox is None:
+        return [], []
+    known_nets = {p.net for c in board.components for p in c.pads if p.net}
+    known_nets.update(n.name for n in board.nets)
+    layers = set(witness.layer_ids)
+    own_nets = {r for r in witness.object_refs if r in known_nets}
+    x0, y0, x1, y1 = witness.region_bbox.bounds
+    cx, cy = 0.5 * (x0 + x1), 0.5 * (y0 + y1)
+    hits: list[tuple[float, str, str]] = []
+
+    def _pt_box_dist(px: float, py: float) -> float:
+        return hypot(max(x0 - px, 0.0, px - x1), max(y0 - py, 0.0, py - y1))
+
+    for track in getattr(routing, "tracks", ()):
+        if not track.net or track.net in own_nets or (layers and track.layer_id not in layers):
+            continue
+        ax, ay, bx, by = track.start_x_mm, track.start_y_mm, track.end_x_mm, track.end_y_mm
+        if (max(ax, bx) < x0 - radius_mm or min(ax, bx) > x1 + radius_mm
+                or max(ay, by) < y0 - radius_mm or min(ay, by) > y1 + radius_mm):
+            continue
+        dx, dy = bx - ax, by - ay
+        l2 = dx * dx + dy * dy
+        u = 0.0 if l2 == 0.0 else max(0.0, min(1.0, ((cx - ax) * dx + (cy - ay) * dy) / l2))
+        px, py = ax + u * dx, ay + u * dy
+        dist = min(_pt_box_dist(ax, ay), _pt_box_dist(bx, by), _pt_box_dist(px, py))
+        if dist <= radius_mm:
+            hits.append((dist, track.id, track.net))
+    for via in getattr(routing, "vias", ()):
+        span = via.conductive_span or via.layer_ids
+        if layers and span and layers.isdisjoint(span):
+            continue
+        if not via.net or via.net in own_nets:
+            continue
+        dist = _pt_box_dist(via.x_mm, via.y_mm)
+        if dist <= radius_mm:
+            hits.append((dist, via.id, via.net))
+    hits.sort(key=lambda item: (round(item[0], 4), item[1]))
+    obj_ids, nets = [], []
+    for _, oid, net in hits:
+        if oid and oid not in obj_ids and len(obj_ids) < 12:
+            obj_ids.append(oid)
+        if net not in nets and len(nets) < 8:
+            nets.append(net)
+    return obj_ids, nets
 
 
 def _digest(payload):
@@ -32,7 +85,7 @@ def _preference(choice, intents):
     return tuple(penalties[i] for i in intents if i in penalties)
 
 
-def _docket(board, contract, witness, failed, intents):
+def _docket(board, contract, witness, failed, intents, *, routing=None, audit=None):
     refs = component_refs(board)
     fixed = fixed_components(board, contract)
     x0, y0, x1, y1 = witness.region_bbox.bounds
@@ -48,6 +101,7 @@ def _docket(board, contract, witness, failed, intents):
         g.pack_id in involved or any(refs.get(r) in affected for r in g.members))][:8]
     eligible = eligible_passives(board, contract)
     passives = [c.id for c in nearby if c.id in eligible and c.layer == "TOP"]
+    _, blocking_nets = blocking_nets_for_witness(board, routing, witness)
     allowed = {}
     if witness.kind == "decoupling_detour":
         allowed["relax_decoupling_mm"] = [
@@ -61,14 +115,29 @@ def _docket(board, contract, witness, failed, intents):
     allowed["rigid_to_elastic"] = groups
     if contract.layer_policy.policy == "prefer_top":
         allowed["layer_preference_override"] = passives
+    choked_nets = set(involved) | set(blocking_nets)
+    if audit is not None:
+        choked_nets.update(getattr(audit, "unrouted_nets", ()))
+    neck_candidates = [
+        nc.name for nc in contract.net_classes
+        if nc.width_mm > 0.25 and (nc.width_profile is None or nc.width_profile.neck_down is None)
+        and (set(nc.nets) & choked_nets)
+    ][:6]
+    if neck_candidates:
+        allowed["allow_power_neck_down"] = neck_candidates
     used = {(w.waived_rule, ref) for w in contract.equity_waivers if w.verified for ref in w.target_refs}
     options = {rule: [t for t in targets if (rule, t) not in used] for rule, targets in allowed.items()}
-    return dict(case=witness.signature[:10], kind=witness.kind, conflict=witness.object_refs[:8],
-                bbox=[round(v, 3) for v in witness.region_bbox.bounds], overflow_mm=witness.overflow_mm,
-                nearby=[dict(id=c.id, ref=c.designator, xy=[round(c.x_mm, 2), round(c.y_mm, 2)],
-                             side=c.layer) for c in nearby],
-                failed=list(failed)[:6], intent=list(intents)[:4],
-                allowed={k: v for k, v in options.items() if v})
+    docket = dict(case=witness.signature[:10], kind=witness.kind, conflict=witness.object_refs[:8],
+                  bbox=[round(v, 3) for v in witness.region_bbox.bounds], overflow_mm=witness.overflow_mm,
+                  nearby=[dict(id=c.id, ref=c.designator, xy=[round(c.x_mm, 2), round(c.y_mm, 2)],
+                               side=c.layer) for c in nearby],
+                  failed=list(failed)[:6], intent=list(intents)[:4],
+                  allowed={k: v for k, v in options.items() if v})
+    if blocking_nets:
+        docket["blocking_nets"] = blocking_nets[:6]
+    if audit is not None and getattr(audit, "unconnected_endpoints", None):
+        docket["unconnected"] = list(audit.unconnected_endpoints)[:8]
+    return docket
 
 
 class TwoTierAdvisor:
@@ -221,15 +290,25 @@ class TwoTierAdvisor:
         self._cache[key] = log
         return selection
 
-    def issue_equity_waiver(self, board, contract, witness, failed_actions, intents=None) -> EquityWaiver | None:
+    def issue_equity_waiver(self, board, contract, witness, failed_actions, intents=None,
+                            *, routing=None, audit=None) -> EquityWaiver | None:
         """Caller certifies exhausted legal trials or a deadlock with zero legal escapes."""
         if self.config.mode == "off" or self.calls["level2_equity"] >= self.config.max_l2_calls:
             return None
         intents = self.config.design_intents if intents is None else intents
-        payload = _docket(board, contract, witness, failed_actions, intents)
+        payload = _docket(board, contract, witness, failed_actions, intents, routing=routing, audit=audit)
         options = payload["allowed"]
-        if not options or estimate_tokens(payload) + estimate_tokens(_EQUITY) >= 1000:
+        if not options:
             return None
+        while estimate_tokens(payload) + estimate_tokens(_EQUITY) >= 1000:
+            if len(payload.get("nearby", [])) > 3:
+                payload["nearby"].pop()
+            elif len(payload.get("unconnected", [])) > 3:
+                payload["unconnected"].pop()
+            elif len(payload.get("blocking_nets", [])) > 3:
+                payload["blocking_nets"].pop()
+            else:
+                return None
         rule = next(iter(options))
         log = self._ask("level2_equity", witness.signature, _EQUITY, payload,
                         lambda: dict(case=payload["case"], waived_rule=rule, target_refs=options[rule][:1]))
