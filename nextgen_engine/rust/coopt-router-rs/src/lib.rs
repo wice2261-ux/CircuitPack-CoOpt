@@ -1,0 +1,879 @@
+pub mod boundary;
+mod clearance;
+mod congestion;
+mod connectivity;
+mod contact;
+mod diff_pair;
+mod escape;
+mod feedback;
+mod geometry;
+#[cfg(test)]
+mod joint_pose_tests;
+mod length_budget;
+#[cfg(test)]
+mod m6_escape_tests;
+#[cfg(test)]
+mod m6_pour_tests;
+mod overlay;
+mod pathfinder;
+mod pour;
+pub mod protocol;
+pub mod ripup;
+mod signature;
+mod smooth;
+pub mod transaction;
+pub mod views;
+#[cfg(test)]
+mod wave1_tests;
+#[cfg(test)]
+mod wave2_tests;
+use clearance::World;
+use geometry::{Pad, Pt};
+use pathfinder::{FailureCode, Search};
+use protocol::*;
+pub use protocol::{describe, Request};
+use serde_json::{json, Value};
+use smooth::*;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::{Duration, Instant},
+};
+
+type Group = Vec<Vertex>;
+fn terminal(p: &Pad, world: &World, rule: Rule) -> Group {
+    let net = world.bind(&p.net);
+    let mut group = Vec::new();
+    for q in contact::contacts(p, world, rule) {
+        for &layer in &p.layers {
+            if world.validate_track(net, layer, q, q, rule.width) {
+                group.push((q, layer));
+            }
+        }
+    }
+    group
+}
+fn sample(group: &mut Group, a: Pt, b: Pt, l: i64) {
+    let n = (distance(a, b) / 0.32).ceil().max(1.) as usize;
+    for i in 0..=n {
+        let u = i as f64 / n as f64;
+        group.push(((a.0 + (b.0 - a.0) * u, a.1 + (b.1 - a.1) * u), l))
+    }
+}
+fn attach(groups: &mut Vec<Group>, mut g: Group) {
+    for i in (0..groups.len()).rev() {
+        if groups[i]
+            .iter()
+            .any(|&(a, l)| g.iter().any(|&(b, k)| l == k && distance(a, b) < 1e-6))
+        {
+            g.extend(groups.swap_remove(i))
+        }
+    }
+    groups.push(g)
+}
+struct Session<'a> {
+    req: &'a Value,
+    world: World,
+    tracks: Vec<Value>,
+    vias: Vec<Value>,
+    layers: Vec<i64>,
+    pitch: f64,
+    deadline: Instant,
+    prices: Vec<pathfinder::Price>,
+    escapes: escape::Ledger,
+    failures: Vec<Value>,
+    metrics: feedback::Metrics,
+    telemetry: feedback::Telemetry,
+    ids: BTreeSet<String>,
+}
+impl Session<'_> {
+    fn add(&mut self, mut v: Value, via: bool) {
+        let mut i = self.ids.len();
+        while !self.ids.insert(s(&v["id"]).to_string()) {
+            i += 1;
+            v["id"] = json!(format!("rs{i:014x}"))
+        }
+        if via {
+            self.world.add_via(&v);
+            self.vias.push(v)
+        } else {
+            self.world.add_track(&v);
+            self.tracks.push(v)
+        }
+    }
+    fn emit(&mut self, n: &str, path: &[Vertex], rule: Rule) {
+        for (mut v, via) in self.path_objects(n, path, rule) {
+            self.world.generated(&mut v, via);
+            self.add(v, via);
+        }
+    }
+    fn path_objects(&self, n: &str, path: &[Vertex], rule: Rule) -> Vec<(Value, bool)> {
+        let mut index = self.ids.len();
+        path.windows(2).filter_map(|edge| {
+            let ((a,l),(b,k))=(edge[0],edge[1]);
+            let id=loop {
+                let id=format!("c0{index:014x}");
+                index+=1;
+                if !self.ids.contains(&id){break id;}
+            };
+            if l!=k {
+                Some((json!({"id":id,"net":n,"x_mm":a.0,"y_mm":a.1,"drill_mm":rule.drill,"diameter_mm":rule.diameter}),true))
+            } else if distance(a,b)>1e-8 {
+                Some((json!({"id":id,"net":n,"layer_id":l,"start_x_mm":a.0,"start_y_mm":a.1,"end_x_mm":b.0,"end_y_mm":b.1,"width_mm":rule.width}),false))
+            } else { None }
+        }).collect()
+    }
+    fn search<'s>(&'s self, n: &'s str, rule: Rule, layers: &'s [i64], limit: usize) -> Search<'s> {
+        Search {
+            world: &self.world,
+            net: n,
+            rule,
+            layers,
+            pitch: self.pitch,
+            deadline: self.deadline,
+            prices: &self.prices,
+            hint: self.req["layer_hints"][n].as_i64(),
+            via_limit: limit,
+        }
+    }
+    fn wire(
+        &mut self,
+        n: &str,
+        a: &Group,
+        b: &Group,
+        rule: Rule,
+        limit: usize,
+    ) -> Option<Vec<Vertex>> {
+        if Instant::now() >= self.deadline {
+            self.failure(n, FailureCode::Deadline);
+            return None;
+        }
+        let layers: Vec<_> = self
+            .layers
+            .iter()
+            .copied()
+            .filter(|&l| self.world.route_layer(n, l))
+            .collect();
+        let search = self.search(n, rule, &layers, limit);
+        let allowed = |v: &&Vertex| layers.contains(&v.1);
+        let a: Group = a.iter().filter(allowed).copied().collect();
+        let b: Group = b.iter().filter(allowed).copied().collect();
+        let result = if a.len() >= b.len() {
+            search.wire(&a, &b)
+        } else {
+            search.wire(&b, &a)
+        };
+        let path = match result {
+            Ok(route) => {
+                self.metrics.observe(route.metrics);
+                if length_budget::constrained(self.req, n) {
+                    return length_budget::branch(self, n, rule, route);
+                }
+                route.vertices
+            }
+            Err(err) => {
+                self.metrics.observe(err.metrics);
+                if !matches!(
+                    err.code,
+                    FailureCode::NoLegalContact | FailureCode::LayerPolicyBlocked
+                ) {
+                    if matches!(
+                        err.code,
+                        FailureCode::NodeLimit
+                            | FailureCode::OpenSetExhausted
+                            | FailureCode::ViaSiteBlocked
+                            | FailureCode::ViaBudgetExhausted
+                    ) {
+                        // b is the unattached group even when search direction is reversed.
+                        if let Some(&site) = b.iter().min_by(|u, v| {
+                            let cost =
+                                |p: &Vertex| err.closest_probe.map_or(0., |q| distance(p.0, q.0));
+                            cost(u).total_cmp(&cost(v))
+                        }) {
+                            self.world.failed_escape(n, site);
+                        }
+                    }
+                    let chokes = err
+                        .closest_probe
+                        .into_iter()
+                        .chain(err.top_blockers.iter().map(|hit| (hit.point, hit.layer_id)));
+                    self.world.failed_demand(n, &a, &b, rule, chokes);
+                }
+                self.failures.push(json!(err));
+                return None;
+            }
+        };
+        if !escape::permit_path(self, n, &path, rule) {
+            self.failure(n, FailureCode::ReservationConflict);
+            return None;
+        }
+        self.emit(n, &path, rule);
+        Some(path)
+    }
+    fn failure(&mut self, n: &str, code: FailureCode) {
+        self.failures
+            .push(json!({"net":n,"code":code,"solve_status":code.status(),
+            "expanded_nodes":0,"closest_dist_mm":null,"min_margin_mm":null,"top_blockers":[]}));
+    }
+    fn allocate(
+        &mut self,
+        pads: &[&Pad],
+        plane: Option<i64>,
+        dense: &BTreeSet<String>,
+        deadline: Instant,
+    ) {
+        if pads.is_empty() || Instant::now() >= self.deadline {
+            return;
+        }
+        let stats = escape::allocate(self, pads, plane, dense, deadline);
+        self.metrics.joint_escape_clusters += stats.joint_escape_clusters;
+        self.metrics.joint_escape_commits += stats.joint_escape_commits;
+        self.metrics.joint_escape_backtracks += stats.joint_escape_backtracks;
+        self.metrics.joint_escape_pins_escaped += stats.joint_escape_pins_escaped;
+        self.metrics.escape_commits += stats.commits;
+        self.metrics.escape_rollbacks += stats.rollbacks;
+        for net in stats.conflicts {
+            self.failure(&net, FailureCode::ReservationConflict)
+        }
+    }
+    fn branch<'p>(&mut self, n: &str, pads: &[&'p Pad], verified: bool) -> Vec<&'p Pad> {
+        let mut missing = Vec::new();
+        let rule = rule(self.req, n);
+        let plane = self
+            .layers
+            .iter()
+            .find(|l| {
+                self.world.legacy_planes
+                    && self.req["board"]["plane_layer_nets"][l.to_string()] == n
+            })
+            .copied();
+        let mut groups = Vec::new();
+        // An off-grid tap or midspan contact need not coincide with a sample.
+        // Grow from the certified islands when a pre-routed trunk is present.
+        let certified = (verified
+            || length_budget::constrained(self.req, n)
+            || self.req["local_window"].is_object())
+        .then(|| {
+            let base = transaction::ImmutableBase::from_routing(self.req, &self.tracks, &self.vias);
+            let view = views::ElectricalConnectivityView::on_net(&base.view(), n);
+            (view.terminals(), view.taps(n))
+        });
+        let mut grouped = BTreeMap::new();
+        for p in pads {
+            let g = terminal(p, &self.world, rule);
+            if g.is_empty() && pads.len() > 1 {
+                if p.layers.iter().all(|&l| !self.world.route_layer(n, l)) {
+                    self.failure(n, FailureCode::LayerPolicyBlocked);
+                } else {
+                    missing.push(*p);
+                    let probes: Group = p.layers.iter().map(|&l| (p.p, l)).collect();
+                    let failure = self.search(n, rule, &p.layers, 0).blocked_contact(&probes);
+                    self.failures.push(json!(failure));
+                }
+            } else if let Some((roots, _)) = &certified {
+                grouped
+                    .entry(roots[&views::pad_key(p)])
+                    .or_insert_with(Vec::new)
+                    .extend(g);
+            } else if !g.is_empty() {
+                groups.push(g);
+            }
+        }
+        if let Some((_, mut taps)) = certified {
+            if verified {
+                self.metrics.plane_fanout_fallbacks += grouped.len().saturating_sub(1);
+            }
+            let window = self.req["local_window"]
+                .as_object()
+                .map(|_| bbox(&self.req["local_window"]));
+            for (root, mut g) in grouped {
+                g.extend(taps.remove(&root).into_iter().flatten().filter(|v| {
+                    (!verified || self.world.route_layer(n, v.1))
+                        && window.is_none_or(|b| inside(v.0, b))
+                }));
+                groups.push(g);
+            }
+            // A frozen crossing can carry a terminal outside this window.
+            // Its in-window portion remains an attachment target.
+            if let Some(bounds) = window {
+                for mut g in taps.into_values() {
+                    g.retain(|v| inside(v.0, bounds));
+                    groups.push(g);
+                }
+            }
+        } else {
+            for t in self.tracks.iter().filter(|t| t["net"] == n) {
+                let mut g = vec![];
+                for e in geometry::track_points(t).windows(2) {
+                    sample(&mut g, e[0], e[1], t["layer_id"].as_i64().unwrap())
+                }
+                if !g.is_empty() {
+                    attach(&mut groups, g)
+                }
+            }
+            for v in self.vias.iter().filter(|v| v["net"] == n) {
+                attach(
+                    &mut groups,
+                    self.layers
+                        .iter()
+                        .filter(|&&l| via_land(v, l))
+                        .map(|&l| (xy(v), l))
+                        .collect(),
+                )
+            }
+        }
+        if let Some(l) = plane {
+            // A single branch can join several pours. Merge their samples
+            // transitively rather than attaching the first matching pour.
+            let mut zones: Vec<(BTreeSet<usize>, Group)> = vec![];
+            for g in &mut groups {
+                let mut ids: BTreeSet<_> = g
+                    .iter()
+                    .filter(|v| v.1 == l)
+                    .flat_map(|&(a, _)| self.world.zones(n, l, a, a, 0.))
+                    .collect();
+                if ids.is_empty() {
+                    continue;
+                }
+                for i in (0..zones.len()).rev() {
+                    if !ids.is_disjoint(&zones[i].0) {
+                        let (other, samples) = zones.swap_remove(i);
+                        ids.extend(other);
+                        g.extend(samples);
+                    }
+                }
+                zones.push((ids, std::mem::take(g)));
+            }
+            groups.extend(zones.into_iter().map(|(_, samples)| samples));
+        }
+        if let Some(l) = plane {
+            for g in &mut groups {
+                if g.iter().any(|v| v.1 == l) {
+                    g.retain(|v| v.1 == l)
+                }
+            }
+        }
+        groups.retain(|g| !g.is_empty());
+        // Prim growth with every sampled branch available as a source.
+        groups.sort_by_key(Vec::len);
+        let Some(mut tree) = groups.pop() else {
+            return missing;
+        };
+        while !groups.is_empty() {
+            if Instant::now() >= self.deadline {
+                self.failure(n, FailureCode::Deadline);
+                break;
+            }
+            let idx = groups
+                .iter()
+                .enumerate()
+                .map(|(i, g)| {
+                    let d = g
+                        .iter()
+                        .flat_map(|&(a, l)| {
+                            tree.iter()
+                                .map(move |&(b, k)| distance(a, b) + if l == k { 0. } else { 1.5 })
+                        })
+                        .fold(f64::INFINITY, f64::min);
+                    (i, d)
+                })
+                .min_by(|a, b| a.1.total_cmp(&b.1))
+                .unwrap()
+                .0;
+            let g = groups.swap_remove(idx);
+            if let Some(path) = self.wire(n, &tree, &g, rule, 5) {
+                tree.extend(g);
+                for w in path.windows(2) {
+                    if w[0].1 == w[1].1 {
+                        sample(&mut tree, w[0].0, w[1].0, w[0].1)
+                    } else {
+                        tree.extend(self.layers.iter().map(|&l| (w[0].0, l)))
+                    }
+                }
+            }
+        }
+        missing
+    }
+}
+
+pub fn inspect(request: Request) -> Value {
+    let req = request.into_json();
+    let copper = if req["previous_routing"].is_object() {
+        &req["previous_routing"]
+    } else {
+        &req["board"]
+    };
+    views::inspect(&req, arr(&copper["tracks"]), arr(&copper["vias"]))
+}
+
+pub fn route(request: Request) -> Result<Value, &'static str> {
+    pathfinder::take_s2_invocations();
+    let started = Instant::now();
+    let mut req = request.into_json();
+    if req["contract"]
+        .get("length_metric")
+        .is_some_and(|m| m != "trace_centerline_2d")
+    {
+        return Err("unsupported length_metric");
+    }
+    let deadline = started
+        + Duration::from_secs_f64(
+            req["time_budget_s"]
+                .as_f64()
+                .unwrap_or(30.)
+                .clamp(0., 3600.),
+        );
+    let all = geometry::pads(&req);
+    if !req["board"].is_object() || !req["contract"].is_object() || !req["placement"].is_object() {
+        return Err("expected board, placement and contract objects");
+    }
+    if !req["resolved_rules"].is_object()
+        && (req["board"]["native_rules"].is_object()
+            || req["contract"]["named_fab_preset"].is_object())
+    {
+        return Err("native rules and fabrication presets require resolved_rules");
+    }
+    let mut targets: BTreeSet<String> = if req["target_nets"].is_array() {
+        arr(&req["target_nets"])
+            .iter()
+            .map(|n| s(n).to_owned())
+            .collect()
+    } else {
+        all.iter().map(|p| p.net.clone()).collect()
+    };
+    targets.remove("");
+    // One-sided requests must never rip up half a differential chain.
+    for p in arr(&req["contract"]["diff_pairs"]) {
+        let names = [s(&p["positive_net"]), s(&p["negative_net"])];
+        if !names.iter().all(|n| targets.contains(*n)) {
+            for n in names {
+                targets.remove(n);
+            }
+        }
+    }
+    if let Some(pairs) = req["contract"]["diff_pairs"].as_array_mut() {
+        pairs.retain(|p| {
+            ["positive_net", "negative_net"]
+                .iter()
+                .all(|k| targets.contains(s(&p[k])))
+        });
+    }
+    let window = req["local_window"]
+        .as_object()
+        .map(|_| bbox(&req["local_window"]));
+    let refs = arr(&req["target_endpoints"]);
+    let pads: Vec<_> = all
+        .iter()
+        .filter(|p| {
+            targets.contains(&p.net)
+                && !p.layers.is_empty()
+                && window.is_none_or(|b| inside(p.p, b))
+                && (!refs.iter().any(|r| r["net"] == p.net) || refs.iter().any(|r| matches(p, r)))
+        })
+        .cloned()
+        .collect();
+    let mut nets: BTreeMap<&str, Vec<&Pad>> = BTreeMap::new();
+    for p in &pads {
+        nets.entry(&p.net).or_default().push(p)
+    }
+    let board = &req["board"];
+    let prev = if req["previous_routing"].is_object() {
+        &req["previous_routing"]
+    } else {
+        board
+    };
+    let mut layers: Vec<_> = arr(&board["active_copper_layers"])
+        .iter()
+        .filter_map(Value::as_i64)
+        .collect();
+    if layers.is_empty() {
+        layers = vec![1, 2]
+    }
+    let mut base = Session {
+        req: &req,
+        world: World::new(&req),
+        tracks: vec![],
+        vias: vec![],
+        layers,
+        pitch: 0.15,
+        deadline,
+        prices: pathfinder::prices(&req),
+        ids: BTreeSet::new(),
+        metrics: Default::default(),
+        telemetry: Default::default(),
+        failures: vec![],
+        escapes: Default::default(),
+    };
+    let preserve_all = req["contract"]["run_policy"]["routing_retention"] == "preserve_existing";
+    let total_budget = deadline.duration_since(started);
+    let repair_reserve = if !preserve_all && total_budget >= Duration::from_secs(8) {
+        total_budget.mul_f64(0.15).min(Duration::from_secs(6))
+    } else {
+        Duration::ZERO
+    };
+    let pass_deadline = deadline - repair_reserve;
+    base.deadline = pass_deadline;
+    let moved_nets: BTreeSet<String> = if window.is_some() && !preserve_all {
+        let poses: BTreeMap<_, _> = arr(&req["placement"]["poses"])
+            .iter()
+            .map(|p| (s(&p["comp_id"]), p))
+            .collect();
+        arr(&board["components"])
+            .iter()
+            .filter(|c| {
+                poses.get(s(&c["id"])).is_some_and(|p| {
+                    ["x_mm", "y_mm", "angle_deg"]
+                        .iter()
+                        .any(|&k| (f(&c[k]) - f(&p[k])).abs() > 1e-6)
+                        || s(&c["layer"]) != s(&p["layer"])
+                })
+            })
+            .flat_map(|c| arr(&c["pads"]).iter().map(|p| s(&p["net"]).to_owned()))
+            .filter(|n| !n.is_empty())
+            .collect()
+    } else {
+        BTreeSet::new()
+    };
+    let interior = |v: &Value, via: bool, b: [f64; 4]| {
+        if via {
+            inside(xy(v), b)
+        } else {
+            geometry::track_points(v).iter().all(|&p| inside(p, b))
+        }
+    };
+    let legal_in_world = |w: &World, v: &Value, via: bool| {
+        let net = w.bind(s(&v["net"]));
+        if via {
+            w.validate_via_global(net, xy(v), f(&v["diameter_mm"]), f(&v["drill_mm"]))
+        } else {
+            let layer = v["layer_id"].as_i64().unwrap_or(1);
+            let width = f(&v["width_mm"]);
+            geometry::track_points(v)
+                .windows(2)
+                .all(|e| w.validate_track_global(net, layer, e[0], e[1], width))
+        }
+    };
+    let mut invalid_interior_nets: BTreeSet<String> = BTreeSet::new();
+    let mut full_rip_nets: BTreeSet<String> = BTreeSet::new();
+    if let Some(b) = window.filter(|_| !preserve_all) {
+        for (key, via) in [("tracks", false), ("vias", true)] {
+            for v in arr(&prev[key]) {
+                let net = s(&v["net"]);
+                if !preserved(v) && nets.contains_key(net) && !legal_in_world(&base.world, v, via) {
+                    invalid_interior_nets.insert(net.to_owned());
+                    if !interior(v, via, b) {
+                        full_rip_nets.insert(net.to_owned());
+                    }
+                }
+            }
+        }
+    }
+    for (key, via) in [("tracks", false), ("vias", true)] {
+        for v in arr(&board[key])
+            .iter()
+            .filter(|v| preserve_all || preserved(v))
+            .chain(arr(&prev[key]))
+        {
+            if base.ids.contains(s(&v["id"])) {
+                continue;
+            }
+            let net = s(&v["net"]);
+            let keep_in_window = window.is_some_and(|b| {
+                !full_rip_nets.contains(net)
+                    && (!interior(v, via, b)
+                        || (!moved_nets.contains(net) && !invalid_interior_nets.contains(net)))
+            });
+            if preserved(v) || preserve_all || !nets.contains_key(net) || keep_in_window {
+                base.add(v.clone(), via)
+            }
+        }
+    }
+    if base.tracks.iter().any(|t| {
+        let r = rule(&req, s(&t["net"]));
+        r.neck_width.is_some() && f(&t["width_mm"]) < r.width
+    }) {
+        base.world = transaction::ImmutableBase::from_routing(&req, &base.tracks, &base.vias)
+            .view()
+            .routing_world();
+    }
+    let world_build_ms = started.elapsed().as_secs_f64() * 1000.;
+    let mut connectivity_ms = 0.;
+    let endpoints = &nets;
+    let mut paired: BTreeSet<_> = arr(&req["contract"]["diff_pairs"])
+        .iter()
+        .flat_map(|p| [s(&p["positive_net"]), s(&p["negative_net"])])
+        .collect();
+    if window.is_some() && !preserve_all {
+        ripup::repair_window(&mut base, &targets, &paired);
+    }
+    length_budget::route(&mut base, &pads, &paired);
+    let has_other_nets = nets.keys().any(|n| !paired.contains(n));
+    let dp_start = Instant::now();
+    let dp_rem = pass_deadline.saturating_duration_since(dp_start);
+    let dp_cap = if paired.is_empty() {
+        Duration::ZERO
+    } else if !has_other_nets {
+        dp_rem
+    } else if dp_rem <= Duration::from_secs(5) {
+        (dp_rem / 2).min(Duration::from_millis(1200))
+    } else {
+        // Smoothly increase the mixed-workload cap from 1.2s to 3s.
+        (Duration::from_millis(1200) + (dp_rem - Duration::from_secs(5)) / 3)
+            .min(Duration::from_secs(3))
+    };
+    let diff_pair::RouteOutput {
+        tracks,
+        vias,
+        dp_failures,
+        dp_diagnostics,
+        skipped_ambiguous_pairs,
+        dp_backtrack_attempts,
+        dp_backtrack_commits,
+    } = diff_pair::route(
+        &req,
+        &base.world,
+        &pads,
+        &base.tracks,
+        &base.vias,
+        dp_start + dp_cap,
+    );
+    base.metrics.dp_backtrack_attempts = dp_backtrack_attempts;
+    base.metrics.dp_backtrack_commits = dp_backtrack_commits;
+    base.telemetry.dp_elapsed_ms = dp_start.elapsed().as_secs_f64() * 1000.;
+    base.telemetry.dp_diagnostics = dp_diagnostics;
+    base.failures.extend(dp_failures);
+    // Explicitly untyped interior stages cannot be coupled. Preserve the
+    // contract for topology scoring while permitting ordinary connectivity.
+    for names in skipped_ambiguous_pairs {
+        for n in names {
+            if !arr(&req["contract"]["diff_pairs"]).iter().any(|p| {
+                p["intent_status"] != "ambiguous"
+                    && (p["positive_net"] == n || p["negative_net"] == n)
+            }) {
+                paired.remove(n.as_str());
+            }
+        }
+    }
+    for t in tracks {
+        base.add(t, false)
+    }
+    for v in vias {
+        base.add(v, true)
+    }
+    let mut best: Option<(Session<'_>, BTreeMap<&str, Vec<Pt>>)> = None;
+    let mut score = (usize::MAX, usize::MAX, usize::MAX, usize::MAX, usize::MAX);
+    let mut priority = BTreeSet::new();
+    let mut fail_counts: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut totals = base.metrics;
+    base.world.congestion = congestion::CongestionMap::new(&req, &base.world, &base.layers);
+    let dense = escape::dense_pads(&base, &all);
+    let mut passes = 0;
+    for pitch in [0.15, 0.125, 0.18, 0.1, 0.16, 0.12, 0.09, 0.075] {
+        passes += 1;
+        let mut run = Session {
+            pitch,
+            world: base.world.clone(),
+            tracks: base.tracks.clone(),
+            vias: base.vias.clone(),
+            ids: base.ids.clone(),
+            layers: base.layers.clone(),
+            prices: base.prices.clone(),
+            metrics: Default::default(),
+            telemetry: Default::default(),
+            failures: base.failures.clone(),
+            escapes: base.escapes.clone(),
+            ..base
+        };
+        run.world.seed_demand(&run.tracks, &run.vias);
+        let mut order: Vec<_> = nets
+            .keys()
+            .copied()
+            .filter(|n| !paired.contains(n))
+            .collect();
+        // Alternate global negotiation with focused retries. Keep successful
+        // nets and rip up only the unresolved ones on the last two passes.
+        if passes > 6 {
+            let (winner, unresolved) = best.as_ref().unwrap();
+            order.retain(|n| unresolved.contains_key(n));
+            for (items, via) in [(&winner.tracks, false), (&winner.vias, true)] {
+                for item in items {
+                    if !base.ids.contains(s(&item["id"]))
+                        && !unresolved.contains_key(s(&item["net"]))
+                    {
+                        run.add(item.clone(), via)
+                    }
+                }
+            }
+        }
+        let escape_deadline = run
+            .deadline
+            .min(Instant::now() + Duration::from_millis(140));
+        let mut planes: BTreeMap<i64, Vec<&Pad>> = BTreeMap::new();
+        let eligible = pour::plane_pours(run.req, &run.world, &run.layers);
+        let mut constrained = Vec::new();
+        for &n in &order {
+            if nets[n].len() < 2 {
+                continue;
+            }
+            if eligible.iter().any(|p| p.net == n) {
+                // Commit each net before building the next plane's antipads.
+                for p in eligible.iter().filter(|p| p.net == n) {
+                    let before = run.vias.len();
+                    run.allocate(&nets[n], Some(p.layer), &dense, escape_deadline);
+                    run.metrics.plane_fanout_vias += run.vias.len() - before;
+                }
+            } else if let Some(&l) = run
+                .layers
+                .iter()
+                .find(|l| run.world.legacy_planes && board["plane_layer_nets"][l.to_string()] == n)
+            {
+                planes.entry(l).or_default().extend(nets[n].iter().copied());
+            } else if matches!(passes, 2 | 4 | 6) {
+                constrained.extend(nets[n].iter().copied().filter(|p| p.layers.len() == 1));
+            } else if passes == 1 && !dense.is_empty() {
+                constrained.extend(nets[n].iter().copied().filter(|p| {
+                    p.layers.len() == 1
+                        && dense.contains(&escape::key(p))
+                        && nets[n].iter().any(|q| !q.layers.contains(&p.layers[0]))
+                }));
+            }
+        }
+        run.allocate(&constrained, None, &dense, escape_deadline);
+        for (layer, lands) in planes {
+            run.allocate(&lands, Some(layer), &dense, escape_deadline);
+        }
+        order.sort_by_key(|&n| {
+            use std::cmp::Reverse;
+            (
+                Reverse(fail_counts.get(n).copied().unwrap_or(0)),
+                !priority.contains(n),
+                Reverse(nets[n].len()),
+            )
+        });
+
+        for n in order {
+            if Instant::now() >= pass_deadline {
+                if nets[n].len() > 1 {
+                    run.failure(n, FailureCode::Deadline)
+                }
+                escape::release(&mut run, n);
+                continue;
+            }
+            let prior_failures = run.failures.len();
+            let missing = run.branch(n, &nets[n], eligible.iter().any(|p| p.net == n));
+            let r = rule(run.req, n);
+            if r.neck_width.is_some()
+                && (!missing.is_empty() || run.failures.len() > prior_failures)
+                && escape::recover_pad_entries(&mut run, n, &nets[n], &missing, r)
+            {
+                run.world.clear_failed(n);
+                run.failures.truncate(prior_failures);
+            }
+            escape::release(&mut run, n);
+        }
+        let check = Instant::now();
+        let (errors, failed_constraints) = connectivity::disconnected(&mut run, false, endpoints);
+        connectivity_ms += check.elapsed().as_secs_f64() * 1000.;
+        priority = errors.keys().copied().collect();
+        for &net in &priority {
+            *fail_counts.entry(net).or_default() += 1;
+        }
+        let key = (
+            errors
+                .iter()
+                .filter(|(n, _)| {
+                    run.world.legacy_planes
+                        && run
+                            .layers
+                            .iter()
+                            .any(|l| board["plane_layer_nets"][l.to_string()] == **n)
+                })
+                .map(|(_, p)| p.len())
+                .sum(),
+            errors.values().map(Vec::len).sum(),
+            errors.len(),
+            failed_constraints,
+            run.vias.len(),
+        );
+        base.world.congestion = run.world.finish_pass(&mut run.metrics);
+        totals.merge(run.metrics);
+        if key < score {
+            score = key;
+            best = Some((run, errors))
+        }
+        if (priority.is_empty() && failed_constraints == 0) || Instant::now() >= pass_deadline {
+            break;
+        }
+    }
+    let (mut run, mut errors) = best.unwrap();
+    run.deadline = deadline;
+    // Local repair removes blockers, invalidating the global congestion prices.
+    run.world.congestion = None;
+    // Report the winning copper, not speculative vias from discarded passes.
+    totals.plane_fanout_vias = run.metrics.plane_fanout_vias;
+    totals.plane_islands_verified = run.metrics.plane_islands_verified;
+    totals.plane_fanout_fallbacks = run.metrics.plane_fanout_fallbacks;
+    run.metrics = totals;
+    run.telemetry = base.telemetry;
+    let mut failed_constraints = score.3;
+    if !errors.is_empty()
+        && !preserve_all
+        && Instant::now() < deadline
+        && ripup::repair_blocked_endpoints(&mut run, &errors, endpoints, &targets)
+    {
+        (errors, failed_constraints) = connectivity::disconnected(&mut run, false, endpoints);
+    }
+    if !errors.is_empty() && Instant::now() < deadline {
+        let pitch = run.pitch;
+        run.pitch = 0.1;
+        let check = Instant::now();
+        (errors, failed_constraints) = connectivity::disconnected(&mut run, true, endpoints);
+        connectivity_ms += check.elapsed().as_secs_f64() * 1000.;
+        run.pitch = pitch;
+    }
+    if Instant::now() >= deadline {
+        for &net in errors.keys() {
+            if !run
+                .failures
+                .iter()
+                .any(|f| f["net"] == net && f["code"] == "Deadline")
+            {
+                run.failure(net, FailureCode::Deadline);
+            }
+        }
+    }
+    if !arr(&req["resolved_rules"]["unverified_rules"]).is_empty() {
+        for &net in errors.keys() {
+            if !run.failures.iter().any(|f| f["net"] == net) {
+                run.failure(net, FailureCode::UnknownRule);
+            }
+        }
+    }
+    let routing_search_ms =
+        started.elapsed().as_secs_f64() * 1000. - world_build_ms - connectivity_ms;
+    run.metrics.s2_invocations = pathfinder::take_s2_invocations();
+    let mut feedback = feedback::make(
+        &req,
+        &all,
+        &errors,
+        &run.layers,
+        Instant::now() >= deadline,
+        endpoints,
+        &run.failures,
+        run.metrics,
+        &run.telemetry,
+    );
+    feedback::detours(&mut feedback, &run, &all);
+    let converged = errors.is_empty() && failed_constraints == 0;
+    feedback["converged"] = json!(converged);
+    // Only a reloaded and independently verified result can be promoted.
+    feedback["solve_status"] = json!(if converged {
+        SolveStatus::Unverified
+    } else if Instant::now() >= deadline {
+        SolveStatus::BudgetExhausted
+    } else {
+        SolveStatus::SearchExhausted
+    });
+    Ok(
+        json!({"result":{"engine_name":"coopt-router-rs","tracks":run.tracks,"vias":run.vias,"metrics":{"dp_budget_ms":dp_cap.as_secs_f64()*1000.,"dp_elapsed_ms":run.telemetry.dp_elapsed_ms,"rust_parse_ms":0.,"world_build_ms":world_build_ms,"routing_search_ms":routing_search_ms,"connectivity_ms":connectivity_ms,"elapsed_ms":started.elapsed().as_secs_f64()*1000.,"ripup_passes":passes-1,"grid_pitch_mm":run.pitch,"routed_nets":nets.len()-errors.len()}},"feedback":feedback}),
+    )
+}

@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=64", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "coopt-v2"
+version = "0.1.0"
+description = "CoOpt-v2 PCB interchange and independent geometry auditor"
+requires-python = ">=3.11"
+dependencies = ["pydantic>=2.0", "shapely>=2.0", "numpy>=1.26", "ortools>=9.10"]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0"]
+
+[project.scripts]
+coopt-v2 = "coopt_v2.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["python"]
+
+[tool.setuptools.package-data]
+coopt_v2 = ["viz/templates/*.html"]
+
+
