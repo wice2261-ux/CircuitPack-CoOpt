@@ -45,6 +45,39 @@ def _boundary_lands(comp, adjacent, pair, candidates):
     return sorted(candidates, key=lambda p: round(pad_center_world(p, pose).distance(center), 9))
 
 
+def _through_lands(comp, previous, following, pair):
+    """Infer only a two-port pass-through with distinct, unambiguous neighbours."""
+    pose = ComponentPoseV2.from_component(comp)
+    ports = {}
+    for net in (pair.positive_net, pair.negative_net):
+        pads = [p for p in comp.pads if p.net == net]
+        if len(pads) != 2:
+            return {}
+        costs = []
+        projection = []
+        x, y = (pad_center_world(p, pose) for p in pads)
+        span = x.distance(y)
+        if span <= 1e-6:
+            return {}
+        for adjacent in (previous, following):
+            if adjacent is None:
+                return {}
+            other = ComponentPoseV2.from_component(adjacent)
+            pins = [pad_center_world(p, other) for p in adjacent.pads if p.net == net]
+            if not pins:
+                return {}
+            center = MultiPoint(pins).centroid
+            a, b = (pad_center_world(p, pose).distance(center) for p in pads)
+            costs.append(a - b)
+            projection.append((a*a - b*b + span*span) / (2 * span*span))
+        # A neighbour can lie between the two lands. Compare the two
+        # one-to-one assignments instead of choosing both ports greedily.
+        if min(projection) >= 1 or max(projection) <= 0 or abs(costs[0] - costs[1]) <= 1e-6:
+            return {}
+        ports[net] = pads if costs[0] < costs[1] else pads[::-1]
+    return ports
+
+
 def resolve_contract_v2(board: BoardIRv2, legacy_contract=None) -> tuple[Contractv2, list[str]]:
     """Convert a legacy or v2 contract, retaining unresolved references as diagnostics."""
     derived = legacy_contract is None
@@ -111,6 +144,10 @@ def resolve_contract_v2(board: BoardIRv2, legacy_contract=None) -> tuple[Contrac
                     continue
                 members = [e for e in explicit if e.comp_id == comp.id and e.role != "generic"]
                 interior = 0 < index < len(parts) - 1
+                # Only derive roles for automatically generated flow chains.
+                # Preserve user-supplied ambiguity and explicit role assignments.
+                through = (_through_lands(comp, parts[index - 1], parts[index + 1], pair)
+                           if derived and interior and not members else {})
                 for polarity, net in (("pos", pair.positive_net), ("neg", pair.negative_net)):
                     typed = {e.role for e in members if e.net == net}
                     candidates = sorted((p for p in comp.pads if p.net == net),
@@ -125,6 +162,11 @@ def resolve_contract_v2(board: BoardIRv2, legacy_contract=None) -> tuple[Contrac
                     if len(candidates) > 1:
                         labels = ", ".join(f"{p.pad_number}/{p.pad_id}" for p in candidates)
                         if interior:
+                            if net in through:
+                                members.extend(_endpoint(comp, pad, role)
+                                               for pad, role in zip(through[net], roles))
+                                warnings.append(f"{context}: inferred in/out by distinct adjacent stages")
+                                continue
                             if not typed.issuperset(roles):
                                 pair.intent_status = "ambiguous"
                                 warnings.append(f"{context}: {labels} (ambiguous stage; specify typed endpoints)")

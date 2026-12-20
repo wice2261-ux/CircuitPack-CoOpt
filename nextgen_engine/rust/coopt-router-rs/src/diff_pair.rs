@@ -79,6 +79,7 @@ pub(crate) struct RouteOutput {
 #[derive(Default)]
 struct Stats {
     expanded: usize,
+    paired_expanded: usize,
     rejected: std::collections::BTreeMap<&'static str, usize>,
     blockers: Vec<Value>,
     probes: [Vec<(Pt, Pt, i64)>; 2],
@@ -124,6 +125,7 @@ impl Trace<'_> {
             "pair_id": self.pair_id, "nets": self.nets, "template_id": self.template,
             "launch_pad_ids": launch.iter().map(|p| pad_key(p)).collect::<Vec<_>>(),
             "link_index": index, "link_kind": kind, "expanded_nodes": stats.expanded,
+            "paired_expanded_nodes": stats.paired_expanded,
             "elapsed_ms": now.duration_since(start).as_secs_f64()*1000.,
             "deadline_remaining_ms": self.deadline.saturating_duration_since(now).as_secs_f64()*1000.,
             "via_budget_before": before, "via_budget_after": after,
@@ -144,7 +146,7 @@ impl Trace<'_> {
                 let status = match reason {
                     "node_limit" | "deadline" => "budget_exhausted",
                     "ambiguous_intent" | "transaction_validation_rejected" => "unverified",
-                    _ => "search_exhausted",
+                    _ => "candidate_truncated",
                 };
                 for net in self.nets {
                     let mut failure = row.clone();
@@ -351,6 +353,9 @@ impl Pair<'_> {
         }
         let src = mid(start);
         let dst = mid(end);
+        // The two pad centres can straddle an obstacle. Allow a fan-out
+        // proportional to their separation, including lateral arrivals.
+        let arrival_radius = 1.5 + (dist(end[0].p, end[1].p) * 0.5 - self.radius).max(0.);
         if budget == 0
             && !self
                 .layers
@@ -361,6 +366,17 @@ impl Pair<'_> {
             return Err("via_budget_exhausted");
         }
         let corridor = self.corridor(w, src, dst, future, deadline);
+        let prices = w
+            .congestion
+            .as_ref()
+            .map(|map| self.nets.map(|net| map.prepare_net(net)));
+        let rent = |p, l| {
+            prices.as_ref().map_or(0., |pair| {
+                pair.iter()
+                    .map(|price| price.penalty_fast(p, l))
+                    .fold(0., f64::max)
+            })
+        };
         let bias = |p: Pt, l: i64| {
             let mut factor = if corridor.is_empty() || corridor.contains(&cell(p)) {
                 1.
@@ -387,7 +403,7 @@ impl Pair<'_> {
                     }
                 }
             }
-            factor
+            factor * (1. + rent(p, Some(l)))
         };
         let templates: [[_; 3]; 8] =
             std::array::from_fn(|h| [0, 1, 7].map(|d| self.template(h, (h + d) % 8)));
@@ -488,9 +504,12 @@ impl Pair<'_> {
                 return Err("deadline");
             }
             stats.expanded += 1;
+            stats.paired_expanded += 1;
             let c = self.center(s);
             let (dx, dy) = (dst.0 - c.0, dst.1 - c.1);
-            if common(end, s.layer) && dist(c, dst) < 1.5 && dx * dir(s.h).0 + dy * dir(s.h).1 > 0.
+            if common(end, s.layer)
+                && dist(c, dst) < arrival_radius
+                && dx * dir(s.h).0 + dy * dir(s.h).1 >= -1e-9
             {
                 if let Some(paths) =
                     self.escape(w, s.layer, self.tips(s, self.radius), end.map(|p| p.p))
@@ -565,7 +584,7 @@ impl Pair<'_> {
                                 vias: s.vias + 1,
                                 ..s
                             },
-                            g + 4.,
+                            g + 4. * (1. + rent(c, None)),
                             Some(idx),
                             paths,
                             &mut queue,
@@ -788,6 +807,7 @@ struct Template<'a> {
     ports: Vec<Ports<'a>>,
     first: usize,
     planar_first: bool,
+    extras_first: bool,
 }
 
 impl<'a> TopologyIntent<'a> {
@@ -860,14 +880,29 @@ impl<'a> TopologyIntent<'a> {
                     ports: ports.clone(),
                     first,
                     planar_first: mask == 0,
+                    extras_first: false,
                 });
             }
         }
         if !self.extras.is_empty() {
+            // Interleaved redundant lands can be trapped by an otherwise
+            // valid launch. Reserve their local connections before the trunk.
+            for first in 0..2 {
+                result.insert(
+                    1 + first,
+                    Template {
+                        ports: self.ports.clone(),
+                        first,
+                        planar_first: false,
+                        extras_first: true,
+                    },
+                );
+            }
             result.push(Template {
                 ports: self.ports.clone(),
                 first: 0,
                 planar_first: false,
+                extras_first: false,
             });
         }
         result
@@ -997,7 +1032,7 @@ impl Pair<'_> {
                 let budget = remaining[0].min(remaining[1]);
                 let path = match direct {
                     Some(path) => path,
-                    None => self.search(
+                    None => match self.search(
                         w,
                         start,
                         end,
@@ -1006,7 +1041,51 @@ impl Pair<'_> {
                         &mut stats,
                         &candidate.ports[j + 2..],
                         avoid,
-                    )?,
+                    ) {
+                        Ok(path) => path,
+                        Err(reason) => {
+                            // A rigid paired heading can be impossible at a
+                            // wide fanout. Try each lane order between these
+                            // same two ports, still inside the outer topology
+                            // audit and atomic pair transaction.
+                            if avoid.is_empty() && candidate.ports.len() > 2 {
+                                for first in [candidate.first, 1 - candidate.first] {
+                                    if Instant::now() >= deadline {
+                                        break;
+                                    }
+                                    let mut trial = w.clone();
+                                    let mut budget = prior;
+                                    let ok = tx
+                                        .try_bundle(|tx| {
+                                            for i in [first, 1 - first] {
+                                                if !self.join(
+                                                    tx,
+                                                    &mut trial,
+                                                    before,
+                                                    start[i],
+                                                    end[i],
+                                                    i,
+                                                    &mut budget[i],
+                                                    false,
+                                                    deadline,
+                                                    &mut stats,
+                                                ) {
+                                                    return Err(Rejection::InvalidObject);
+                                                }
+                                            }
+                                            Ok(())
+                                        })
+                                        .is_ok();
+                                    if ok {
+                                        *remaining = budget;
+                                        *w = trial;
+                                        return Ok(());
+                                    }
+                                }
+                            }
+                            return Err(reason);
+                        }
+                    },
                 };
                 let used = path.iter().filter(|m| m.0 != m.1).count();
                 for count in remaining.iter_mut() {
@@ -1301,7 +1380,7 @@ impl Pair<'_> {
             points.retain(|v| self.layers.contains(&v.1));
             points
         };
-        let from = contacts(a, taps.remove(&ra));
+        let from = contacts(a, taps.get(&ra).cloned());
         let to = contacts(b, taps.remove(&rb));
         let search = Search {
             world: w,
@@ -1314,7 +1393,31 @@ impl Pair<'_> {
             hint: None,
             via_limit: if planar { 0 } else { *remaining },
         };
-        let path = match search.wire(&from, &to) {
+        let result = search.wire(&from, &to).or_else(|err| {
+            if a.comp != b.comp || Instant::now() >= deadline {
+                return Err(err);
+            }
+            // Redundant lands can be boxed in on the launch side. Start
+            // from the unconnected land and seek a tap on the *same*
+            // certified island, allowing the full remaining via allowance.
+            // The outer intent check still rejects a stage bypass.
+            stats.expanded += err.expanded_nodes;
+            let mut targets = from.clone();
+            targets.extend(
+                taps.remove(&ra)
+                    .into_iter()
+                    .flatten()
+                    .filter(|v| self.layers.contains(&v.1)),
+            );
+            let reverse = Search {
+                via_limit: *remaining,
+                deadline: deadline.min(Instant::now() + Duration::from_millis(100)),
+                pitch: self.step,
+                ..search
+            };
+            reverse.wire(&to, &targets)
+        });
+        let path = match result {
             Ok(path) => path,
             Err(err) => {
                 stats.expanded += err.expanded_nodes;
@@ -1365,6 +1468,9 @@ pub fn route(
 ) -> RouteOutput {
     let mut output = RouteOutput::default();
     let mut w = world.clone();
+    // Keep both lanes and every staged sibling strict, matching atomic replay.
+    // Other nets may still negotiate against this pair after publication.
+    w.present_factor = None;
     if list(&req["contract"]["diff_pairs"]).is_empty() {
         return output;
     }
@@ -1383,7 +1489,13 @@ pub fn route(
         let now = Instant::now();
         let remaining_pairs = (specs.len() - idx) as u32;
         let pair_deadline = now + deadline.saturating_duration_since(now) / remaining_pairs;
-        let width = spec["width_mm"].as_f64().unwrap_or(0.15);
+        // Transaction replay enforces every applicable nominal width. A
+        // differential target alone does not authorize a whole-run neck.
+        let width = list(&req["contract"]["net_classes"])
+            .iter()
+            .filter(|c| list(&c["nets"]).iter().any(|n| nets.contains(&s(n))))
+            .map(|c| crate::protocol::class_rule(c).width)
+            .fold(spec["width_mm"].as_f64().unwrap_or(0.15), f64::max);
         let clearance = w.clearance(nets[0]).max(w.clearance(nets[1])).max(1e-6);
         let radius = (width + clearance.max(spec["gap_mm"].as_f64().unwrap_or(0.15))) * 0.5 + 0.001;
         let [a, b] = nets.map(|n| rule(req, n));
@@ -1528,6 +1640,17 @@ pub fn route(
                 } else {
                     let mut trial = w.clone();
                     let mut remaining = available;
+                    if candidate.extras_first {
+                        pair.attach_extras(
+                            &mut tx,
+                            &mut trial,
+                            &intent,
+                            &candidate,
+                            &mut trace,
+                            &mut remaining,
+                            pair_deadline,
+                        );
+                    }
                     let failed = (0..candidate.ports.len() - 1).find(|&j| {
                         !pair.connect(
                             &mut tx,
@@ -1543,7 +1666,7 @@ pub fn route(
                     });
                     if let Some(j) = failed {
                         tx.rollback();
-                        if j == 0 || Instant::now() >= pair_deadline {
+                        if candidate.extras_first || j == 0 || Instant::now() >= pair_deadline {
                             break;
                         }
                         continue;
@@ -1574,7 +1697,10 @@ pub fn route(
                 );
                 let Ok(missing) = result else {
                     tx.rollback();
-                    if candidate.ports.len() <= 2 || Instant::now() >= pair_deadline {
+                    if candidate.extras_first
+                        || candidate.ports.len() <= 2
+                        || Instant::now() >= pair_deadline
+                    {
                         break;
                     }
                     continue;
@@ -1588,14 +1714,14 @@ pub fn route(
                 }
                 let started = Instant::now();
                 let added = tx.delta().added.clone();
-                let ok = if missing == 0 {
-                    tx.commit().is_ok()
+                let validation = if missing == 0 {
+                    tx.commit().map(|_| ())
                 } else {
-                    let valid = tx.validate().is_ok();
+                    let valid = tx.validate();
                     tx.rollback();
                     valid
                 };
-                if !ok {
+                if let Err(rejection) = validation {
                     trace.record(
                         started,
                         0,
@@ -1606,6 +1732,8 @@ pub fn route(
                         Stats::default(),
                         Some("transaction_validation_rejected"),
                     );
+                    trace.rows.last_mut().unwrap()["transaction_rejection"] =
+                        json!(format!("{rejection:?}"));
                     continue;
                 }
                 fewest_missing = missing;
@@ -1678,6 +1806,30 @@ pub fn route(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transaction_width_matches_every_applicable_class() {
+        let mut req = fixture();
+        req["contract"]["diff_pairs"][0]["width_mm"] = json!(0.15);
+        req["contract"]["net_classes"] = json!([
+            {"name":"a","nets":["P","N"],"width_mm":0.18},
+            {"name":"b","nets":["N"],"width_profile":{"nominal_width_mm":0.2}}
+        ]);
+        let output = route(
+            &req,
+            &World::new(&req),
+            &crate::geometry::pads(&req),
+            &[],
+            &[],
+            Instant::now() + Duration::from_secs(5),
+        );
+        assert!(output.dp_failures.is_empty(), "{:?}", output.dp_failures);
+        for net in ["P", "N"] {
+            assert!(output.tracks.iter().any(|t| t["net"] == net));
+        }
+        assert!(output.tracks.iter().all(|t| t["width_mm"] == 0.2));
+    }
+
     fn fixture() -> Value {
         let component = |id: &str, x: f64| {
             json!({"id":id,"designator":id,"x_mm":x,"y_mm":3.0,"pads":[
@@ -1755,7 +1907,7 @@ mod tests {
             output.dp_diagnostics[0]["failure_reason"],
             "no_legal_arrival"
         );
-        assert_eq!(output.dp_failures[0]["solve_status"], "search_exhausted");
+        assert_eq!(output.dp_failures[0]["solve_status"], "candidate_truncated");
         let output = solve(&[json!({"id":"existing","net":"P","x_mm":2.,"y_mm":5.,
                                     "diameter_mm":0.6,"drill_mm":0.3})]);
         assert_eq!(

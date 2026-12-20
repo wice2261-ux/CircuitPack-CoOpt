@@ -115,7 +115,7 @@ fn analyze(
     impact
 }
 
-fn publish(run: &mut Session, base: &ImmutableBase) {
+pub(crate) fn publish(run: &mut Session, base: &ImmutableBase) {
     run.tracks.clear();
     run.vias.clear();
     run.ids.clear();
@@ -203,16 +203,14 @@ fn bridge(
     to: &Group,
     window: Option<Bounds>,
     deadline: Instant,
-    displaced: bool,
 ) -> Option<Group> {
     if Instant::now() >= deadline || from.is_empty() || to.is_empty() {
         return None;
     }
     let mut world = tx.view().routing_world();
-    // Give the victim first use of the passage it just freed. Its own
-    // failed probes can dominate the history there. Price the displaced
-    // nets against that history and the newly staged victim copper.
-    if displaced && run.world.congestion.is_some() {
+    // Reprice the transactional view after removal. Both the victim and
+    // displaced branches inherit history, excluding their own demand.
+    if run.world.congestion.is_some() {
         let mut tracks = Vec::new();
         let mut vias = Vec::new();
         for o in tx.view().visible_objects() {
@@ -327,7 +325,7 @@ fn connect_victim(
     } else {
         outer
     };
-    if bridge(run, tx, net, &to, &from, bounds, deadline, false).is_none() {
+    if bridge(run, tx, net, &to, &from, bounds, deadline).is_none() {
         let r = rule(run.req, net);
         let width = r.neck_width.ok_or("victim_connect_failed")?;
         let mut world = tx.view().routing_world();
@@ -350,8 +348,8 @@ fn connect_victim(
         if entries.is_empty() {
             return Err("victim_connect_failed");
         }
-        let path = bridge(run, tx, net, &to, &from, bounds, deadline, false)
-            .ok_or("victim_connect_failed")?;
+        let path =
+            bridge(run, tx, net, &to, &from, bounds, deadline).ok_or("victim_connect_failed")?;
         for (is_start, entry) in entries {
             let end = if is_start { path.last() } else { path.first() };
             if end == Some(&entry.transition) {
@@ -441,7 +439,7 @@ fn repair(
                     .filter_map(|r| taps.remove(r))
                     .flatten()
                     .collect();
-                bridge(run, tx, net, &from, &to, Some(window), deadline, true)
+                bridge(run, tx, net, &from, &to, Some(window), deadline)
                     .ok_or("rebridge_failed")?;
                 let after = Graph::on_net(&tx.view(), net);
                 if ids

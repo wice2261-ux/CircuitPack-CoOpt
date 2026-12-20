@@ -3,6 +3,9 @@
 import os
 from pathlib import Path
 
+from cpco.eprj3.writer import _mil
+from cpco.ir.units import mil_to_mm
+
 from ..adapters import resolve_contract_v2
 from ..waivers import effective_contract
 from ..protocol import EngineCapabilities, RoutingEngineV2, RoutingOutputV2, RoutingRequestV2, SubprocessEngineV2
@@ -38,7 +41,22 @@ class RustRoutingEngineV2(RoutingEngineV2):
         contract, _ = resolve_contract_v2(request.board, request.contract)
         contract = effective_contract(request.board, contract)
         timeout = max(self.transport.timeout, (request.time_budget_s or 0.0) + 30.0)
-        return self.transport.route(request.model_copy(update={"contract": contract}), timeout=timeout)
+        output = self.transport.route(request.model_copy(update={"contract": contract}), timeout=timeout)
+        if request.board.source_snapshot is not None:
+            # Use the writer's native coordinate lattice for new copper. A
+            # segment endpoint on another layer's centreline can otherwise
+            # become a projection crossing only after the mil round trip.
+            prior = request.previous_routing or request.board
+            existing = {item.id for item in (*prior.tracks, *prior.vias)}
+            for items, fields in (
+                (output.result.tracks, ("start_x_mm", "start_y_mm", "end_x_mm", "end_y_mm")),
+                (output.result.vias, ("x_mm", "y_mm")),
+            ):
+                for item in items:
+                    if item.ownership == "router_generated" and item.id not in existing:
+                        for field in fields:
+                            setattr(item, field, mil_to_mm(_mil(getattr(item, field))))
+        return output
 
 
 def resolve_routing_engine(name: str = "auto") -> RoutingEngineV2:

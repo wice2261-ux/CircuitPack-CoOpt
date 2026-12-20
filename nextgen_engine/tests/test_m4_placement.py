@@ -33,6 +33,26 @@ def test_only_derived_classes_receive_legacy_provenance(monkeypatch):
     assert resolve_contract_v2(board, contract)[0].net_classes[0].provenance == ""
 
 
+def test_auto_through_lands_require_unambiguous_adjacent_stages(monkeypatch):
+    from coopt_v2.adapters import resolve
+
+    board = BoardIRv2(components=[
+        component("first", 2, 2, [("P", -.3), ("N", .3)]),
+        component("middle", 2, 6, [("P", 1), ("P", -1), ("N", -.7), ("N", .7)]),
+        component("last", 2, 10, [("P", -.3), ("N", .3)]),
+    ])
+    pair = DiffPairV2Constraint(name="link", positive_net="P", negative_net="N",
+                                flow_chain=["first", "middle", "last"])
+    contract = Contractv2(diff_pairs=[pair])
+    monkeypatch.setattr(resolve, "derive_default_contract", lambda board: contract)
+    derived = resolve_contract_v2(board)[0].diff_pairs[0]
+    assert {e.role: e.pad_id for e in derived.stages[1].endpoint_refs} == {
+        "diff_pos_in": "p2", "diff_pos_out": "p1", "diff_neg_in": "p3", "diff_neg_out": "p4"}
+    assert resolve_contract_v2(board, contract)[0].diff_pairs[0].intent_status == "ambiguous"
+    board.components[-1].y_mm = 3
+    assert resolve_contract_v2(board)[0].diff_pairs[0].intent_status == "ambiguous"
+
+
 def test_resolve_boundary_lands_and_ambiguous_interior():
     left = component("left", 2, 2, [("P", -1), ("P", 1), ("N", 0)])
     middle = component("middle", 6, 3, [("P", -.5), ("N", .5), ("P", 0)])

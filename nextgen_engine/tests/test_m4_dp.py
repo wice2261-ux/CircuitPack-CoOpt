@@ -37,7 +37,12 @@ def _failure(request, reason, kind, index):
             "via_budget_after", "topology_rejection_reason"} <= row.keys()
     failures = [f for f in feedback.route_failures if f.get("failure_reason") == reason]
     assert {f["net"] for f in failures} == {"P", "N"}
-    assert all(f["solve_status"] in {"budget_exhausted", "unverified", "search_exhausted"}
+    expected = {
+        "node_limit": "budget_exhausted",
+        "deadline": "budget_exhausted",
+        "ambiguous_intent": "unverified",
+    }.get(reason, "candidate_truncated")
+    assert all(f["solve_status"] == expected
                and f.get("evidence_level") != "CAPACITY_CUT_PROOF" for f in failures)
     return row
 
@@ -85,7 +90,9 @@ def test_node_limit():
         region_id="wall", kind="keepout", prohibit_types=["TRACK", "VIA"],
         outer_ring_mm=[(8, 0), (9, 0), (9, 8), (8, 8)]))
     row = _failure(request, "node_limit", "paired", 2)
-    assert row["expanded_nodes"] == 20000
+    # Single-lane fallback searches contribute to total work after the pair cap.
+    assert row["paired_expanded_nodes"] == 20000
+    assert row["expanded_nodes"] >= row["paired_expanded_nodes"]
 
 
 def test_topology_bypass():

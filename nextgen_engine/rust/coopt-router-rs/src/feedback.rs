@@ -5,7 +5,7 @@ use crate::{
 };
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct Telemetry {
     pub budget_escalations: usize,
     pub dp_diagnostics: Vec<Value>,
@@ -87,7 +87,8 @@ impl Metrics {
 }
 
 fn proof_allowed(failures: &[Value], net: &str, timeout: bool, req: &Value) -> bool {
-    !timeout
+    req["ablation"]["ablate_ul_proof"] != true
+        && !timeout
         && arr(&req["resolved_rules"]["unverified_rules"]).is_empty()
         && !failures.iter().any(|f| {
             f["net"] == net
@@ -105,7 +106,7 @@ fn proof_allowed(failures: &[Value], net: &str, timeout: bool, req: &Value) -> b
 
 // A proof requires a geometric cut, never just an exhausted search.
 // The extra margin covers the entire +/-0.25 mm pose box of a Benders cut.
-fn sealed(req: &Value, p: &Pad, pads: &[Pad]) -> bool {
+pub(crate) fn sealed(req: &Value, p: &Pad, pads: &[Pad]) -> bool {
     use crate::geometry::{Bounds, Polygon, Shape};
     use crate::smooth::distance;
     let radius = |q: &Pad| match &q.shape {

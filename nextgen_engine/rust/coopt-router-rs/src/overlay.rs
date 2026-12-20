@@ -74,7 +74,7 @@ type Key = (i64, i64, i64);
 fn key(((x, y), l): Vertex) -> Key {
     ((x * 1e9).round() as i64, (y * 1e9).round() as i64, l)
 }
-fn projection(p: Pt, a: Pt, b: Pt) -> Pt {
+pub(crate) fn projection(p: Pt, a: Pt, b: Pt) -> Pt {
     let (x, y) = (b.0 - a.0, b.1 - a.1);
     let t = (((p.0 - a.0) * x + (p.1 - a.1) * y) / (x * x + y * y).max(1e-24)).clamp(0., 1.);
     (a.0 + t * x, a.1 + t * y)
@@ -217,10 +217,47 @@ fn events(
                 .min()
                 .unwrap_or(i64::MAX)
         });
-        for layer in layers {
+        for (layer_index, layer) in layers.into_iter().enumerate() {
             let quota = (map.len() + 24).min(max_events);
             if map.len() >= max_events {
                 return true;
+            }
+            // Spend a bounded part of the existing event budget on true
+            // ridges. Via supports span every layer, so probe them once.
+            for via in [false, true] {
+                if via && (layer_index != 0 || search.via_limit == 0 || search.layers.len() < 2) {
+                    continue;
+                }
+                if std::time::Instant::now() >= search.deadline {
+                    return true;
+                }
+                for p in search
+                    .world
+                    .ridge_sites(search.net, layer, origin, reach, search.rule, via)
+                    .into_iter()
+                    // Avoid tiny stubs wholly inside a terminal's trace cap.
+                    // A drill at that offset can still be useful.
+                    .filter(|&p| {
+                        via || !from
+                            .iter()
+                            .chain(to)
+                            .any(|&(q, l)| layer == l && distance(p, q) < search.rule.width * 0.5)
+                    })
+                    .take(4)
+                {
+                    if map.len() >= quota {
+                        break;
+                    }
+                    if let std::collections::btree_map::Entry::Vacant(e) =
+                        map.entry(key((p, layer)))
+                    {
+                        e.insert(Access {
+                            event: true,
+                            ..Default::default()
+                        });
+                        search.world.record_anchor();
+                    }
+                }
             }
             let area = Bounds::around(origin, origin, reach);
             let mut features = vec![];

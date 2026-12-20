@@ -63,6 +63,16 @@ pub struct ContactEvidence {
     pub baseline_contact_id: Option<String>,
 }
 
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub(crate) struct Ablation {
+    pub ablate_negotiation: bool,
+    pub ablate_shadow_price: bool,
+    pub ablate_ul_proof: bool,
+    pub ablate_continuous_shove: bool,
+    pub ablate_phase2_tighten: bool,
+}
+
 #[derive(Deserialize)]
 pub struct Request {
     pub board: Value,

@@ -3,6 +3,7 @@ mod clearance;
 mod congestion;
 mod connectivity;
 mod contact;
+mod density;
 mod diff_pair;
 mod escape;
 mod feedback;
@@ -19,8 +20,10 @@ mod pathfinder;
 mod pour;
 pub mod protocol;
 pub mod ripup;
+mod shove;
 mod signature;
 mod smooth;
+mod tighten;
 pub mod transaction;
 pub mod views;
 #[cfg(test)]
@@ -70,6 +73,7 @@ fn attach(groups: &mut Vec<Group>, mut g: Group) {
     }
     groups.push(g)
 }
+#[derive(Clone)]
 struct Session<'a> {
     req: &'a Value,
     world: World,
@@ -153,6 +157,16 @@ impl Session<'_> {
             .copied()
             .filter(|&l| self.world.route_layer(n, l))
             .collect();
+        // Unresolved stages may use single-lane search, but their per-lane
+        // via cap still applies across all branches and existing copper.
+        let limit = arr(&self.req["contract"]["diff_pairs"])
+            .iter()
+            .filter(|p| p["positive_net"] == n || p["negative_net"] == n)
+            .map(|p| {
+                (p["max_vias"].as_u64().unwrap_or(2) as usize)
+                    .saturating_sub(self.vias.iter().filter(|v| v["net"] == n).count())
+            })
+            .fold(limit, usize::min);
         let search = self.search(n, rule, &layers, limit);
         let allowed = |v: &&Vertex| layers.contains(&v.1);
         let a: Group = a.iter().filter(allowed).copied().collect();
@@ -451,6 +465,50 @@ pub fn inspect(request: Request) -> Value {
     views::inspect(&req, arr(&copper["tracks"]), arr(&copper["vias"]))
 }
 
+// Negotiation prices only movable pairs. Replay the whole incumbent strictly
+// before optimizing, including retained copper and drill-to-drill distances.
+fn legal_incumbent(run: &Session) -> bool {
+    let mut world = World::new(run.req);
+    world.certified_necks.clone_from(&run.world.certified_necks);
+    for t in &run.tracks {
+        let name = s(&t["net"]);
+        let gap = world
+            .certified_necks
+            .get(s(&t["id"]))
+            .copied()
+            .unwrap_or_else(|| world.clearance(name));
+        if Instant::now() >= run.deadline
+            || !geometry::track_points(t).windows(2).all(|p| {
+                world.validate_track_with_clearance(
+                    world.bind(name),
+                    t["layer_id"].as_i64().unwrap_or(1),
+                    p[0],
+                    p[1],
+                    f(&t["width_mm"]),
+                    gap,
+                )
+            })
+        {
+            return false;
+        }
+        world.add_track(t);
+    }
+    for v in &run.vias {
+        if Instant::now() >= run.deadline
+            || !world.validate_via(
+                world.bind(s(&v["net"])),
+                xy(v),
+                f(&v["diameter_mm"]),
+                f(&v["drill_mm"]),
+            )
+        {
+            return false;
+        }
+        world.add_via(v);
+    }
+    true
+}
+
 pub fn route(request: Request) -> Result<Value, &'static str> {
     pathfinder::take_s2_invocations();
     pathfinder::take_budget_escalations();
@@ -555,7 +613,11 @@ pub fn route(request: Request) -> Result<Value, &'static str> {
     // Even a short run needs a chance to remove blocking copper after
     // exhausting bounded searches against the unchanged world.
     let repair_reserve = if !preserve_all && total_budget >= Duration::from_secs(1) {
-        total_budget.mul_f64(0.20).min(Duration::from_secs(6))
+        if window.is_some() {
+            (total_budget / 2).min(Duration::from_secs(3))
+        } else {
+            total_budget.mul_f64(0.20).min(Duration::from_secs(6))
+        }
     } else {
         Duration::ZERO
     };
@@ -647,7 +709,7 @@ pub fn route(request: Request) -> Result<Value, &'static str> {
     let world_build_ms = started.elapsed().as_secs_f64() * 1000.;
     let mut connectivity_ms = 0.;
     let endpoints = &nets;
-    let mut paired: BTreeSet<_> = arr(&req["contract"]["diff_pairs"])
+    let paired: BTreeSet<_> = arr(&req["contract"]["diff_pairs"])
         .iter()
         .flat_map(|p| [s(&p["positive_net"]), s(&p["negative_net"])])
         .collect();
@@ -655,104 +717,127 @@ pub fn route(request: Request) -> Result<Value, &'static str> {
         ripup::repair_window(&mut base, &targets, &paired);
     }
     length_budget::route(&mut base, &pads, &paired);
-    let has_other_nets = nets.keys().any(|n| !paired.contains(n));
-    let dp_start = Instant::now();
-    let dp_rem = pass_deadline.saturating_duration_since(dp_start);
-    let dp_cap = if paired.is_empty() {
-        Duration::ZERO
-    } else if !has_other_nets {
-        dp_rem
-    } else if dp_rem <= Duration::from_secs(5) {
-        (dp_rem / 2).min(Duration::from_millis(1200))
-    } else {
-        // Smoothly increase the mixed-workload cap from 1.2s to 3s.
-        (Duration::from_millis(1200) + (dp_rem - Duration::from_secs(5)) / 3)
-            .min(Duration::from_secs(3))
-    };
-    let diff_pair::RouteOutput {
-        tracks,
-        vias,
-        dp_failures,
-        dp_diagnostics,
-        skipped_ambiguous_pairs,
-        dp_backtrack_attempts,
-        dp_backtrack_commits,
-    } = diff_pair::route(
-        &req,
-        &base.world,
-        &pads,
-        &base.tracks,
-        &base.vias,
-        dp_start + dp_cap,
-    );
-    base.metrics.dp_backtrack_attempts = dp_backtrack_attempts;
-    base.metrics.dp_backtrack_commits = dp_backtrack_commits;
-    base.telemetry.dp_elapsed_ms = dp_start.elapsed().as_secs_f64() * 1000.;
-    base.telemetry.dp_diagnostics = dp_diagnostics;
-    base.failures.extend(dp_failures);
-    // Explicitly untyped interior stages cannot be coupled. Preserve the
-    // contract for topology scoring while permitting ordinary connectivity.
-    for names in skipped_ambiguous_pairs {
-        for n in names {
-            if !arr(&req["contract"]["diff_pairs"]).iter().any(|p| {
-                p["intent_status"] != "ambiguous"
-                    && (p["positive_net"] == n || p["negative_net"] == n)
-            }) {
-                paired.remove(n.as_str());
-            }
-        }
-    }
-    for t in tracks {
-        base.add(t, false)
-    }
-    for v in vias {
-        base.add(v, true)
-    }
+    let ablation: Ablation = serde_json::from_value(req["ablation"].clone()).unwrap_or_default();
     let mut best: Option<(Session<'_>, BTreeMap<&str, Vec<Pt>>)> = None;
     let mut score = (usize::MAX, usize::MAX, usize::MAX, usize::MAX);
     let mut priority = BTreeSet::new();
     let mut fail_counts: BTreeMap<&str, usize> = BTreeMap::new();
     let mut totals = base.metrics;
     base.world.congestion = congestion::CongestionMap::new(&req, &base.world, &base.layers);
+    base.world.begin_negotiation(&targets);
     let dense = escape::dense_pads(&base, &all);
-    let mut passes = 0;
-    for pitch in [0.15, 0.125, 0.18, 0.1, 0.16, 0.12, 0.09, 0.075] {
-        passes += 1;
-        let mut run = Session {
-            pitch,
-            world: base.world.clone(),
-            tracks: base.tracks.clone(),
-            vias: base.vias.clone(),
-            ids: base.ids.clone(),
-            layers: base.layers.clone(),
-            prices: base.prices.clone(),
-            metrics: Default::default(),
-            telemetry: Default::default(),
-            failures: base.failures.clone(),
-            escapes: base.escapes.clone(),
-            ..base
-        };
-        run.world.seed_demand(&run.tracks, &run.vias);
-        let mut order: Vec<_> = nets
-            .keys()
-            .copied()
-            .filter(|n| !paired.contains(n))
-            .collect();
-        // Alternate global negotiation with focused retries. Keep successful
-        // nets and rip up only the unresolved ones on the last two passes.
-        if passes > 6 {
-            let (winner, unresolved) = best.as_ref().unwrap();
-            order.retain(|n| unresolved.contains_key(n));
-            for (items, via) in [(&winner.tracks, false), (&winner.vias, true)] {
-                for item in items {
-                    if !base.ids.contains(s(&item["id"]))
-                        && !unresolved.contains_key(s(&item["net"]))
-                    {
-                        run.add(item.clone(), via)
-                    }
+    let mut passes = 0usize;
+    let mut retry = targets.clone();
+    let mut rents = BTreeMap::<String, f64>::new();
+    let mut conflicts = BTreeMap::<String, usize>::new();
+    let mut previous: Option<Session> = None;
+    let mut dp_cap = Duration::ZERO;
+    let mut peak_conflicts = 0;
+    let mut u_paths = 0;
+    let mut reachable = BTreeSet::new();
+    let mut blocker_retries = 0;
+    let pairs = arr(&req["contract"]["diff_pairs"]);
+    let couple = |selected: &mut BTreeSet<String>| {
+        for p in pairs {
+            let names = [s(&p["positive_net"]), s(&p["negative_net"])];
+            if names.iter().any(|n| selected.contains(*n)) {
+                selected.extend(names.map(str::to_owned));
+            }
+        }
+    };
+    // Rebuild the spatial index from the immutable baseline plus survivors.
+    // A selected lane always travels with its mate.
+    let survivors = |prior: &Session, removed: &BTreeSet<String>| {
+        let mut next = base.clone();
+        next.world
+            .certified_necks
+            .clone_from(&prior.world.certified_necks);
+        for (items, via) in [(&prior.tracks, false), (&prior.vias, true)] {
+            for v in items {
+                if !base.ids.contains(s(&v["id"])) && !removed.contains(s(&v["net"])) {
+                    next.add(v.clone(), via);
                 }
             }
         }
+        next
+    };
+    let mut ledger = base.world.congestion.clone();
+    let mut telemetry = base.telemetry.clone();
+    loop {
+        passes += 1;
+        couple(&mut retry);
+        let mut run = previous
+            .take()
+            .map_or_else(|| base.clone(), |old| survivors(&old, &retry));
+        run.metrics = Default::default();
+        run.world.congestion = ledger.take();
+        run.world.seed_demand(&run.tracks, &run.vias);
+        // Refine only persistent failures. Extremely fine grids exhaust
+        // the node budget before long trunks can reach their destination.
+        let depth = fail_counts.values().copied().max().unwrap_or(0);
+        run.pitch = base.pitch / (1. + 0.12 * (depth % 6) as f64);
+        let refine_pitch = run.pitch;
+        let remaining = pass_deadline.saturating_duration_since(Instant::now());
+        let present = (0.35 * 6.0_f64.powi(passes.min(8) as i32 - 1)).min(512.);
+        let strict = ablation.ablate_negotiation
+            || run.world.congestion.is_none()
+            || remaining < total_budget.mul_f64(0.30)
+            || present >= 512.;
+        if !strict {
+            run.world.present_factor = Some(present);
+        }
+        let mut order: Vec<_> = nets
+            .keys()
+            .copied()
+            .filter(|n| retry.contains(*n))
+            .collect();
+        // A skipped ambiguous pair routes as single nets for this pass only.
+        // Retrying it must reproduce the intent diagnostics in the new session.
+        let mut paired = paired.clone();
+        if order.iter().any(|n| paired.contains(n)) {
+            let dp_start = Instant::now();
+            let slice = if order.iter().all(|n| paired.contains(n)) {
+                remaining
+            } else {
+                remaining / 4
+            };
+            dp_cap = dp_cap.max(slice);
+            let mut request = req.clone();
+            request["contract"]["diff_pairs"] = json!(pairs
+                .iter()
+                .filter(|p| retry.contains(s(&p["positive_net"])))
+                .collect::<Vec<_>>());
+            let output = diff_pair::route(
+                &request,
+                &run.world,
+                &pads,
+                &run.tracks,
+                &run.vias,
+                dp_start + slice,
+            );
+            run.metrics.dp_backtrack_attempts += output.dp_backtrack_attempts;
+            run.metrics.dp_backtrack_commits += output.dp_backtrack_commits;
+            telemetry.dp_elapsed_ms += dp_start.elapsed().as_secs_f64() * 1000.;
+            telemetry.dp_diagnostics = output.dp_diagnostics;
+            run.failures.extend(output.dp_failures);
+            for names in output.skipped_ambiguous_pairs {
+                for n in names {
+                    if !pairs.iter().any(|p| {
+                        p["intent_status"] != "ambiguous"
+                            && (p["positive_net"] == n || p["negative_net"] == n)
+                    }) {
+                        paired.remove(n.as_str());
+                    }
+                }
+            }
+            for t in output.tracks {
+                run.add(t, false)
+            }
+            for v in output.vias {
+                run.add(v, true)
+            }
+        }
+        order.retain(|n| !paired.contains(n));
         let escape_deadline = run
             .deadline
             .min(Instant::now() + Duration::from_millis(140));
@@ -776,7 +861,7 @@ pub fn route(request: Request) -> Result<Value, &'static str> {
                 .find(|l| run.world.legacy_planes && board["plane_layer_nets"][l.to_string()] == n)
             {
                 planes.entry(l).or_default().extend(nets[n].iter().copied());
-            } else if matches!(passes, 2 | 4 | 6) {
+            } else if passes % 2 == 0 {
                 constrained.extend(nets[n].iter().copied().filter(|p| p.layers.len() == 1));
             } else if passes == 1 && !dense.is_empty() {
                 constrained.extend(nets[n].iter().copied().filter(|p| {
@@ -793,9 +878,17 @@ pub fn route(request: Request) -> Result<Value, &'static str> {
         order.sort_by_key(|&n| {
             use std::cmp::Reverse;
             (
-                Reverse(fail_counts.get(n).copied().unwrap_or(0)),
                 !priority.contains(n),
+                Reverse(conflicts.get(n).copied().unwrap_or(0)),
+                Reverse(fail_counts.get(n).copied().unwrap_or(0)),
+                Reverse(
+                    nets[n]
+                        .iter()
+                        .filter(|p| dense.contains(&escape::key(p)))
+                        .count(),
+                ),
                 Reverse(nets[n].len()),
+                rents.get(n).copied().unwrap_or_default().to_bits(),
             )
         });
 
@@ -815,6 +908,19 @@ pub fn route(request: Request) -> Result<Value, &'static str> {
             let share = available / (count - index) as u32;
             run.deadline = now + (share * 2).min((available + share) / 2);
             let prior_failures = run.failures.len();
+            // On a node-limited search, coarsen before refining: halving
+            // the pitch would quadruple the states for the same corridor.
+            run.pitch = if fail_counts.get(n).is_some_and(|k| k % 3 == 1)
+                && best.as_ref().is_some_and(|(winner, _)| {
+                    winner
+                        .failures
+                        .iter()
+                        .any(|f| f["net"] == n && f["code"] == "NodeLimit")
+                }) {
+                base.pitch * 1.2
+            } else {
+                refine_pitch
+            };
             let missing = run.branch(n, &nets[n], eligible.iter().any(|p| p.net == n));
             let r = rule(run.req, n);
             if r.neck_width.is_some()
@@ -828,12 +934,106 @@ pub fn route(request: Request) -> Result<Value, &'static str> {
             run.deadline = pass_deadline;
         }
         let check = Instant::now();
-        let (errors, failed_constraints) = connectivity::disconnected(&mut run, false, endpoints);
+        let (mut errors, mut failed_constraints) =
+            connectivity::disconnected(&mut run, false, endpoints);
         connectivity_ms += check.elapsed().as_secs_f64() * 1000.;
         priority = errors.keys().copied().collect();
+        retry = priority.iter().map(|n| n.to_string()).collect();
         for &net in &priority {
             *fail_counts.entry(net).or_default() += 1;
         }
+        // U is constructive only. A failed bounded probe cannot certify a cut.
+        if !ablation.ablate_ul_proof && !errors.is_empty() && Instant::now() < pass_deadline {
+            let relaxed = run.world.relaxed();
+            for (&n, missing) in &errors {
+                if Instant::now() >= pass_deadline {
+                    break;
+                }
+                let r = rule(&req, n);
+                let Some(p) = nets[n].iter().find(|p| missing.contains(&p.p)) else {
+                    continue;
+                };
+                let until = pass_deadline.min(Instant::now() + Duration::from_millis(25));
+                let contacts = |pad: &Pad| {
+                    let mut points = terminal(pad, &relaxed, r);
+                    if let Some(width) = r.neck_width.filter(|_| points.is_empty()) {
+                        let clearance = r.neck_clearance.unwrap_or_else(|| relaxed.clearance(n));
+                        points.extend(
+                            escape::transitions(&relaxed, until, pad, r, width, clearance)
+                                .into_iter()
+                                .map(|entry| entry.transition),
+                        );
+                    }
+                    points
+                };
+                let from = contacts(p);
+                let to: Group = nets[n]
+                    .iter()
+                    .filter(|q| {
+                        q.p != p.p && (!missing.contains(&q.p) || missing.len() == nets[n].len())
+                    })
+                    .flat_map(|q| contacts(q))
+                    .collect();
+                let layers: Vec<_> = run
+                    .layers
+                    .iter()
+                    .copied()
+                    .filter(|&l| relaxed.route_layer(n, l))
+                    .collect();
+                let search = Search {
+                    world: &relaxed,
+                    prices: &[],
+                    deadline: until,
+                    ..run.search(n, r, &layers, usize::MAX)
+                };
+                if let Ok(route) = search.wire(&from, &to) {
+                    run.world.contested_path(n, &route.vertices, r);
+                    u_paths += 1;
+                    reachable.insert(n);
+                }
+            }
+        }
+        run.world.seed_demand(&run.tracks, &run.vias);
+        let report = run.world.price_conflicts(&run.tracks, &run.vias, &targets);
+        peak_conflicts = peak_conflicts.max(report.pairs.len());
+        conflicts.clear();
+        for (a, b) in &report.pairs {
+            for n in [a, b] {
+                retry.insert(n.clone());
+                *conflicts.entry(n.clone()).or_default() += 1;
+            }
+        }
+        blocker_retries += report.blockers.len();
+        rents = report.blockers;
+        retry.extend(rents.keys().cloned());
+        ledger = run.world.finish_pass(&mut run.metrics);
+        totals.merge(run.metrics);
+        // Project each speculative pass onto a legal independent set. Prefer
+        // keeping larger trees and paired lanes when choosing a vertex cover.
+        if !report.pairs.is_empty() {
+            let mut remove = BTreeSet::new();
+            for (a, b) in report.pairs {
+                if remove.contains(&a) || remove.contains(&b) {
+                    continue;
+                }
+                let cost = |n: &String| {
+                    (
+                        paired.contains(n.as_str()),
+                        nets.get(n.as_str()).map_or(0, Vec::len),
+                        std::cmp::Reverse(conflicts[n]),
+                    )
+                };
+                remove.insert(if cost(&a) < cost(&b) { a } else { b });
+            }
+            couple(&mut remove);
+            let mut clean = survivors(&run, &remove);
+            clean.metrics = run.metrics;
+            clean.pitch = run.pitch;
+            clean.failures = run.failures;
+            run = clean;
+            (errors, failed_constraints) = connectivity::disconnected(&mut run, false, endpoints);
+        }
+        run.world.present_factor = None;
         let key = (
             errors
                 .iter()
@@ -850,27 +1050,62 @@ pub fn route(request: Request) -> Result<Value, &'static str> {
             errors.len(),
             failed_constraints,
         );
-        base.world.congestion = run.world.finish_pass(&mut run.metrics);
-        totals.merge(run.metrics);
-        if key < score {
+        let improved = key < score;
+        if improved {
             score = key;
-            best = Some((run, errors))
+            best = Some((run.clone(), errors.clone()));
         }
-        if (priority.is_empty() && failed_constraints == 0) || Instant::now() >= pass_deadline {
+        if errors.is_empty() || Instant::now() >= pass_deadline || retry.is_empty() {
             break;
+        }
+        // Frozen window crossings can only be split by the transactional
+        // repair stage. Replaying the same immutable world cannot free them.
+        if (window.is_some() && run.ids == base.ids)
+            || (passes >= 3 && targets.len() == 1)
+            || (!ablation.ablate_ul_proof
+                && errors.iter().any(|(n, points)| {
+                    nets[n]
+                        .iter()
+                        .any(|p| points.contains(&p.p) && feedback::sealed(&req, p, &all))
+                })
+                && errors.len() == 1)
+        {
+            break;
+        }
+        if strict && !improved {
+            // Do not compound a failed displacement. Reprice and retry
+            // from the incumbent, keeping unrelated successful trees.
+            let (winner, opens) = best.as_ref().unwrap();
+            priority = opens.keys().copied().collect();
+            retry = priority.iter().map(|n| n.to_string()).collect();
+            retry.extend(rents.keys().cloned());
+            previous = Some(winner.clone());
+        } else {
+            previous = Some(run);
         }
     }
     let (mut run, mut errors) = best.unwrap();
     run.deadline = deadline;
-    // Local repair removes blockers, invalidating the global congestion prices.
-    run.world.congestion = None;
+    run.world.congestion = ledger;
+    run.world.seed_demand(&run.tracks, &run.vias);
     // Report the winning copper, not speculative vias from discarded passes.
     totals.plane_fanout_vias = run.metrics.plane_fanout_vias;
     totals.plane_islands_verified = run.metrics.plane_islands_verified;
     totals.plane_fanout_fallbacks = run.metrics.plane_fanout_fallbacks;
     run.metrics = totals;
-    run.telemetry = base.telemetry;
+    run.telemetry = telemetry;
     let mut failed_constraints = score.3;
+    let mut shove_commits = 0;
+    if !errors.is_empty()
+        && !preserve_all
+        && !ablation.ablate_continuous_shove
+        && Instant::now() < deadline
+    {
+        shove_commits = shove::repair(&mut run, &errors, endpoints, &targets);
+        if shove_commits > 0 {
+            (errors, failed_constraints) = connectivity::disconnected(&mut run, false, endpoints);
+        }
+    }
     if !errors.is_empty()
         && !preserve_all
         && Instant::now() < deadline
@@ -886,6 +1121,26 @@ pub fn route(request: Request) -> Result<Value, &'static str> {
         connectivity_ms += check.elapsed().as_secs_f64() * 1000.;
         run.pitch = pitch;
     }
+    // The last negotiated pass may differ from the selected incumbent.
+    // Recheck the winning copper after all feasibility repairs.
+    let (vias_removed, length_saved) = if errors.is_empty()
+        && failed_constraints == 0
+        && !preserve_all
+        && !ablation.ablate_phase2_tighten
+        && window.is_none()
+        && refs.is_empty()
+        && deadline.saturating_duration_since(Instant::now()) >= Duration::from_millis(15)
+        && run
+            .world
+            .price_conflicts(&run.tracks, &run.vias, &targets)
+            .pairs
+            .is_empty()
+        && legal_incumbent(&run)
+    {
+        tighten::optimize(&mut run, &targets)
+    } else {
+        (0, 0.)
+    };
     if Instant::now() >= deadline {
         for &net in errors.keys() {
             if !run
@@ -904,6 +1159,11 @@ pub fn route(request: Request) -> Result<Value, &'static str> {
             }
         }
     }
+    for failure in &mut run.failures {
+        if reachable.contains(s(&failure["net"])) {
+            failure["u_path_found"] = json!(true);
+        }
+    }
     let routing_search_ms =
         started.elapsed().as_secs_f64() * 1000. - world_build_ms - connectivity_ms;
     run.metrics.s2_invocations = pathfinder::take_s2_invocations();
@@ -920,6 +1180,10 @@ pub fn route(request: Request) -> Result<Value, &'static str> {
         &run.telemetry,
     );
     feedback::detours(&mut feedback, &run, &all);
+    feedback["shove_commits"] = json!(shove_commits);
+    feedback["density_anchors_injected"] = json!(base.world.density_anchors_injected());
+    feedback["phase2_vias_removed"] = json!(vias_removed);
+    feedback["phase2_length_saved_mm"] = json!(length_saved);
     let converged = errors.is_empty() && failed_constraints == 0;
     feedback["converged"] = json!(converged);
     // Only a reloaded and independently verified result can be promoted.
@@ -932,17 +1196,10 @@ pub fn route(request: Request) -> Result<Value, &'static str> {
             .any(|f| f["solve_status"] == "budget_exhausted" && errors.contains_key(s(&f["net"])))
     {
         SolveStatus::BudgetExhausted
-    } else if !errors.is_empty()
-        || run
-            .failures
-            .iter()
-            .any(|f| f["solve_status"] == "candidate_truncated")
-    {
-        SolveStatus::CandidateTruncated
     } else {
-        SolveStatus::SearchExhausted
+        SolveStatus::CandidateTruncated
     });
     Ok(
-        json!({"result":{"engine_name":"coopt-router-rs","tracks":run.tracks,"vias":run.vias,"metrics":{"dp_budget_ms":dp_cap.as_secs_f64()*1000.,"dp_elapsed_ms":run.telemetry.dp_elapsed_ms,"rust_parse_ms":0.,"world_build_ms":world_build_ms,"routing_search_ms":routing_search_ms,"connectivity_ms":connectivity_ms,"elapsed_ms":started.elapsed().as_secs_f64()*1000.,"ripup_passes":passes-1,"grid_pitch_mm":run.pitch,"routed_nets":nets.len()-errors.len()}},"feedback":feedback}),
+        json!({"result":{"engine_name":"coopt-router-rs","tracks":run.tracks,"vias":run.vias,"metrics":{"overlap_pairs_peak":peak_conflicts,"u_paths":u_paths,"blocker_retries":blocker_retries,"shadow_enabled":(!ablation.ablate_shadow_price) as u8,"dp_budget_ms":dp_cap.as_secs_f64()*1000.,"dp_elapsed_ms":run.telemetry.dp_elapsed_ms,"rust_parse_ms":0.,"world_build_ms":world_build_ms,"routing_search_ms":routing_search_ms,"connectivity_ms":connectivity_ms,"elapsed_ms":started.elapsed().as_secs_f64()*1000.,"ripup_passes":passes-1,"grid_pitch_mm":run.pitch,"routed_nets":nets.len()-errors.len()}},"feedback":feedback}),
     )
 }

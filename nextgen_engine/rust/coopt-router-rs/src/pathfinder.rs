@@ -366,11 +366,15 @@ impl Search<'_> {
                     // long rejected step crosses a track far from its ends.
                     let (mut p, mut q) = match shape {
                         Shape::Segment(p, q) => (*p, *q),
-                        Shape::Area(poly) => poly.edges.iter().copied()
+                        Shape::Area(poly) => poly
+                            .edges
+                            .iter()
+                            .copied()
                             .min_by(|&(p, q), &(u, v)| {
                                 segment_distance(a, b, p, q)
                                     .total_cmp(&segment_distance(a, b, u, v))
-                            }).unwrap_or((a, a)),
+                            })
+                            .unwrap_or((a, a)),
                     };
                     for _ in 0..20 {
                         if distance(p, q) <= 0.01 {
@@ -415,7 +419,11 @@ impl Search<'_> {
     }
     fn routing_prices(&self) -> RoutingPrices<'_> {
         RoutingPrices {
-            congestion: self.world.congestion.as_ref().map(|m| m.prepare_net(self.net)),
+            congestion: self
+                .world
+                .congestion
+                .as_ref()
+                .map(|m| m.prepare_net(self.net)),
             hint: self.hint,
             prices: self.prices,
         }
@@ -468,7 +476,6 @@ impl RoutingPrices<'_> {
             })
             .sum()
     }
-
 }
 
 impl Search<'_> {
@@ -574,7 +581,10 @@ impl Search<'_> {
                 focused = true;
                 continue;
             }
-            let mut arena = SearchArena { tier, ..Default::default() };
+            let mut arena = SearchArena {
+                tier,
+                ..Default::default()
+            };
             let result = self.run(&prices, &mut graph, mode, bound, &mut progress, &mut arena);
             progress.metrics.peak_labels = progress.metrics.peak_labels.max(arena.labels.len());
             match result {
@@ -634,6 +644,29 @@ impl Search<'_> {
                 })
                 .fold(f64::INFINITY, f64::min)
         };
+        let factor = self.world.present_factor.unwrap_or_default();
+        let track_probe = |l, a, b| {
+            let check = |x, y| {
+                self.world
+                    .validate_track_negotiable(net, l, x, y, self.rule.width)
+            };
+            let (ok, _, rent) = check(a, b);
+            if !ok || (a == rounded(a) && b == rounded(b)) {
+                return (ok, rent);
+            }
+            let (ok, _, quantized) = check(rounded(a), rounded(b));
+            (ok, rent.max(quantized))
+        };
+        let track_rent = |l, a, b, bend: Option<Pt>| {
+            if factor == 0. {
+                return 0.;
+            }
+            factor
+                * match bend {
+                    Some(c) => track_probe(l, a, c).1 + track_probe(l, c, b).1,
+                    None => track_probe(l, a, b).1,
+                }
+        };
         for &node in &graph.starts {
             let seed = graph.seeds.get(&node).map(|&(_, e)| e);
             let length = seed.map_or(0., |e| e.length);
@@ -648,7 +681,15 @@ impl Search<'_> {
                     heading: seed.map_or(NONE, |e| e.end),
                     vias_used: 0,
                     phys_len: length,
-                    cost: length,
+                    cost: graph.seeds.get(&node).map_or(length, |&(a, e)| {
+                        let (b, l) = graph.vertex(node);
+                        if mode == Mode::Shortest {
+                            length
+                        } else {
+                            length * prices.passage_bias(a, b, l, prices.bias(a, l))
+                                + track_rent(l, a, b, e.bend)
+                        }
+                    }),
                 },
                 mode,
                 heuristic(graph.vertex(node)),
@@ -656,7 +697,11 @@ impl Search<'_> {
         }
         let mut edges = Vec::with_capacity(48);
         let mut expanded = 0;
-        let limit = if mode == Mode::S2 { S2_NODE_LIMIT } else { arena.tier.limits().0 };
+        let limit = if mode == Mode::S2 {
+            S2_NODE_LIMIT
+        } else {
+            arena.tier.limits().0
+        };
         let mut seeded = false;
         let mut via_blocked = false;
         let mut via_used = false;
@@ -692,9 +737,17 @@ impl Search<'_> {
                 let raw = crate::length_budget::coalesce(points, &protected);
                 // A purely geometric shortcut can undo the negotiated detour.
                 // Both paths retain the same vias and protected vertices.
+                let rent = |path: &[Vertex]| {
+                    path.windows(2)
+                        .filter(|w| w[0].1 == w[1].1)
+                        .map(|w| track_rent(w[0].1, w[0].0, w[1].0, None))
+                        .sum::<f64>()
+                };
                 if mode != Mode::Shortest
-                    && self.world.congestion.is_some()
-                    && prices.passage_cost(&path) > prices.passage_cost(&raw) * 1.25 + 0.25
+                    && (rent(&path) > rent(&raw)
+                        || (self.world.congestion.is_some()
+                            && prices.passage_cost(&path)
+                                > prices.passage_cost(&raw) * 1.25 + 0.25))
                 {
                     path = raw.clone();
                 }
@@ -714,7 +767,7 @@ impl Search<'_> {
             };
             graph.neighbors(
                 label.node,
-                (label.vias_used as usize) < self.via_limit,
+                label.vias_used < u16::MAX && (label.vias_used as usize) < self.via_limit,
                 &mut edges,
             );
             let mut via_ok = None;
@@ -731,9 +784,10 @@ impl Search<'_> {
                     edge.length
                 } else if via {
                     1.6 * (1.
-                        + prices.congestion.as_ref().map_or(0., |map| {
-                            0.5 * map.penalty_fast(a, None).min(1.5)
-                        }))
+                        + prices
+                            .congestion
+                            .as_ref()
+                            .map_or(0., |map| map.penalty_fast(a, None)))
                 } else {
                     let turn = if label.heading != NONE
                         && edge.start != NONE
@@ -754,7 +808,7 @@ impl Search<'_> {
                         edge.length * prices.passage_bias(a, b, l, bias) * cost(a, b)
                     }
                 };
-                let next = Label {
+                let mut next = Label {
                     node: edge.next,
                     parent: Some(id),
                     incoming_bend: edge.bend,
@@ -773,25 +827,59 @@ impl Search<'_> {
                     continue;
                 }
                 if via {
-                    let check = |p| {
-                        self.world
-                            .validate_via(net, p, self.rule.diameter, self.rule.drill)
-                    };
-                    if !*via_ok
-                        .get_or_insert_with(|| check(a) && (a == rounded(a) || check(rounded(a))))
-                    {
+                    let (ok, rent) = *via_ok.get_or_insert_with(|| {
+                        if self.world.present_factor.is_none() {
+                            let check = |p| {
+                                self.world
+                                    .validate_via(net, p, self.rule.diameter, self.rule.drill)
+                            };
+                            return (check(a) && (a == rounded(a) || check(rounded(a))), 0.);
+                        }
+                        let check = |p| {
+                            self.world.validate_via_negotiable(
+                                net,
+                                p,
+                                self.rule.diameter,
+                                self.rule.drill,
+                            )
+                        };
+                        let (ok, _, rent) = check(a);
+                        if !ok || a == rounded(a) {
+                            return (ok, rent);
+                        }
+                        let (ok, _, quantized) = check(rounded(a));
+                        (ok, rent.max(quantized))
+                    });
+                    if !ok {
                         via_blocked = true;
                         continue;
+                    }
+                    if mode != Mode::Shortest {
+                        next.cost += factor * rent;
                     }
                     via_used = true;
                 } else if matches!(
                     (label.node, edge.next),
                     (NodeId::Grid { .. }, NodeId::Grid { .. })
-                ) && !graph.legal(l, a, b)
-                {
-                    if progress.probes.len() < 24 {
-                        progress.probes.push((a, b, l))
+                ) {
+                    let (ok, rent) = if self.world.present_factor.is_some() {
+                        track_probe(l, a, b)
+                    } else {
+                        (graph.legal(l, a, b), 0.)
+                    };
+                    if !ok {
+                        if progress.probes.len() < 24 {
+                            progress.probes.push((a, b, l))
+                        }
+                        continue;
                     }
+                    if mode != Mode::Shortest {
+                        next.cost += factor * rent;
+                    }
+                } else if mode != Mode::Shortest {
+                    next.cost += track_rent(l, a, b, edge.bend);
+                }
+                if factor > 0. && mode == Mode::S2 && arena.dominated(next, mode) {
                     continue;
                 }
                 seeded = true;
@@ -852,6 +940,29 @@ mod regressions {
             hint: None,
             via_limit: 0,
         }
+    }
+    #[test]
+    fn negotiated_search_yields_corridor_when_present_cost_rises() {
+        let mut w = World::new(&json!({"board":{"active_copper_layers":[1]}}));
+        w.begin_negotiation(&["B".into()].into());
+        w.add_track(
+            &json!({"net":"B","layer_id":1,"start_x_mm":3.,"start_y_mm":-1.,
+            "end_x_mm":3.,"end_y_mm":1.,"width_mm":0.2}),
+        );
+        let crosses = |world: &World| {
+            let path = search(world)
+                .wire(&[((0., 0.), 1)], &[((6., 0.), 1)])
+                .unwrap();
+            path.vertices.windows(2).any(|edge| {
+                world
+                    .validate_track_negotiable(world.bind("A"), 1, edge[0].0, edge[1].0, 0.2)
+                    .1
+                    > 0
+            })
+        };
+        assert!(crosses(&w.relaxed()));
+        w.present_factor = Some(100.);
+        assert!(!crosses(&w));
     }
     #[test]
     fn explicit_layer_price_diverts_only_that_layer() {

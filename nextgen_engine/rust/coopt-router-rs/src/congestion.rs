@@ -1,15 +1,15 @@
 //! Negotiation resources are estimates only. Capacity probes use a frozen
 //! geometry snapshot. Nothing here participates in clearance or connectivity.
 use crate::{
-    clearance::World,
+    clearance::{World, EPS},
     feedback::Metrics,
-    geometry::{track_points, Bounds, Pt},
-    protocol::{f, preserved, rule, s, xy, Rule},
+    geometry::{segment_sq, track_points, Bounds, Pt, Shape},
+    protocol::{f, preserved, rule, s, via_land, xy, Rule},
     smooth::{distance, Vertex},
 };
 use serde_json::Value;
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     sync::{Arc, OnceLock},
 };
 
@@ -122,13 +122,25 @@ struct Demand {
 
 impl Demand {
     fn new(size: usize) -> Self {
-        Self { total: vec![0.; size], by_net: HashMap::new() }
+        Self {
+            total: vec![0.; size],
+            by_net: HashMap::new(),
+        }
     }
 
     fn insert(&mut self, i: usize, net: &str, amount: f64, additive: bool) {
-        let own = self.by_net.entry(net.to_owned()).or_default().entry(i).or_default();
+        let own = self
+            .by_net
+            .entry(net.to_owned())
+            .or_default()
+            .entry(i)
+            .or_default();
         // Tracks count once per net, drilled holes count individually.
-        let delta = if additive { amount } else { (amount - *own).max(0.) };
+        let delta = if additive {
+            amount
+        } else {
+            (amount - *own).max(0.)
+        };
         self.total[i] += delta;
         *own += delta;
     }
@@ -148,6 +160,7 @@ struct EscapeSlot {
     layer: i64,
     beneficiary_net: String,
     price: f64,
+    demand: usize,
 }
 
 impl EscapeSlot {
@@ -160,7 +173,10 @@ impl EscapeSlot {
 pub(crate) struct CongestionMap {
     grid: Arc<Grid>,
     historical: bool,
+    flat: bool,
     history: Vec<f64>,
+    conflicts: BTreeSet<usize>,
+    corridors: Vec<(String, Pt, Pt, Option<i64>, f64)>,
     committed: Demand,
     failed: Demand,
     failed_escape_slots: Vec<EscapeSlot>,
@@ -180,7 +196,9 @@ impl NetPenalty<'_> {
     }
 
     pub(crate) fn penalty_fast(&self, p: Pt, layer: Option<i64>) -> f64 {
-        let Some(i) = self.map.grid.index(p, layer) else { return 0. };
+        let Some(i) = self.map.grid.index(p, layer) else {
+            return 0.;
+        };
         let mut price = self.values[i];
         if self.foreign != 0 && layer.is_some() {
             // Only test boxes intersecting this cell. Keep exact subcell boundaries.
@@ -232,8 +250,12 @@ impl CongestionMap {
         };
         Some(Arc::new(Self {
             grid: Arc::new(grid),
-            historical: req["negotiation_mode"] != "present_only",
+            flat: req["ablation"]["ablate_shadow_price"] == true,
+            historical: req["negotiation_mode"] != "present_only"
+                && req["ablation"]["ablate_shadow_price"] != true,
             history: vec![0.; nx * ny * (layers.len() + 1)],
+            conflicts: BTreeSet::new(),
+            corridors: vec![],
             committed: Demand::new(nx * ny * (layers.len() + 1)),
             failed: Demand::new(nx * ny * (layers.len() + 1)),
             failed_escape_slots: vec![],
@@ -256,7 +278,11 @@ impl CongestionMap {
                 let own = own_committed.and_then(|m| m.get(&i)).copied().unwrap_or(0.);
                 let demand = self.committed.total[i] - own + other_failed;
                 let c = self.grid.capacity(i);
-                values[i] += 0.35 * ((demand - c).max(0.) / c.max(0.25)).min(4.);
+                values[i] += if self.flat {
+                    0.35
+                } else {
+                    0.35 * ((demand - c).max(0.) / c.max(0.25)).min(4.)
+                };
             }
         }
         let mut foreign = 0;
@@ -265,7 +291,11 @@ impl CongestionMap {
                 foreign |= 1u128 << i;
             }
         }
-        NetPenalty { map: self, values, foreign }
+        NetPenalty {
+            map: self,
+            values,
+            foreign,
+        }
     }
 
     #[cfg(test)]
@@ -296,7 +326,197 @@ impl CongestionMap {
     }
 }
 
+#[derive(Default)]
+pub(crate) struct ConflictReport {
+    pub pairs: BTreeSet<(String, String)>,
+    pub blockers: BTreeMap<String, f64>,
+}
+
 impl World {
+    /// Price only resources actually traversed by a relaxed path, including
+    /// through-hole sites. This is guidance, never a connectivity certificate.
+    pub(crate) fn contested_path(&mut self, net: &str, path: &[Vertex], r: Rule) {
+        let clearance = self.clearance(net);
+        let Some(map) = &mut self.congestion else {
+            return;
+        };
+        let map = Arc::make_mut(map);
+        let grid = &map.grid;
+        for edge in path.windows(2) {
+            let [(a, l), (b, k)] = [edge[0], edge[1]];
+            if l == k {
+                map.corridors
+                    .push((net.into(), a, b, Some(l), 0.5 * r.width));
+                grid.walk(a, b, |p| {
+                    if let Some(i) = grid.index(p, Some(l)) {
+                        map.failed
+                            .insert(i, net, (r.width + clearance) / grid.track_pitch, false);
+                    }
+                });
+            } else if let Some(i) = grid.index(a, None) {
+                map.failed
+                    .insert(i, net, (r.diameter + clearance) / grid.via_pitch, false);
+                map.corridors
+                    .push((net.into(), a, a, None, 0.5 * r.diameter));
+            }
+        }
+    }
+
+    /// Enumerate real clearance violations with the world's copper index,
+    /// independent of grid resolution and whether shadow pricing is enabled.
+    pub(crate) fn price_conflicts(
+        &mut self,
+        tracks: &[Value],
+        vias: &[Value],
+        targets: &BTreeSet<String>,
+    ) -> ConflictReport {
+        let mut result = ConflictReport::default();
+        let movable = |v: &&Value| !preserved(v) && targets.contains(s(&v["net"]));
+        let ids: HashSet<_> = tracks
+            .iter()
+            .chain(vias)
+            .filter(movable)
+            .map(|v| s(&v["id"]))
+            .collect();
+        let map = self.congestion.as_deref();
+        let mut cells = BTreeSet::new();
+        let mut inspect = |item: &Value, layer, a: Pt, b: Pt, radius: f64| {
+            let net = s(&item["net"]);
+            let clearance = self
+                .certified_necks
+                .get(s(&item["id"]))
+                .copied()
+                .unwrap_or_else(|| self.clearance(net));
+            let area = Bounds::around(a, b, radius + clearance + EPS);
+            for (id, other, shape, r, c, routed) in self.local_copper(layer, area) {
+                if !routed || net == other || !ids.contains(id) {
+                    continue;
+                }
+                let Shape::Segment(u, v) = *shape else {
+                    continue;
+                };
+                let threshold = r + (radius + (clearance.max(c) - EPS).max(EPS));
+                if segment_sq(a, b, u, v) > threshold * threshold {
+                    continue;
+                }
+                if net < other {
+                    result.pairs.insert((net.into(), other.into()));
+                } else {
+                    result.pairs.insert((other.into(), net.into()));
+                }
+                let Some(map) = map else { continue };
+                // Bisect long segments to charge the crossing instead of the
+                // entire length of both traces. Both sides are visited.
+                let mut pieces = vec![(a, b)];
+                while let Some((p, q)) = pieces.pop() {
+                    let mid = ((p.0 + q.0) * 0.5, (p.1 + q.1) * 0.5);
+                    if distance(p, q) <= map.grid.pitch * 0.25 {
+                        cells.extend(map.grid.index(mid, Some(layer)));
+                        if a == b {
+                            cells.extend(map.grid.index(mid, None));
+                        }
+                    } else {
+                        for (x, y) in [(p, mid), (mid, q)] {
+                            if segment_sq(x, y, u, v) <= threshold * threshold {
+                                pieces.push((x, y));
+                            }
+                        }
+                    }
+                }
+            }
+        };
+        for t in tracks.iter().filter(movable) {
+            for e in track_points(t).windows(2) {
+                inspect(
+                    t,
+                    t["layer_id"].as_i64().unwrap_or(1),
+                    e[0],
+                    e[1],
+                    f(&t["width_mm"]) * 0.5,
+                );
+            }
+        }
+        for v in vias.iter().filter(movable) {
+            for l in self.layer_ids().filter(|&l| via_land(v, l)) {
+                inspect(v, l, xy(v), xy(v), f(&v["diameter_mm"]) * 0.5);
+            }
+        }
+        let mut slot_load = vec![];
+        if let Some(map) = map.filter(|m| m.historical) {
+            // A site has capacity one. Count each distinct incumbent net once
+            // per site, even if several pieces of its fanout touch that site.
+            let mut charge =
+                |net: &str, p: Pt, q: Pt, layer: Option<i64>, radius: f64, rent: f64| {
+                    let clearance = self.clearance(net);
+                    let area = Bounds::around(p, q, radius + clearance);
+                    let mut seen = HashSet::new();
+                    for l in self.layer_ids().filter(|&l| layer.is_none_or(|id| id == l)) {
+                        for (id, other, shape, r, c, routed) in self.local_copper(l, area) {
+                            if !routed || net == other || !ids.contains(id) {
+                                continue;
+                            }
+                            let Shape::Segment(u, v) = *shape else {
+                                continue;
+                            };
+                            let threshold = r + (radius + (clearance.max(c) - EPS).max(EPS));
+                            if segment_sq(p, q, u, v) <= threshold * threshold && seen.insert(other)
+                            {
+                                *result.blockers.entry(other.into()).or_default() += rent;
+                                cells.extend(map.grid.index(p, layer));
+                                cells.extend(map.grid.index(p, Some(l)));
+                            }
+                        }
+                    }
+                    seen.len()
+                };
+            for slot in &map.failed_escape_slots {
+                let prior = map
+                    .escape_slots
+                    .iter()
+                    .find(|s| s.matches(&slot.beneficiary_net, (slot.center, slot.layer)));
+                let incumbents = charge(
+                    &slot.beneficiary_net,
+                    slot.center,
+                    slot.center,
+                    Some(slot.layer),
+                    map.grid.nominal.diameter * 0.5,
+                    slot.price + prior.map_or(0., |s| s.price),
+                );
+                slot_load.push(1 + incumbents);
+            }
+            for (net, a, b, layer, radius) in &map.corridors {
+                // Limit the charge to the part of a long U path touching a blocker.
+                let n = map.samples(distance(*a, *b));
+                let point = |i: usize| {
+                    let t = i as f64 / n as f64;
+                    (a.0 + t * (b.0 - a.0), a.1 + t * (b.1 - a.1))
+                };
+                for i in 0..n {
+                    let p = point(i);
+                    if let Some(idx) = map.grid.index(p, *layer) {
+                        charge(
+                            net,
+                            p,
+                            point(i + 1),
+                            *layer,
+                            *radius,
+                            0.75 + map.history[idx],
+                        );
+                    }
+                }
+            }
+            result.blockers.retain(|_, rent| *rent >= 0.75);
+        }
+        if let Some(map) = &mut self.congestion {
+            let map = Arc::make_mut(map);
+            map.conflicts = cells;
+            for (slot, load) in map.failed_escape_slots.iter_mut().zip(slot_load) {
+                slot.demand = load;
+            }
+        }
+        result
+    }
+
     pub(crate) fn record_demand(&mut self, item: &Value, via: bool) {
         if self.congestion.is_none() || preserved(item) {
             return;
@@ -400,7 +620,9 @@ impl World {
         }
     }
     pub(crate) fn failed_escape(&mut self, net: &str, site: Vertex) {
-        let Some(map) = self.congestion.as_mut().filter(|m| m.historical) else { return };
+        let Some(map) = self.congestion.as_mut().filter(|m| m.historical) else {
+            return;
+        };
         let pending = &mut Arc::make_mut(map).failed_escape_slots;
         if pending.len() < 128 && !pending.iter().any(|s| s.matches(net, site)) {
             pending.push(EscapeSlot {
@@ -408,6 +630,7 @@ impl World {
                 layer: site.1,
                 beneficiary_net: net.into(),
                 price: 0.45,
+                demand: 1,
             });
         }
     }
@@ -416,6 +639,7 @@ impl World {
         if let Some(map) = &mut self.congestion {
             let map = Arc::make_mut(map);
             map.failed.remove(net);
+            map.corridors.retain(|(n, ..)| n != net);
             map.failed_escape_slots.retain(|s| s.beneficiary_net != net);
         }
     }
@@ -424,16 +648,26 @@ impl World {
         let map = self.congestion.as_ref()?;
         let mut history = map.history.clone();
         let mut overused = 0;
+        // A foreign capacity probe can underestimate pad exits. Only contested
+        // resources receive a dual update (including actual conflicts in roomy cells).
+        let mut owners = vec![0usize; history.len()];
+        for load in map.committed.by_net.values() {
+            for &i in load.keys() {
+                owners[i] += 1;
+            }
+        }
         for (i, h) in history.iter_mut().enumerate() {
             let demand = map.committed.total[i] + map.failed.total[i];
-            if map.failed.total[i] <= 0. {
+            let conflict = map.conflicts.contains(&i);
+            if !conflict && owners[i] < 2 && map.failed.total[i] <= 0. {
                 continue;
             }
             let excess = demand - map.grid.capacity(i);
-            if excess > 0. {
+            if excess > 0. || conflict {
                 overused += 1;
                 if map.historical {
-                    *h = (*h + 0.25 * excess).min(2.);
+                    let bump = if conflict { 0.75 } else { 0. };
+                    *h = (*h + 0.25 * excess.max(0.) + bump).clamp(0., 2.);
                     metrics.congestion_history_updates += 1;
                 }
             }
@@ -443,12 +677,20 @@ impl World {
         let mut slots = map.escape_slots.clone();
         if map.historical {
             for slot in &map.failed_escape_slots {
-                if let Some(old) = slots.iter_mut().find(|s| {
-                    s.matches(&slot.beneficiary_net, (slot.center, slot.layer))
-                }) {
-                    old.price = (old.price + slot.price).min(1.5);
+                // Each slot admits one escape. Add a failure bump and a
+                // dual increment for each extra claimant on this site.
+                let increment = slot.price + 0.25 * slot.demand.saturating_sub(1) as f64;
+                if let Some(old) = slots
+                    .iter_mut()
+                    .find(|s| s.matches(&slot.beneficiary_net, (slot.center, slot.layer)))
+                {
+                    old.price = (old.price + increment).min(1.5);
+                    old.demand = slot.demand;
                 } else if slots.len() < 128 {
-                    slots.push(slot.clone());
+                    slots.push(EscapeSlot {
+                        price: increment.min(1.5),
+                        ..slot.clone()
+                    });
                 } else {
                     continue;
                 }
@@ -458,6 +700,9 @@ impl World {
         let mut next = CongestionMap {
             grid: map.grid.clone(),
             historical: map.historical,
+            flat: map.flat,
+            conflicts: BTreeSet::new(),
+            corridors: vec![],
             committed: Demand::new(history.len()),
             failed: Demand::new(history.len()),
             history,
@@ -476,6 +721,53 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn crossing_is_priced_even_below_capacity_and_detected_under_ablation() {
+        for ablate in [false, true] {
+            let req = json!({"ablation":{"ablate_shadow_price":ablate},"board":{"active_copper_layers":[1,2],
+                "board_outline_bbox":{"min_x_mm":0,"min_y_mm":0,"max_x_mm":12,"max_y_mm":9}}});
+            let mut w = World::new(&req);
+            w.congestion = CongestionMap::new(&req, &w, &[1, 2]);
+            let tracks = [
+                json!({"net":"A","id":"a","layer_id":1,"width_mm":0.1,
+                "start_x_mm":1,"start_y_mm":4,"end_x_mm":11,"end_y_mm":4}),
+                json!({"net":"B","id":"b","layer_id":1,"width_mm":0.1,
+                "start_x_mm":5,"start_y_mm":1,"end_x_mm":5,"end_y_mm":8}),
+            ];
+            for t in &tracks {
+                w.add_track(t);
+            }
+            let report = w.price_conflicts(&tracks, &[], &BTreeSet::from(["A".into(), "B".into()]));
+            assert_eq!(report.pairs, BTreeSet::from([("A".into(), "B".into())]));
+            let next = w.finish_pass(&mut Metrics::default()).unwrap();
+            assert_eq!(next.penalty("A", (5., 4.), Some(1)) > 0., !ablate);
+            assert_eq!(next.penalty("A", (1., 4.), Some(1)), 0.);
+        }
+    }
+
+    #[test]
+    fn relaxed_via_site_charges_only_the_incumbent() {
+        let req = json!({"board":{"active_copper_layers":[1,2],
+            "board_outline_bbox":{"min_x_mm":0,"min_y_mm":0,"max_x_mm":12,"max_y_mm":9}}});
+        let mut w = World::new(&req);
+        w.congestion = CongestionMap::new(&req, &w, &[1, 2]);
+        let tracks = [
+            json!({"net":"A","id":"a","layer_id":1,"width_mm":0.1,
+            "start_x_mm":1,"start_y_mm":4,"end_x_mm":11,"end_y_mm":4}),
+            json!({"net":"B","id":"b","layer_id":2,"width_mm":0.1,
+            "start_x_mm":8,"start_y_mm":1,"end_x_mm":8,"end_y_mm":8}),
+        ];
+        for t in &tracks {
+            w.add_track(t);
+        }
+        w.contested_path("C", &[((5., 4.), 1), ((5., 4.), 2)], rule(&req, "C"));
+        let report = w.price_conflicts(&tracks, &[], &BTreeSet::from(["A".into(), "B".into()]));
+        assert!(report.pairs.is_empty());
+        assert_eq!(report.blockers, BTreeMap::from([("A".into(), 0.75)]));
+        let next = w.finish_pass(&mut Metrics::default()).unwrap();
+        assert!(next.penalty("A", (5., 4.), None) > 0.);
+    }
+
+    #[test]
     fn failed_corridor_prices_are_net_exclusive_and_only_full_retains_history() {
         for mode in ["off", "present_only", "full"] {
             let req = json!({"negotiation_mode":mode, "board":{"active_copper_layers":[1,2],
@@ -491,7 +783,13 @@ mod tests {
             let map = w.congestion.as_ref().unwrap();
             assert_eq!(map.penalty("other", mid, Some(1)), 0.);
             let via_plane = map.grid.layers.len() * map.grid.nx * map.grid.ny;
-            assert_eq!(map.failed.total[via_plane..].iter().filter(|&&d| d > 0.).count(), 1);
+            assert_eq!(
+                map.failed.total[via_plane..]
+                    .iter()
+                    .filter(|&&d| d > 0.)
+                    .count(),
+                1
+            );
             let mut wide = rule(&req, "N");
             wide.width = map.grid.track_pitch * 32.;
             wide.diameter = map.grid.via_pitch * 32.;
@@ -531,7 +829,11 @@ mod tests {
                 w.failed_escape("A", ((3.2, 3.), 1));
                 w.congestion = w.finish_pass(&mut metrics);
                 let m = w.congestion.as_ref().unwrap();
-                let expected = if mode == "full" { (0.45 * pass as f64).min(1.5) } else { 0. };
+                let expected = if mode == "full" {
+                    (0.45 * pass as f64).min(1.5)
+                } else {
+                    0.
+                };
                 assert_eq!(m.penalty("B", (2.3, 3.), Some(1)), expected);
                 assert_eq!(m.penalty("A", site.0, Some(1)), 0.);
                 assert_eq!(m.penalty("B", site.0, Some(2)), 0.);
@@ -580,8 +882,11 @@ mod tests {
         w.congestion = CongestionMap::new(&req, &w, &[1]);
         let p = (3.75, 2.25);
         assert!(w.validate_track(w.bind("A"), 1, p, (6., 2.25), 0.2));
-        w.record_demand(&json!({"net":"A","layer_id":1,"width_mm":0.2,
-            "start_x_mm":3.75,"start_y_mm":2.25,"end_x_mm":6,"end_y_mm":2.25}), false);
+        w.record_demand(
+            &json!({"net":"A","layer_id":1,"width_mm":0.2,
+            "start_x_mm":3.75,"start_y_mm":2.25,"end_x_mm":6,"end_y_mm":2.25}),
+            false,
+        );
         let map = w.congestion.as_ref().unwrap();
         let i = map.grid.index(p, Some(1)).unwrap();
         assert_eq!(map.grid.capacity(i), 0.);

@@ -56,7 +56,7 @@ enum ReservationKind {
 }
 #[derive(Debug, Clone)]
 pub(crate) struct ExitLease {
-    net: String,
+    pub(crate) net: String,
     pub(crate) world_revision: WorldRevision,
     ttl: u8,
     kind: ReservationKind,
@@ -100,7 +100,7 @@ fn blocks(
 
 // Leases only refer to the current world and have a bounded number of
 // admissions to live. A holder never waits while holding another hard lease.
-fn admission(
+pub(crate) fn admission(
     tx: &Transaction,
     w: &World,
     net: &str,
@@ -298,7 +298,7 @@ pub(crate) fn key(p: &Pad) -> String {
     format!("{}:{}:{}:{:.6}:{:.6}", p.comp, p.id, p.number, p.p.0, p.p.1)
 }
 
-fn independent(req: &Value, p: &Pad) -> bool {
+pub(crate) fn independent(req: &Value, p: &Pad) -> bool {
     let c = &req["contract"];
     arr(&c["decoupling"])
         .iter()
@@ -693,6 +693,21 @@ impl<'a> Job<'a> {
                     if ring == rings.len() {
                         break;
                     }
+                }
+            }
+        }
+        // Sparse ray coverage can miss the only through-layer landing.
+        if rings[0].len() < 4 && Instant::now() < deadline {
+            for b in w.ridge_sites(&p.net, p.layers[0], p.p, self.radius, r, true) {
+                if !seen.insert(((b.0 * 1e3).round() as i64, (b.1 * 1e3).round() as i64)) {
+                    continue;
+                }
+                if let Some(bundle) = self
+                    .stub(w, b, ViaOp::NewVia)
+                    .and_then(|g| self.candidate(w, g, &self.layers))
+                {
+                    rings[0].push(bundle);
+                    w.record_anchor();
                 }
             }
         }
@@ -1411,6 +1426,7 @@ fn publish_entry(
     *before = after;
     // Rebuild to pick up certified neck margins and invalidate derived fills.
     let mut rebuilt = base.view().routing_world();
+    rebuilt.inherit_negotiation(&run.world);
     rebuilt.congestion = run.world.congestion.take();
     run.world = rebuilt;
     for o in additions {

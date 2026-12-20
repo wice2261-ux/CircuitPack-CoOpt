@@ -9,7 +9,7 @@ use std::collections::HashMap;
 
 // Leave room for writeback rounding while allowing exact class-pitch lanes.
 // After subtracting this tolerance we must still reject physical contact.
-const EPS: f64 = 1e-8;
+pub(crate) const EPS: f64 = 1e-8;
 // An unauthorized bore must *clear* the pad after millimetre quantization.
 const BORE_PAD_MARGIN: f64 = 1e-3;
 
@@ -200,6 +200,7 @@ impl Copper {
 struct Copper {
     object_id: String,
     routed: bool,
+    replaceable: bool,
     envelope: AABB<[f64; 2]>,
     shape: Shape,
     radius: f64,
@@ -292,6 +293,7 @@ impl Layer {
         b: Pt,
         r: f64,
         via: Option<(f64, Option<f64>, &ResolvedRule)>,
+        mut overlaps: Option<&mut usize>,
     ) -> bool {
         let allowed = if let Some((drill, _, _)) = via {
             self.permission(net, a, b, r, |op| op.land).permits()
@@ -346,6 +348,20 @@ impl Layer {
                     } else {
                         (r + (own.max(item.clearance) - EPS).max(EPS)).max(drill_reach - EPS)
                     };
+                if !same && item.replaceable {
+                    if let (Some(count), Shape::Segment(c, d)) =
+                        (overlaps.as_deref_mut(), &item.shape)
+                    {
+                        let sq = segment_sq(a, b, *c, *d);
+                        // Only annular copper can negotiate. The proposed bore
+                        // still needs hole-to-copper clearance on every layer.
+                        if via.is_some() && sq <= (item.radius + drill_reach - EPS).powi(2) {
+                            return false;
+                        }
+                        *count += usize::from(sq <= threshold * threshold);
+                        return true;
+                    }
+                }
                 match &item.shape {
                     Shape::Segment(c, d) => segment_sq(a, b, *c, *d) > threshold * threshold,
                     Shape::Area(poly) => !poly.touches(a, b, threshold),
@@ -356,6 +372,9 @@ impl Layer {
 
 #[derive(Clone)]
 pub struct World {
+    pub(crate) density: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
+    pub(crate) present_factor: Option<f64>,
+    targets: std::sync::Arc<std::collections::BTreeSet<String>>,
     pub(crate) congestion: Option<std::sync::Arc<crate::congestion::CongestionMap>>,
     layers: Vec<(i64, Layer)>,
     window: Option<Bounds>,
@@ -404,7 +423,10 @@ impl World {
             .max(rules.hole_copper)
             .max(BORE_PAD_MARGIN);
         let mut world = Self {
+            density: (request["ablation"]["ablate_density_field"] != true).then(Default::default),
             congestion: None,
+            present_factor: None,
+            targets: Default::default(),
             layers: active
                 .iter()
                 .map(|&layer| (layer, Layer::default()))
@@ -467,7 +489,7 @@ impl World {
                 });
             }
             world.insert(
-                (&pad_id, false),
+                (&pad_id, false, false),
                 &pad.net,
                 &pad.layers,
                 pad.shape,
@@ -507,7 +529,7 @@ impl World {
                             || matches!(label(&region["fill_validity"]), "valid" | "rebuilt")) =>
                 {
                     world.insert(
-                        (label(&region["region_id"]), false),
+                        (label(&region["region_id"]), false, false),
                         label(&region["net"]),
                         &layers,
                         Shape::Area(shape),
@@ -548,6 +570,47 @@ impl World {
         world
     }
 
+    pub(crate) fn layer_ids(&self) -> impl Iterator<Item = i64> + '_ {
+        self.layers.iter().map(|(id, _)| *id)
+    }
+    // The base world already contains immutable and outside-window copper.
+    // Only subsequent insertions for participating targets can negotiate.
+    pub(crate) fn begin_negotiation(&mut self, targets: &std::collections::BTreeSet<String>) {
+        self.targets = std::sync::Arc::new(targets.clone());
+    }
+    /// Restore the session's mutable partition after a transactional rebuild.
+    /// Certified neck geometry is re-indexed by the transaction view, but the
+    /// base (including movable-looking objects outside the window) stays hard.
+    pub(crate) fn inherit_negotiation(&mut self, old: &Self) {
+        self.density.clone_from(&old.density);
+        if old.targets.is_empty() {
+            return;
+        }
+        self.targets = old.targets.clone();
+        self.present_factor = old.present_factor;
+        let frozen: std::collections::HashSet<_> = old
+            .layers
+            .iter()
+            .flat_map(|(_, layer)| layer.copper.iter())
+            .filter(|c| c.routed && !c.replaceable)
+            .map(|c| c.object_id.as_str())
+            .collect();
+        for (_, layer) in &mut self.layers {
+            for item in layer.copper.iter_mut() {
+                item.replaceable = item.routed
+                    && !item.net.is_empty()
+                    && self.targets.contains(&item.net)
+                    && !frozen.contains(item.object_id.as_str());
+            }
+        }
+    }
+    pub(crate) fn relaxed(&self) -> Self {
+        let mut world = self.clone();
+        world.present_factor = Some(0.);
+        world.congestion = None;
+        world.window = None;
+        world
+    }
     pub fn clearance_bound(&self) -> f64 {
         self.clearance_bound
     }
@@ -608,9 +671,92 @@ impl World {
             })
             .collect()
     }
+    /// Weighted supports for a single-layer wire or a through via. These
+    /// approximate the feasible set. Full policy checks still gate every site.
+    pub(crate) fn density_supports(
+        &self,
+        name: &str,
+        layer: i64,
+        area: Bounds,
+        radius: f64,
+        bore: Option<f64>,
+        mut add: impl FnMut(Pt, Pt, f64),
+    ) {
+        let rules = &self.rules;
+        let own = self.clearance(name);
+        let query = envelope(area);
+        for (l, plane) in &self.layers {
+            if bore.is_none() && *l != layer {
+                continue;
+            }
+            for c in plane.copper.locate_in_envelope_intersecting(&query) {
+                let same = name == c.net && !name.is_empty();
+                if same && (bore.is_none() || c.smd.is_none()) {
+                    continue;
+                }
+                let mut margin = radius + if same { 0. } else { own.max(c.clearance) };
+                if let Some(d) = bore {
+                    if !same {
+                        margin = margin.max(d + rules.hole_copper)
+                    }
+                    if let Some(smd) = c.smd {
+                        if let (Some(a), Some(b)) = (smd.expansion, plane.mask) {
+                            if rules.mask_bridge > 0. {
+                                margin = margin.max(radius + a + b + rules.mask_bridge)
+                            }
+                        }
+                    }
+                }
+                match &c.shape {
+                    Shape::Segment(a, b) => add(*a, *b, margin + c.radius),
+                    Shape::Area(poly) => {
+                        for &(a, b) in &poly.edges {
+                            add(a, b, margin + c.radius)
+                        }
+                    }
+                }
+            }
+            let excluded = if bore.is_some() {
+                &plane.via_exclusions
+            } else {
+                &plane.track_exclusions
+            };
+            for poly in excluded {
+                for &(a, b) in &poly.edges {
+                    add(a, b, radius)
+                }
+            }
+        }
+        for hole in self.drills.0.locate_in_envelope_intersecting(&query) {
+            let same = name == hole.net && !name.is_empty();
+            let mut margin = radius + rules.hole_copper;
+            if let Some(d) = bore {
+                let mut gap = if same { rules.same } else { rules.diff };
+                if hole.plated {
+                    gap = gap.max(rules.plated)
+                }
+                margin = if same && hole.plated {
+                    d + gap
+                } else {
+                    margin.max(d + gap)
+                };
+            } else if same && hole.plated || !hole.physical_drill_span.contains(&layer) {
+                continue;
+            }
+            match &hole.shape {
+                DrillShape::Circle(p, r) => add(*p, *p, margin + r),
+                DrillShape::Slot(a, b, r) => add(*a, *b, margin + r),
+                DrillShape::Profile(poly) => {
+                    for &(a, b) in &poly.edges {
+                        add(a, b, margin)
+                    }
+                }
+            }
+        }
+    }
     fn insert(
         &mut self,
-        (object_id, routed): (&str, bool),
+        (object_id, routed, mutable): (&str, bool, bool),
         net: &str,
         layers: &[i64],
         shape: Shape,
@@ -632,6 +778,7 @@ impl World {
         let item = Copper {
             object_id: object_id.to_owned(),
             routed,
+            replaceable: mutable && !net.is_empty() && self.targets.contains(net),
             envelope: envelope(bounds),
             shape,
             radius,
@@ -650,7 +797,7 @@ impl World {
         self.record_demand(t, false);
         for edge in track_points(t).windows(2) {
             self.insert(
-                (label(&t["id"]), true),
+                (label(&t["id"]), true, !crate::protocol::preserved(t)),
                 label(&t["net"]),
                 &[t["layer_id"].as_i64().unwrap_or(1)],
                 Shape::Segment(edge[0], edge[1]),
@@ -690,7 +837,7 @@ impl World {
             })
         }
         self.insert(
-            (label(&v["id"]), true),
+            (label(&v["id"]), true, !crate::protocol::preserved(v)),
             if unknown { "" } else { label(&v["net"]) },
             &layers,
             Shape::Segment(p, p),
@@ -783,7 +930,16 @@ impl World {
         self.validate_track(self.bind(net), l, a, b, width)
     }
     pub fn validate_track(&self, net: Net, l: i64, a: Pt, b: Pt, width: f64) -> bool {
-        self.validate_track_ex(net, l, a, b, width, true)
+        let mut count = 0;
+        self.validate_track_ex(
+            net,
+            l,
+            a,
+            b,
+            width,
+            true,
+            self.present_factor.map(|_| &mut count),
+        )
     }
     pub(crate) fn validate_track_with_clearance(
         &self,
@@ -797,7 +953,28 @@ impl World {
         self.validate_track(Net { clearance, ..net }, l, a, b, width)
     }
     pub fn validate_track_global(&self, net: Net, l: i64, a: Pt, b: Pt, width: f64) -> bool {
-        self.validate_track_ex(net, l, a, b, width, false)
+        let mut count = 0;
+        self.validate_track_ex(
+            net,
+            l,
+            a,
+            b,
+            width,
+            false,
+            self.present_factor.map(|_| &mut count),
+        )
+    }
+    pub fn validate_track_negotiable(
+        &self,
+        net: Net,
+        l: i64,
+        a: Pt,
+        b: Pt,
+        width: f64,
+    ) -> (bool, usize, f64) {
+        let mut count = 0;
+        let legal = self.validate_track_ex(net, l, a, b, width, true, Some(&mut count));
+        (legal, count, count as f64)
     }
     fn validate_track_ex(
         &self,
@@ -807,6 +984,7 @@ impl World {
         b: Pt,
         width: f64,
         check_window: bool,
+        overlaps: Option<&mut usize>,
     ) -> bool {
         let r = width * 0.5;
         // Tracks may terminate on the cut. Physical edges still constrain
@@ -816,7 +994,7 @@ impl World {
                 .layers
                 .iter()
                 .find(|(id, _)| *id == l)
-                .is_some_and(|(_, layer)| layer.clear(net, a, b, r, None))
+                .is_some_and(|(_, layer)| layer.clear(net, a, b, r, None, overlaps))
             && self
                 .drills
                 .conflict(net.name, a, b, r, Probe::Trace(l), &self.rules)
@@ -829,10 +1007,37 @@ impl World {
         self.validate_via(self.bind(net), p, diameter, 0.3)
     }
     pub fn validate_via(&self, net: Net, p: Pt, diameter: f64, drill: f64) -> bool {
-        self.validate_via_ex(net, p, diameter, drill, true)
+        let mut count = 0;
+        self.validate_via_ex(
+            net,
+            p,
+            diameter,
+            drill,
+            true,
+            self.present_factor.map(|_| &mut count),
+        )
     }
     pub fn validate_via_global(&self, net: Net, p: Pt, diameter: f64, drill: f64) -> bool {
-        self.validate_via_ex(net, p, diameter, drill, false)
+        let mut count = 0;
+        self.validate_via_ex(
+            net,
+            p,
+            diameter,
+            drill,
+            false,
+            self.present_factor.map(|_| &mut count),
+        )
+    }
+    pub fn validate_via_negotiable(
+        &self,
+        net: Net,
+        p: Pt,
+        diameter: f64,
+        drill: f64,
+    ) -> (bool, usize, f64) {
+        let mut count = 0;
+        let legal = self.validate_via_ex(net, p, diameter, drill, true, Some(&mut count));
+        (legal, count, count as f64)
     }
     fn validate_via_ex(
         &self,
@@ -841,6 +1046,7 @@ impl World {
         diameter: f64,
         drill: f64,
         check_window: bool,
+        mut overlaps: Option<&mut usize>,
     ) -> bool {
         let (r, d) = (diameter * 0.5, drill * 0.5);
         let rules = &self.rules;
@@ -862,10 +1068,16 @@ impl World {
                 )
                 .is_none()
             && !self.layers.is_empty()
-            && self
-                .layers
-                .iter()
-                .all(|(_, layer)| layer.clear(net, p, p, r, Some((d, layer.mask, rules))))
+            && self.layers.iter().all(|(_, layer)| {
+                layer.clear(
+                    net,
+                    p,
+                    p,
+                    r,
+                    Some((d, layer.mask, rules)),
+                    overlaps.as_deref_mut(),
+                )
+            })
     }
 
     pub fn hole_copper(&self) -> f64 {
@@ -914,6 +1126,32 @@ mod tests {
     use crate::geometry::pads;
     use serde_json::json;
 
+    #[test]
+    fn negotiated_copper_keeps_base_locked_non_targets_and_bores_hard() {
+        let mut w = World::new(&json!({"board":{"active_copper_layers":[1]}}));
+        let track = |net: &str, x: f64, locked: bool| {
+            json!({
+            "net":net,"layer_id":1,"start_x_mm":x,"start_y_mm":0.,
+            "end_x_mm":x,"end_y_mm":2.,"width_mm":0.2,"locked":locked})
+        };
+        w.add_track(&track("b", 0., false));
+        w.begin_negotiation(&["b".into()].into());
+        w.add_track(&track("b", 2., true));
+        w.add_track(&track("c", 4., false));
+        w.add_track(&track("b", 6., false));
+        let n = w.bind("a");
+        let test = |x| w.validate_track_negotiable(n, 1, (x, 0.), (x, 1.), 0.2);
+        for x in [0., 2., 4.] {
+            assert!(!test(x).0);
+        }
+        assert_eq!(test(6.), (true, 1, 1.));
+        assert!(!w.track("a", 1, (6., 0.), (6., 1.), 0.2));
+        assert!(w.relaxed().track("a", 1, (6., 0.), (6., 1.), 0.2));
+        assert!(!w.validate_via_negotiable(n, (6., 1.), 0.6, 0.3).0);
+        w.add_via(&json!({"net":"b","layer_ids":[1],"x_mm":8.,"y_mm":1.,
+            "diameter_mm":0.6,"drill_mm":0.3}));
+        assert!(!w.relaxed().track("a", 1, (8., 0.), (8., 1.), 0.2));
+    }
     #[test]
     fn preferred_nets_only_change_cost() {
         for (gate, expected) in [("allow", 1.15), ("prefer_avoid", 3.0)] {

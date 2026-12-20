@@ -1,4 +1,4 @@
-"""Route A acceptance ladder. L3 is diagnostic during A1."""
+"""Route A acceptance ladder."""
 import argparse
 import json
 import sys
@@ -61,10 +61,8 @@ def run_cases(levels):
         cases = {k: v for k, v in outcomes.items() if k.startswith(prefixes)}
         complete = all(any(k.startswith(prefix) for k in cases) for prefix in prefixes)
         allowed = {"passed", "xpass"}
-        if level == 3:
-            allowed.add("xfail")
         results[level] = dict(passed=complete and code in (0, 1) and set(cases.values()) <= allowed,
-                              diagnostic=level == 3, cases=cases,
+                              diagnostic=False, cases=cases,
                               pass_count=sum(v in ("passed", "xpass") for v in cases.values()),
                               xfail_count=list(cases.values()).count("xfail"))
     return results
@@ -79,8 +77,6 @@ def save_summary(out_dir, results):
         status = "PASS" if row["passed"] else "FAIL"
         lines.extend([f"## {key} — {status}", ""])
         if "cases" in row:
-            if row["diagnostic"]:
-                lines.append("A1 diagnostic only")
             lines.append(f"{row['pass_count']} passed (including XPASS), {row['xfail_count']} xfailed")
             lines.extend(f"- `{case}` — {value}" for case, value in row["cases"].items())
         else:
@@ -187,6 +183,10 @@ def run_l5(name: str, budget: float, out_dir: Path, repour: str, validate: bool)
     row = dict(board=name, placement_mode=placement_mode, budget_s=budget, elapsed_s=elapsed, contract_warnings=warnings,
                validation_errors=None, repour_status="off", repour_agree=None,
                failure_counts_by_code=feedback.failure_counts_by_code,
+               shove_commits=feedback.shove_commits,
+               density_anchors_injected=feedback.density_anchors_injected,
+               phase2_vias_removed=feedback.phase2_vias_removed,
+               phase2_length_saved_mm=feedback.phase2_length_saved_mm,
                budget_escalations=feedback.budget_escalations, solve_status=feedback.solve_status)
     if check:
         # An eprj3 project references a sibling PCB stream. Keep the whole

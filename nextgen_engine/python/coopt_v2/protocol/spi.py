@@ -116,6 +116,7 @@ class PlacementRequestV2(ProtocolModel):
 
 
 class RoutingRequestV2(ProtocolModel):
+    ablation: dict[str, bool] = Field(default_factory=dict)
     pour_realization_mode: PourRealizationMode = "disabled"
     board: BoardIRv2
     placement: PlacementPlanV2

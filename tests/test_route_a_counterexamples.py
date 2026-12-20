@@ -127,6 +127,21 @@ def test_t06_phase1_no_soft_pruning():
     assert max(max(t.start_y_mm, t.end_y_mm) for t in result.tracks) > 6
 
 
+def test_negotiation_ablation_and_final_clearance():
+    board = _panel([_land("left", 1, 4, "horizontal"), _land("right", 11, 4, "horizontal"),
+                    _land("top", 6, 7, "vertical"), _land("bottom", 6, 1, "vertical")],
+                   active_copper_layers=[1])
+    # Both runs are independently audited by _solve, including any partial
+    # solution left when a negotiated crossing runs out of time.
+    normal, _ = _solve(board, budget=1)
+    assert normal.result.metrics["overlap_pairs_peak"] == 1
+    assert normal.feedback.search_metrics["congestion_history_updates"] > 0
+    strict, _ = _solve(board, budget=1, ablation=dict(
+        ablate_negotiation=True, ablate_shadow_price=True, ablate_ul_proof=True))
+    assert strict.result.metrics["overlap_pairs_peak"] == strict.result.metrics["u_paths"] == 0
+    assert strict.feedback.search_metrics["congestion_history_updates"] == 0
+
+
 class _IncompleteRoute(AssertionError):
     """Expected connectivity gap after all fixture and safety checks pass."""
 
@@ -186,29 +201,59 @@ def _target_wall(lo, hi, name):
 
 
 def test_t07_two_net_ordering_deadlock():
+    _check_t07({})
+
+
+def _check_t07(ablation):
     # A can detour through y=2. B needs .70 mm so only the .80 mm gate works.
     board = _target_board(_target_rows(4, 5) + [
         _target_wall(.25, 1.7, "D"), _target_wall(2.3, 3.6, "E"), _target_wall(4.4, 7.75, "F")])
     contract = _tp.Contractv2(net_classes=[
         _tp.NetClassV2(name="wide", nets=["B"], width_mm=.4, clearance_mm=.15)])
-    first, _ = _target_route(board, contract, target_nets=["A"])
-    _, greedy = _target_route(board, contract, previous_routing=first, target_nets=["B"])
+    first, _ = _target_route(board, contract, target_nets=["A"], ablation=ablation)
+    _, greedy = _target_route(board, contract, previous_routing=first, target_nets=["B"], ablation=ablation)
     assert greedy.connected_endpoints < greedy.total_endpoints
-    _, audit = _target_route(board, contract, previous_routing=first)
+    result, audit = _target_route(board, contract, previous_routing=first, ablation=ablation)
     assert audit.connected_endpoints == audit.total_endpoints >= 4
+    # Strict routing can also recover by retrying blockers. Require evidence
+    # of a priced conflict resolved on a later pass without that fallback.
+    assert result.metrics["overlap_pairs_peak"] > 0, result.metrics
+    assert result.metrics["ripup_passes"] > 0
+    assert result.metrics["blocker_retries"] == 0
 
 
-@pytest.mark.xfail(strict=False, raises=_IncompleteRoute, reason="Target A2: continuous offsets in a two-track throat")
-def test_t08_subgrid_dual_trace_squeeze():
+def _dual_trace_squeeze():
     # Gap .86 = 2*.20 + 3*.15 + .01. Feasible centres 3.873 and 4.227.
-    board = _target_board(_target_rows(3, 5) + [
+    return _target_board(_target_rows(3, 5) + [
         _target_wall(.25, 3.62, "D"), _target_wall(4.48, 7.75, "E")])
-    result, audit = _target_route(board)
-    pitch = result.metrics["grid_pitch_mm"]
+
+
+def test_t08_subgrid_dual_trace_squeeze():
+    _check_t08(dict(ablate_continuous_shove=False))
+
+
+def _check_t08(ablation):
+    output, audit = _solve(_dual_trace_squeeze(), budget=2, ablation=ablation)
+    pitch = output.result.metrics["grid_pitch_mm"]
     assert not any(3.87 <= i * pitch <= 3.88 for i in range(int(4 / pitch)))
-    assert audit.total_endpoints >= 4
-    if audit.connected_endpoints < audit.total_endpoints:
-        raise _IncompleteRoute(audit.unconnected_endpoints)
+    assert audit.certain_connected_endpoints == audit.total_endpoints >= 4
+    assert output.feedback.shove_commits > 0
+    # Intersect each routed centreline with the throat midsection.
+    crossings = []
+    for t in output.result.tracks:
+        dx = t.end_x_mm - t.start_x_mm
+        if dx and 0 <= (u := (6 - t.start_x_mm) / dx) < 1:
+            crossings.append(t.start_y_mm + u * (t.end_y_mm - t.start_y_mm))
+    lower, upper = sorted(crossings)
+    assert 3.87 <= lower < upper <= 4.23
+    assert upper - lower >= .35 - 1e-9
+
+
+def test_t08_continuous_shove_ablation():
+    output, audit = _solve(_dual_trace_squeeze(), budget=2, ablation=dict(ablate_continuous_shove=True))
+    assert audit.connected_endpoints < audit.total_endpoints
+    assert output.feedback.shove_commits == 0
+    assert output.feedback.phase2_vias_removed == output.feedback.phase2_length_saved_mm == 0
 
 
 def test_t09_shared_via_local_ripup_safety():
