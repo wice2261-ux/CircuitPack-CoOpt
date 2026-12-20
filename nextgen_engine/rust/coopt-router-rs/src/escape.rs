@@ -466,7 +466,7 @@ impl<'a> Job<'a> {
                 !std::ptr::eq(peer, p)
                     && peer.net == p.net
                     && peer.layers.contains(&l)
-                    && crate::contact::quality(peer, peer.p, r.width)
+                    && crate::contact::quality_hard(peer, peer.p, r.width)
                     && pts.iter().any(|&q| {
                         shortcuts(q, peer.p).iter().any(|&bend| {
                             w.validate_track(net, l, q, bend, r.width)
@@ -1431,6 +1431,7 @@ pub(crate) fn recover_pad_entries(
     pads: &[&Pad],
     missing: &[&Pad],
     r: Rule,
+    blocked_only: bool,
 ) -> bool {
     use crate::views::{pad_key, ElectricalConnectivityView as View};
     let Some(width) = r.neck_width else {
@@ -1454,7 +1455,7 @@ pub(crate) fn recover_pad_entries(
     }
     let others = pads
         .iter()
-        .filter(|p| !missing.iter().any(|q| std::ptr::eq(**p, *q)));
+        .filter(|p| !blocked_only && !missing.iter().any(|q| std::ptr::eq(**p, *q)));
     let jobs: Vec<_> = missing
         .iter()
         .chain(others)

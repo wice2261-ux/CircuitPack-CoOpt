@@ -9,7 +9,7 @@ from cpco.eprj3.geometry import bbox_from_points
 from cpco.ir import (
     BBox2D, BoardIR, ComponentInstance, ConstraintContract, DecouplingConstraint,
     DiffPairConstraint, LayerPolicyConstraint, ModuleGroupConstraint, NetClassConstraint,
-    SpatialLockConstraint,
+    NeckDownPolicy, PadInstance, SpatialLockConstraint, WidthProfile,
 )
 
 from .models import BomItem, ModuleCandidate, PackPort, PortDirection, PortRole
@@ -145,6 +145,40 @@ def _power_outputs(nets: Iterable[str]) -> set[str]:
     return explicit or (powers - {net for net in powers if _INPUT_RAIL.search(net)})
 
 
+def _pad_corridor_mm(pad: PadInstance, pads: list[PadInstance]) -> float:
+    """Minimum centered span between foreign lands in the component's local axes."""
+    span = math.inf
+    for other in pads:
+        if other.net == pad.net or (pad.layer_id != other.layer_id and 11 not in (pad.layer_id, other.layer_id)):
+            continue
+        dx = abs(other.rel_x_mm - pad.rel_x_mm) - other.width_mm / 2
+        dy = abs(other.rel_y_mm - pad.rel_y_mm) - other.height_mm / 2
+        # Mirror the nearest edge for centered entry, including one-sided rows.
+        if dy <= pad.height_mm / 2:
+            span = min(span, 2 * dx)
+        if dx <= pad.width_mm / 2:
+            span = min(span, 2 * dy)
+    return max(0.0, span)
+
+
+def _power_rule(board: BoardIR, nets: set[str]) -> NetClassConstraint:
+    floor, clearance = board.default_track_width_mm, board.default_clearance_mm
+    # Aim for twice the default without excluding existing rule-compliant trunks.
+    evidence = (t.width_mm for t in board.tracks if t.net in nets and t.width_mm >= floor)
+    nominal = min(2 * floor, min(evidence, default=math.inf))
+    tight = any(
+        min(p.width_mm, p.height_mm) < nominal
+        or _pad_corridor_mm(p, comp.pads) < nominal + 2 * clearance
+        for comp in board.components for p in comp.pads if p.net in nets
+    )
+    profile = WidthProfile(
+        nominal_width_mm=nominal,
+        neck_down=NeckDownPolicy(min_width_mm=floor, min_clearance_mm=clearance, max_length_mm=1.25),
+    ) if tight else None
+    return NetClassConstraint(name="power", nets=sorted(nets), width_mm=nominal,
+                              clearance_mm=clearance, width_profile=profile)
+
+
 class _Connectivity:
     def __init__(self, board: BoardIR):
         self.board = board
@@ -171,6 +205,8 @@ class _Connectivity:
             ))
         )}
         self.grounds = {net for net in self.users if is_ground_net(net)}
+        # The orchestrator merges classes by name, so all modules need identical rules.
+        self.power_rule = _power_rule(board, self.rails | self.grounds)
         self.private = self.users.keys() - self.rails - self.grounds - self.buses
 
     def nearest(self, ref: str, candidates: Iterable[str]) -> str | None:
@@ -416,10 +452,11 @@ def _constraints(
     power = sorted(touched & (links.rails | links.grounds))
     differential = sorted(touched & links.diff.keys())
     if power:
-        contract.net_classes.append(NetClassConstraint(name="power", nets=power, width_mm=.4, clearance_mm=.2))
+        contract.net_classes.append(links.power_rule.model_copy(deep=True, update={"nets": power}))
     if differential:
         contract.net_classes.append(NetClassConstraint(
-            name="differential", nets=differential, width_mm=.15, clearance_mm=.15,
+            name="differential", nets=differential, width_mm=links.board.default_track_width_mm,
+            clearance_mm=links.board.default_clearance_mm,
         ))
     return contract
 

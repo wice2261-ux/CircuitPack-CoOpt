@@ -59,6 +59,7 @@ def _audit(request, result):
 def test_legacy_and_extended_feedback_roundtrip():
     old = Feedbackv2.model_validate({"iteration": 3})
     assert old.route_failures == [] and old.search_metrics == {}
+    assert old.failure_counts_by_code == {} and old.budget_escalations == 0
     failure = dict(code="NoGridSeed", net="link", solve_status="search_exhausted", min_margin_mm=-0.02,
                    top_blockers=[dict(object_id="wall", net="foreign", gap_mm=0.02, layer_id=1)])
     current = Feedbackv2(route_failures=[failure], search_metrics=dict.fromkeys(COUNTERS, 0))
@@ -81,6 +82,10 @@ def test_i8_deadline_on_open_board(router):
                        _component("b", 11, 6, width_mm=0.4, height_mm=0.4), time_budget_s=1e-9)
     feedback = router.route(request).feedback
     assert feedback.solve_status == "budget_exhausted"
+    assert feedback.failure_counts_by_code["Deadline"] == sum(
+        f["code"] == "Deadline" for f in feedback.route_failures
+    )
+    assert feedback.budget_escalations == 0
     assert any(f["code"] == "Deadline" and f["solve_status"] == "budget_exhausted"
                for f in feedback.route_failures)
     assert all(w.evidence_level != "CAPACITY_CUT_PROOF" for w in feedback.witnesses)

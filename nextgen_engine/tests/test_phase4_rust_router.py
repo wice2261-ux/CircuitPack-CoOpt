@@ -49,6 +49,17 @@ def _board(*components, regions=(), **kwargs):
     ], **kwargs)
 
 
+def test_rust_timeout_is_per_request(monkeypatch):
+    engine = RustRoutingEngineV2(__file__)
+    board = _board()
+    monkeypatch.setattr(engine.transport, "_check_request", lambda *args: None)
+    monkeypatch.setattr(engine.transport, "_exchange", lambda *args, timeout: timeout)
+    for budget, expected in [(120, 150), (None, 60)]:
+        request = RoutingRequestV2(board=board, contract=Contractv2(), time_budget_s=budget,
+                                   placement=PlacementPlanV2.from_board(board))
+        assert engine.route(request) == expected
+
+
 def _route(router, board, contract=None, **kwargs):
     request = RoutingRequestV2(board=board, contract=contract or Contractv2(),
                                placement=PlacementPlanV2.from_board(board), **kwargs)

@@ -94,6 +94,8 @@ class Feedbackv2(ProtocolModel):
     # Diagnostics from individual attempts may survive a successful retry.
     # Keep extension fields (including nested blocker data) intact on relay.
     route_failures: list[dict] = Field(default_factory=list)
+    failure_counts_by_code: dict[str, int] = Field(default_factory=dict)
+    budget_escalations: int = Field(default=0, ge=0)
     diff_pair_diagnostics: list[dict] = Field(default_factory=list)
     ripup_rollback_reasons: dict[str, int] = Field(default_factory=dict)
     search_metrics: dict[str, int] = Field(default_factory=dict)

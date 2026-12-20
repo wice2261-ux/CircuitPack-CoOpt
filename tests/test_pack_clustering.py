@@ -21,6 +21,38 @@ def _module_map(modules):
     return {ref: module for module in modules for ref in module.members}
 
 
+def test_power_profile_uses_board_rules_and_survives_both_v2_conversion_paths():
+    from coopt_v2.adapters.resolve import resolve_contract_v2
+    from cpco.engines.coopt_v2_bridge import board_v1_to_v2, contract_v1_to_v2
+    from cpco.ir import TrackSegment
+    from cpco.orchestrator.coopt import derive_default_contract
+
+    part = _part("A", "", 0, 0, "VDD", "other", "VDD", angle_deg=45)
+    for pad, x in zip(part.pads, (0, .36, -.36)):
+        pad.rel_x_mm = x
+        pad.width_mm = pad.height_mm = .34
+    board = BoardIR(project_name="entry", components=[part], default_track_width_mm=.16,
+                    default_clearance_mm=.09)
+    part.pads[1].layer_id = 2
+    rule, = derive_default_contract(board).net_classes
+    assert rule.width_mm == .32 and rule.clearance_mm == .09 and rule.width_profile is None
+    part.pads[1].layer_id = 11
+    board.tracks.append(TrackSegment(id="run", layer_id=1, net="VDD", width_mm=.24,
+                                     start_x_mm=0, start_y_mm=0, end_x_mm=0, end_y_mm=5))
+    contract = derive_default_contract(board)
+    rule, = contract.net_classes
+    profile = rule.width_profile
+    assert profile.nominal_width_mm == rule.width_mm == .24
+    neck = profile.neck_down
+    assert neck.min_width_mm == .16 and neck.min_clearance_mm == .09
+    assert neck.scope == "pad_entry" and neck.max_length_mm == 1.25
+    profile.provenance, neck.provenance = "trunk", "entry"
+    converted = board_v1_to_v2(board)
+    assert (converted.default_track_width_mm, converted.default_clearance_mm) == (.16, .09)
+    for result in (contract_v1_to_v2(converted, contract), resolve_contract_v2(converted, contract)[0]):
+        assert result.net_classes[0].width_profile.model_dump() == profile.model_dump()
+
+
 def test_discovery_partitions_synthetic_board_by_connectivity_and_geometry():
     parts = [
         _part("J9", "TYPE-C", 0, 8, "LINK_P", "LINK_N", "$1N91", "GND"),
@@ -68,6 +100,9 @@ def test_discovery_partitions_synthetic_board_by_connectivity_and_geometry():
     assert {net_class.name: net_class.nets for net_class in usb.constraints.net_classes} == {
         "power": ["5V_IN", "GND"], "differential": ["LINK_N", "LINK_P"],
     }
+    differential = next(rule for rule in usb.constraints.net_classes if rule.name == "differential")
+    assert differential.width_mm == board.default_track_width_mm
+    assert differential.clearance_mm == board.default_clearance_mm
 
     first, second = by_ref["U21"], by_ref["U22"]
     assert first != second

@@ -229,9 +229,9 @@ class SubprocessEngineV2(PlacementEngineV2, RoutingEngineV2):
         self._check_request(request, "placement")
         return self._run(request, PlacementPlanV2)
 
-    def route(self, request: RoutingRequestV2) -> RoutingOutputV2:
+    def route(self, request: RoutingRequestV2, *, timeout: float | None = None) -> RoutingOutputV2:
         self._check_request(request, "routing")
-        return self._run(request, RoutingOutputV2)
+        return self._run(request, RoutingOutputV2, timeout=timeout)
 
     def _check_request(self, request, role):
         capabilities = self.describe()
@@ -243,7 +243,7 @@ class SubprocessEngineV2(PlacementEngineV2, RoutingEngineV2):
         if isinstance(request, PlacementRequestV2) and request.benders_cuts and not capabilities.supports_benders_cuts:
             raise ValueError(f"{capabilities.engine_name} lacks supports_benders_cuts")
 
-    def _run(self, request: ProtocolModel, response_type):
+    def _run(self, request: ProtocolModel, response_type, *, timeout=None):
         file_input = any("{input}" in arg for arg in self.cmd)
         file_output = any("{output}" in arg for arg in self.cmd)
         self.last_metrics = {}
@@ -260,18 +260,20 @@ class SubprocessEngineV2(PlacementEngineV2, RoutingEngineV2):
         directory = TemporaryDirectory(prefix="coopt-v2-engine-") if file_input or file_output else nullcontext()
         with directory as folder:
             if folder is None:
-                return self._exchange(self.cmd, response_type, data)
+                return self._exchange(self.cmd, response_type, data, timeout=timeout)
             source, dest = Path(folder) / "input.json", Path(folder) / "output.json"
             cmd = [arg.replace("{input}", str(source)).replace("{output}", str(dest)) for arg in self.cmd]
             if file_input:
                 source.write_bytes(data)
-            return self._exchange(cmd, response_type, b"" if file_input else data, dest if file_output else None)
+            return self._exchange(cmd, response_type, b"" if file_input else data, dest if file_output else None,
+                                  timeout=timeout)
 
-    def _exchange(self, cmd, response_type, data=b"", output_path=None):
+    def _exchange(self, cmd, response_type, data=b"", output_path=None, *, timeout=None):
         try:
             start = perf_counter()
             stop = _dispatch_stop.get()
-            timeout = self.timeout
+            if timeout is None:
+                timeout = self.timeout
             if stop is not None:
                 remaining = stop - monotonic()
                 if remaining <= 0:

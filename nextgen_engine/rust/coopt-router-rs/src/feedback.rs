@@ -7,6 +7,7 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 #[derive(Default)]
 pub(crate) struct Telemetry {
+    pub budget_escalations: usize,
     pub dp_diagnostics: Vec<Value>,
     pub dp_elapsed_ms: f64,
     pub rollbacks: BTreeMap<&'static str, usize>,
@@ -281,7 +282,11 @@ pub fn make(
         }
     }
     missing.sort();
-    json!({"diff_pair_diagnostics":telemetry.dp_diagnostics,"ripup_rollback_reasons":telemetry.rollbacks,"route_failures":failures,"search_metrics":metrics,"total_endpoints":total,"connected_endpoints":total-missing.len(),"unconnected_endpoints":missing,"iteration":req["iteration"].as_u64().unwrap_or(0),"witnesses":witnesses,"relocation_quotes":quotes,"channel_loads":arr(&req["channel_loads"]),"unrouted_nets":errors.keys().collect::<Vec<_>>(),"converged":witnesses.is_empty(),"routed_ratio":1.-errors.len() as f64/count.max(1) as f64})
+    let mut counts = BTreeMap::new();
+    for failure in failures {
+        *counts.entry(s(&failure["code"])).or_insert(0usize) += 1;
+    }
+    json!({"failure_counts_by_code":counts,"budget_escalations":telemetry.budget_escalations,"diff_pair_diagnostics":telemetry.dp_diagnostics,"ripup_rollback_reasons":telemetry.rollbacks,"route_failures":failures,"search_metrics":metrics,"total_endpoints":total,"connected_endpoints":total-missing.len(),"unconnected_endpoints":missing,"iteration":req["iteration"].as_u64().unwrap_or(0),"witnesses":witnesses,"relocation_quotes":quotes,"channel_loads":arr(&req["channel_loads"]),"unrouted_nets":errors.keys().collect::<Vec<_>>(),"converged":witnesses.is_empty(),"routed_ratio":1.-errors.len() as f64/count.max(1) as f64})
 }
 
 /// Use the final routed length, not an intermediate search cost. Probe both

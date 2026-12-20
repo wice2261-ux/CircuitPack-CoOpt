@@ -129,7 +129,7 @@ impl Session<'_> {
             rule,
             layers,
             pitch: self.pitch,
-            deadline: self.deadline,
+            deadline: self.deadline.min(Instant::now() + Duration::from_secs(3)),
             prices: &self.prices,
             hint: self.req["layer_hints"][n].as_i64(),
             via_limit: limit,
@@ -238,6 +238,40 @@ impl Session<'_> {
     fn branch<'p>(&mut self, n: &str, pads: &[&'p Pad], verified: bool) -> Vec<&'p Pad> {
         let mut missing = Vec::new();
         let rule = rule(self.req, n);
+        // A narrow landing cannot seed a nominal-width search on its own.
+        // Stage the stub and trunk together before declaring a blocked pad.
+        let mut landings: Vec<_> = pads
+            .iter()
+            .map(|p| terminal(p, &self.world, rule))
+            .collect();
+        let blocked: Vec<_> = pads
+            .iter()
+            .copied()
+            .zip(&landings)
+            .filter_map(|(p, g)| {
+                (rule.neck_width.is_some()
+                    && pads.len() > 1
+                    && p.layers.iter().any(|&l| self.world.route_layer(n, l))
+                    && g.is_empty())
+                .then_some(p)
+            })
+            .collect();
+        if !blocked.is_empty() {
+            let prior = self.failures.len();
+            let tracks = self.tracks.len();
+            let connected = escape::recover_pad_entries(self, n, pads, &blocked, rule, true);
+            self.failures.truncate(prior);
+            if connected {
+                self.world.clear_failed(n);
+                return missing;
+            }
+            if self.tracks.len() != tracks {
+                landings = pads
+                    .iter()
+                    .map(|p| terminal(p, &self.world, rule))
+                    .collect();
+            }
+        }
         let plane = self
             .layers
             .iter()
@@ -250,6 +284,7 @@ impl Session<'_> {
         // An off-grid tap or midspan contact need not coincide with a sample.
         // Grow from the certified islands when a pre-routed trunk is present.
         let certified = (verified
+            || !blocked.is_empty()
             || length_budget::constrained(self.req, n)
             || self.req["local_window"].is_object())
         .then(|| {
@@ -258,8 +293,19 @@ impl Session<'_> {
             (view.terminals(), view.taps(n))
         });
         let mut grouped = BTreeMap::new();
-        for p in pads {
-            let g = terminal(p, &self.world, rule);
+        for (p, g) in pads.iter().zip(landings) {
+            if g.is_empty() && !blocked.is_empty() {
+                if let Some((roots, _)) = &certified {
+                    let root = roots[&views::pad_key(p)];
+                    if pads
+                        .iter()
+                        .any(|q| !std::ptr::eq(*p, *q) && roots[&views::pad_key(q)] == root)
+                    {
+                        grouped.entry(root).or_insert_with(Vec::new);
+                        continue;
+                    }
+                }
+            }
             if g.is_empty() && pads.len() > 1 {
                 if p.layers.iter().all(|&l| !self.world.route_layer(n, l)) {
                     self.failure(n, FailureCode::LayerPolicyBlocked);
@@ -407,6 +453,7 @@ pub fn inspect(request: Request) -> Value {
 
 pub fn route(request: Request) -> Result<Value, &'static str> {
     pathfinder::take_s2_invocations();
+    pathfinder::take_budget_escalations();
     let started = Instant::now();
     let mut req = request.into_json();
     if req["contract"]
@@ -505,8 +552,10 @@ pub fn route(request: Request) -> Result<Value, &'static str> {
     };
     let preserve_all = req["contract"]["run_policy"]["routing_retention"] == "preserve_existing";
     let total_budget = deadline.duration_since(started);
-    let repair_reserve = if !preserve_all && total_budget >= Duration::from_secs(8) {
-        total_budget.mul_f64(0.15).min(Duration::from_secs(6))
+    // Even a short run needs a chance to remove blocking copper after
+    // exhausting bounded searches against the unchanged world.
+    let repair_reserve = if !preserve_all && total_budget >= Duration::from_secs(1) {
+        total_budget.mul_f64(0.20).min(Duration::from_secs(6))
     } else {
         Duration::ZERO
     };
@@ -660,7 +709,7 @@ pub fn route(request: Request) -> Result<Value, &'static str> {
         base.add(v, true)
     }
     let mut best: Option<(Session<'_>, BTreeMap<&str, Vec<Pt>>)> = None;
-    let mut score = (usize::MAX, usize::MAX, usize::MAX, usize::MAX, usize::MAX);
+    let mut score = (usize::MAX, usize::MAX, usize::MAX, usize::MAX);
     let mut priority = BTreeSet::new();
     let mut fail_counts: BTreeMap<&str, usize> = BTreeMap::new();
     let mut totals = base.metrics;
@@ -750,7 +799,8 @@ pub fn route(request: Request) -> Result<Value, &'static str> {
             )
         });
 
-        for n in order {
+        let count = order.len();
+        for (index, n) in order.into_iter().enumerate() {
             if Instant::now() >= pass_deadline {
                 if nets[n].len() > 1 {
                     run.failure(n, FailureCode::Deadline)
@@ -758,17 +808,24 @@ pub fn route(request: Request) -> Result<Value, &'static str> {
                 escape::release(&mut run, n);
                 continue;
             }
+            // Share the remaining pass among pending nets. Redistribute unused
+            // time immediately, reserving time for subsequent nets.
+            let now = Instant::now();
+            let available = pass_deadline.saturating_duration_since(now);
+            let share = available / (count - index) as u32;
+            run.deadline = now + (share * 2).min((available + share) / 2);
             let prior_failures = run.failures.len();
             let missing = run.branch(n, &nets[n], eligible.iter().any(|p| p.net == n));
             let r = rule(run.req, n);
             if r.neck_width.is_some()
                 && (!missing.is_empty() || run.failures.len() > prior_failures)
-                && escape::recover_pad_entries(&mut run, n, &nets[n], &missing, r)
+                && escape::recover_pad_entries(&mut run, n, &nets[n], &missing, r, false)
             {
                 run.world.clear_failed(n);
                 run.failures.truncate(prior_failures);
             }
             escape::release(&mut run, n);
+            run.deadline = pass_deadline;
         }
         let check = Instant::now();
         let (errors, failed_constraints) = connectivity::disconnected(&mut run, false, endpoints);
@@ -792,7 +849,6 @@ pub fn route(request: Request) -> Result<Value, &'static str> {
             errors.values().map(Vec::len).sum(),
             errors.len(),
             failed_constraints,
-            run.vias.len(),
         );
         base.world.congestion = run.world.finish_pass(&mut run.metrics);
         totals.merge(run.metrics);
@@ -851,6 +907,7 @@ pub fn route(request: Request) -> Result<Value, &'static str> {
     let routing_search_ms =
         started.elapsed().as_secs_f64() * 1000. - world_build_ms - connectivity_ms;
     run.metrics.s2_invocations = pathfinder::take_s2_invocations();
+    run.telemetry.budget_escalations = pathfinder::take_budget_escalations();
     let mut feedback = feedback::make(
         &req,
         &all,
@@ -868,8 +925,20 @@ pub fn route(request: Request) -> Result<Value, &'static str> {
     // Only a reloaded and independently verified result can be promoted.
     feedback["solve_status"] = json!(if converged {
         SolveStatus::Unverified
-    } else if Instant::now() >= deadline {
+    } else if Instant::now() >= deadline
+        || run
+            .failures
+            .iter()
+            .any(|f| f["solve_status"] == "budget_exhausted" && errors.contains_key(s(&f["net"])))
+    {
         SolveStatus::BudgetExhausted
+    } else if !errors.is_empty()
+        || run
+            .failures
+            .iter()
+            .any(|f| f["solve_status"] == "candidate_truncated")
+    {
+        SolveStatus::CandidateTruncated
     } else {
         SolveStatus::SearchExhausted
     });

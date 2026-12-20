@@ -8,7 +8,7 @@ from ..waivers import effective_contract
 from ..protocol import EngineCapabilities, RoutingEngineV2, RoutingOutputV2, RoutingRequestV2, SubprocessEngineV2
 from .reference_router import ReferenceRoutingEngineV2
 
-_TARGET = Path(__file__).resolve().parents[3] / "rust/coopt-router-rs/target"
+_TARGET = Path(os.environ.get("CARGO_TARGET_DIR", Path(__file__).resolve().parents[3] / "rust/coopt-router-rs/target"))
 
 
 def find_rust_router() -> Path | None:
@@ -37,7 +37,8 @@ class RustRoutingEngineV2(RoutingEngineV2):
         # Share the reference engine's resolution of legacy chains and untyped power pins.
         contract, _ = resolve_contract_v2(request.board, request.contract)
         contract = effective_contract(request.board, contract)
-        return self.transport.route(request.model_copy(update={"contract": contract}))
+        timeout = max(self.transport.timeout, (request.time_budget_s or 0.0) + 30.0)
+        return self.transport.route(request.model_copy(update={"contract": contract}), timeout=timeout)
 
 
 def resolve_routing_engine(name: str = "auto") -> RoutingEngineV2:

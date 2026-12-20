@@ -15,11 +15,45 @@ use std::{
 };
 
 thread_local! {
+    static BUDGET_ESCALATIONS: Cell<usize> = const { Cell::new(0) };
     static S2_INVOCATIONS: Cell<usize> = const { Cell::new(0) };
 }
 
 pub(crate) fn take_s2_invocations() -> usize {
     S2_INVOCATIONS.replace(0)
+}
+
+pub(crate) fn take_budget_escalations() -> usize {
+    BUDGET_ESCALATIONS.replace(0)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+enum Tier {
+    #[default]
+    Fast,
+    Rescue,
+    Full,
+}
+
+impl Tier {
+    fn limits(self) -> (usize, usize) {
+        match self {
+            Self::Fast => (8_000, 64_000),
+            Self::Rescue => (25_000, 160_000),
+            Self::Full => (80_000, 400_000),
+        }
+    }
+
+    fn escalate(self, code: FailureCode) -> Option<Self> {
+        if !matches!(code, FailureCode::NodeLimit | FailureCode::LabelTruncated) {
+            return None;
+        }
+        match self {
+            Self::Fast => Some(Self::Rescue),
+            Self::Rescue => Some(Self::Full),
+            Self::Full => None,
+        }
+    }
 }
 
 const TURN_COST: f64 = 0.07;
@@ -103,9 +137,8 @@ impl FailureCode {
     pub fn status(self) -> SolveStatus {
         match self {
             Self::NodeLimit | Self::Deadline => SolveStatus::BudgetExhausted,
-            Self::LabelTruncated | Self::AnchorLimit => SolveStatus::CandidateTruncated,
             Self::UnknownRule => SolveStatus::Unverified,
-            _ => SolveStatus::SearchExhausted,
+            _ => SolveStatus::CandidateTruncated,
         }
     }
 }
@@ -152,7 +185,6 @@ struct Label {
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
-    S0,
     S1,
     S2,
     // Same resources as S1. Cost *is* the centreline length, so the
@@ -162,10 +194,10 @@ enum Mode {
 
 #[derive(Default)]
 struct SearchArena {
+    tier: Tier,
     labels: Vec<Label>,
     alive: Vec<bool>,
     frontier: BinaryHeap<Reverse<(i64, u16, NodeId, LabelId)>>,
-    cheapest: HashMap<(NodeId, u16), f64>,
     best: HashMap<(NodeId, u8, u16), LabelId>,
     pareto: HashMap<(NodeId, u8), Vec<LabelId>>,
     label_truncated: bool,
@@ -173,7 +205,6 @@ struct SearchArena {
 impl Label {
     fn state(self, mode: Mode) -> (NodeId, u8, u16) {
         match mode {
-            Mode::S0 => (self.node, self.heading, 0),
             Mode::S1 | Mode::Shortest => (self.node, self.heading, self.vias_used),
             Mode::S2 => unreachable!("S2 has a separate Pareto frontier"),
         }
@@ -194,6 +225,13 @@ impl SearchArena {
                 .is_some_and(|bucket| bucket.iter().any(|id| self.labels[id.0].dominates(label)));
         }
         let (node, heading, used) = label.state(mode);
+        // Unbounded feasibility has no cost threshold. Only the hard
+        // resources matter for duplicate detection. A physical length
+        // limit additionally requires the shortest arrival per state.
+        if mode == Mode::S1 {
+            return self.best.contains_key(&(node, heading, used))
+                || self.best.contains_key(&(node, heading, 0));
+        }
         (0..=used).rev().any(|k| {
             self.best
                 .get(&(node, heading, k))
@@ -227,12 +265,6 @@ impl SearchArena {
             bucket.push(id);
         } else if let Some(old) = self.best.insert(label.state(mode), id) {
             self.alive[old.0] = false;
-        }
-        if matches!(mode, Mode::S0 | Mode::S1) {
-            self.cheapest
-                .entry((label.node, label.state(mode).2))
-                .and_modify(|c| *c = c.min(label.cost))
-                .or_insert(label.cost);
         }
         self.labels.push(label);
         self.alive.push(true);
@@ -457,12 +489,9 @@ impl Search<'_> {
     }
 
     pub fn wire(&self, from: &[Vertex], to: &[Vertex]) -> Result<RoutePath, RouteFailure> {
-        let mode = if self.via_limit < 5 {
-            Mode::S1
-        } else {
-            Mode::S0
-        };
-        self.find_path(from, to, None, mode)
+        // Track hard via resources from the first expansion. S0 used to
+        // collapse paths with different remaining via allowances.
+        self.find_path(from, to, None, Mode::S1)
     }
 
     pub fn wire_bounded(
@@ -512,22 +541,17 @@ impl Search<'_> {
             return Err(self.failure(code, progress));
         }
         let prices = self.routing_prices();
-        let mut code = OpenSetExhausted;
-        // S2 is itself a local retry. Build a focused overlay once and spend
-        // its entire node and label budget in that graph.
-        let attempts = if mode == Mode::S2 { 1 } else { 2 };
-        for retry in 0..attempts {
-            // Spend the existing focused retry on exact resource labels.
-            // Keep the original absolute deadline and bounded retry allowance.
-            let mode = if retry > 0 && mode == Mode::S0 {
-                progress.metrics.s1_fallbacks += 1;
-                Mode::S1
-            } else {
-                mode
-            };
+        let mut code;
+        let mut tier = Tier::Fast;
+        let mut focused = false;
+        loop {
+            if Instant::now() >= self.deadline {
+                code = Deadline;
+                break;
+            }
             let focus = if mode == Mode::S2 {
                 Some(to[0].0)
-            } else if retry > 0 {
+            } else if focused {
                 progress.closest.map(|(_, (p, _))| p)
             } else {
                 None
@@ -544,9 +568,13 @@ impl Search<'_> {
                 } else {
                     NoTargetNode
                 };
+                if focused || mode == Mode::S2 {
+                    break;
+                }
+                focused = true;
                 continue;
             }
-            let mut arena = SearchArena::default();
+            let mut arena = SearchArena { tier, ..Default::default() };
             let result = self.run(&prices, &mut graph, mode, bound, &mut progress, &mut arena);
             progress.metrics.peak_labels = progress.metrics.peak_labels.max(arena.labels.len());
             match result {
@@ -557,7 +585,7 @@ impl Search<'_> {
                         metrics: progress.metrics,
                     })
                 }
-                Err(_) if arena.label_truncated => {
+                Err(_) if mode == Mode::S2 && arena.label_truncated => {
                     code = LabelTruncated;
                     break;
                 }
@@ -565,9 +593,22 @@ impl Search<'_> {
                     code = Deadline;
                     break;
                 }
-                Err(NodeLimit) => code = NodeLimit,
+                Err(c @ (NodeLimit | LabelTruncated)) => code = c,
                 Err(c) => code = if graph.truncated { AnchorLimit } else { c },
             }
+            if mode == Mode::S2 || Instant::now() >= self.deadline {
+                break;
+            }
+            if let Some(next) = tier.escalate(code) {
+                tier = next;
+                BUDGET_ESCALATIONS.set(BUDGET_ESCALATIONS.get() + 1);
+            } else if focused {
+                break;
+            }
+            if mode == Mode::S1 {
+                progress.metrics.s1_fallbacks += 1;
+            }
+            focused = true;
         }
         Err(self.failure(code, progress))
     }
@@ -596,6 +637,9 @@ impl Search<'_> {
         for &node in &graph.starts {
             let seed = graph.seeds.get(&node).map(|&(_, e)| e);
             let length = seed.map_or(0., |e| e.length);
+            if mode != Mode::S2 && arena.labels.len() >= arena.tier.limits().1 {
+                return Err(LabelTruncated);
+            }
             arena.push(
                 Label {
                     node,
@@ -612,30 +656,17 @@ impl Search<'_> {
         }
         let mut edges = Vec::with_capacity(48);
         let mut expanded = 0;
-        // Keep a focused event retry after a saturated ordinary search,
-        // without spending a second full search on the same blocked pin.
-        const NODE_LIMIT: usize = 6500;
-        let limit = if mode == Mode::S2 {
-            S2_NODE_LIMIT
-        } else if progress.metrics.s1_fallbacks > 0 && progress.metrics.expanded_nodes >= NODE_LIMIT
-        {
-            NODE_LIMIT / 4
-        } else {
-            NODE_LIMIT
-        };
+        let limit = if mode == Mode::S2 { S2_NODE_LIMIT } else { arena.tier.limits().0 };
         let mut seeded = false;
         let mut via_blocked = false;
         let mut via_used = false;
         let mut length_pruned = false;
         while let Some((id, label)) = arena.pop() {
-            if (mode == Mode::S2 || expanded % 32 == 0) && Instant::now() >= self.deadline {
+            if Instant::now() >= self.deadline {
                 return Err(Deadline);
             }
             if expanded >= limit {
                 return Err(NodeLimit);
-            }
-            if arena.labels.len() >= 48000 {
-                return Err(LabelTruncated);
             }
             expanded += 1;
             progress.metrics.expanded_nodes += 1;
@@ -667,7 +698,7 @@ impl Search<'_> {
                 {
                     path = raw.clone();
                 }
-                if mode == Mode::S2 && Instant::now() >= self.deadline {
+                if Instant::now() >= self.deadline {
                     return Err(Deadline);
                 }
                 if self.separated(&path) {
@@ -736,17 +767,8 @@ impl Search<'_> {
                     phys_len,
                     cost: label.cost + cost,
                 };
-                // A more costly arrival can save at most one turn by changing
-                // heading. Keep near ties, and compare only equal via
-                // counts on the resource-aware pass.
-                if matches!(mode, Mode::S0 | Mode::S1)
-                    && arena
-                        .cheapest
-                        .get(&(next.node, next.state(mode).2))
-                        .is_some_and(|cost| *cost + TURN_COST <= next.cost + 1e-10)
-                {
-                    continue;
-                }
+                // Turn penalties affect queue order only. Never discard a
+                // different heading because another arrival is cheaper.
                 if arena.dominated(next, mode) {
                     continue;
                 }
@@ -773,6 +795,9 @@ impl Search<'_> {
                     continue;
                 }
                 seeded = true;
+                if mode != Mode::S2 && arena.labels.len() >= arena.tier.limits().1 {
+                    return Err(LabelTruncated);
+                }
                 arena.push(next, mode, heuristic((b, k)));
             }
             if !seeded && progress.probes.len() < 24 {
@@ -1073,9 +1098,43 @@ mod regressions {
             via_limit: 5,
             ..search(&w)
         };
+        take_budget_escalations();
         let failure = s.wire(&[((1., 4.), 1)], &[((4., 4.), 1)]).unwrap_err();
         assert_eq!(failure.code, FailureCode::NodeLimit);
-        assert!(failure.expanded_nodes > 6500 && failure.expanded_nodes < 13000);
+        assert_eq!(failure.expanded_nodes, 8_000 + 25_000 + 80_000);
+        assert_eq!(take_budget_escalations(), 2);
+        assert_eq!(failure.code.status(), SolveStatus::BudgetExhausted);
+    }
+    #[test]
+    fn only_resource_caps_escalate() {
+        use FailureCode::*;
+        for code in [NodeLimit, LabelTruncated] {
+            assert_eq!(Tier::Fast.escalate(code), Some(Tier::Rescue));
+            assert_eq!(Tier::Rescue.escalate(code), Some(Tier::Full));
+            assert_eq!(Tier::Full.escalate(code), None);
+        }
+        for code in [Deadline, NoLegalContact, AnchorLimit, OpenSetExhausted] {
+            assert_eq!(Tier::Fast.escalate(code), None);
+        }
+    }
+    #[test]
+    fn feasibility_keeps_expensive_resource_alternatives_beyond_s2_bucket() {
+        let mut arena = SearchArena::default();
+        for used in (0..=S2_BUCKET_SIZE + 1).rev() {
+            let label = Label {
+                node: NodeId::Anchor(7),
+                heading: 1,
+                cost: 100. * (S2_BUCKET_SIZE + 1 - used) as f64,
+                vias_used: used as u16,
+                phys_len: 1.,
+                incoming_bend: None,
+                parent: None,
+            };
+            assert!(!arena.dominated(label, Mode::S1));
+            arena.push(label, Mode::S1, 0.);
+        }
+        assert!(!arena.label_truncated);
+        assert_eq!(arena.best.len(), S2_BUCKET_SIZE + 2);
     }
     #[test]
     fn heading_trap_keeps_the_straight_continuation() {
@@ -1094,9 +1153,9 @@ mod regressions {
             cost: 2.04,
             ..turning
         };
-        arena.push(turning, Mode::S0, 0.);
-        assert!(!arena.dominated(straight, Mode::S0));
-        arena.push(straight, Mode::S0, 0.);
+        arena.push(turning, Mode::S1, 0.);
+        assert!(!arena.dominated(straight, Mode::S1));
+        arena.push(straight, Mode::S1, 0.);
         let continuation = std::iter::from_fn(|| arena.pop())
             .map(|(_, l)| {
                 l.cost

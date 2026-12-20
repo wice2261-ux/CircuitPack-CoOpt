@@ -3,7 +3,7 @@ use crate::{
     boundary::{self, BoundaryPlan, BoundaryPort},
     distance,
     geometry::{segment_distance, track_points, Bounds, Pad, Pt},
-    pathfinder::{FailureCode, Search},
+    pathfinder::Search,
     protocol::*,
     terminal,
     transaction::{ImmutableBase, ObjectId, ObjectKind, Transaction, WorldView},
@@ -244,25 +244,8 @@ fn bridge(
         hint: run.req["layer_hints"][net].as_i64(),
         via_limit: 4,
     };
-    // NodeLimit already spent the bounded expansion allowance. Preserve its
-    // exact failure instead of restarting with a larger label frontier.
-    let result = match search.wire(from, to) {
-        Err(err)
-            if window.is_some()
-                && matches!(
-                    err.code,
-                    FailureCode::ViaBudgetExhausted
-                        | FailureCode::OpenSetExhausted
-                        | FailureCode::LengthBudgetExceeded
-                )
-                && Instant::now() < deadline =>
-        {
-            run.metrics.observe(err.metrics);
-            search.wire_s2(from, to, None)
-        }
-        other => other,
-    };
-    let path = match result {
+    // Shared feasibility search retries bounded frontiers within the transaction deadline.
+    let path = match search.wire(from, to) {
         Ok(path) => path,
         Err(mut err) => {
             run.metrics.observe(err.metrics);
@@ -270,15 +253,18 @@ fn bridge(
             // sample the direct corridor to find walls deeper in the cut.
             let mut probes = Vec::new();
             for &l in &layers {
-                if let (Some(&(a, _)), Some(&(b, _))) = (
-                    from.iter().find(|v| v.1 == l),
-                    to.iter().find(|v| v.1 == l),
-                ) {
+                if let (Some(&(a, _)), Some(&(b, _))) =
+                    (from.iter().find(|v| v.1 == l), to.iter().find(|v| v.1 == l))
+                {
                     probes.push((a, b, l));
                 }
             }
             for hit in search.blockers(probes) {
-                if !err.top_blockers.iter().any(|b| b.object_id == hit.object_id) {
+                if !err
+                    .top_blockers
+                    .iter()
+                    .any(|b| b.object_id == hit.object_id)
+                {
                     err.top_blockers.push(hit);
                 }
             }
@@ -364,8 +350,8 @@ fn connect_victim(
         if entries.is_empty() {
             return Err("victim_connect_failed");
         }
-        let path =
-            bridge(run, tx, net, &to, &from, bounds, deadline, false).ok_or("victim_connect_failed")?;
+        let path = bridge(run, tx, net, &to, &from, bounds, deadline, false)
+            .ok_or("victim_connect_failed")?;
         for (is_start, entry) in entries {
             let end = if is_start { path.last() } else { path.first() };
             if end == Some(&entry.transition) {
@@ -663,8 +649,13 @@ fn repair_conflict_set(
             }
             if ids.insert(id) {
                 let net = &eligible[&id].0;
-                frontier.extend(before.dependencies.physical_dependents(id).into_iter()
-                    .filter(|next| eligible.get(next).is_some_and(|o| &o.0 == net)));
+                frontier.extend(
+                    before
+                        .dependencies
+                        .physical_dependents(id)
+                        .into_iter()
+                        .filter(|next| eligible.get(next).is_some_and(|o| &o.0 == net)),
+                );
             }
         }
         if !visited.insert(ids.clone()) {
@@ -985,8 +976,13 @@ mod tests {
         let req = &cases["rollback"];
         let prior = &req["previous_routing"];
         let mut base = ImmutableBase::from_routing(req, arr(&prior["tracks"]), arr(&prior["vias"]));
-        let via = base.view().visible_objects().into_iter()
-            .find(|o| o.kind == ObjectKind::Via).unwrap().id;
+        let via = base
+            .view()
+            .visible_objects()
+            .into_iter()
+            .find(|o| o.kind == ObjectKind::Via)
+            .unwrap()
+            .id;
         let mut tx = base.begin();
         for user in ["left", "right"] {
             tx.stage_resource_change(crate::transaction::ResourceChange::Bind(via, user.into()))
@@ -1001,9 +997,16 @@ mod tests {
         let end = run.deadline;
         let mut budget = 1;
         assert!(!repair_conflict_set(
-            &mut run, &mut base, &before, victim[0], &victim,
-            &BTreeSet::from(["A".into()]), via, Bounds::parse(&req["local_window"]),
-            end, &mut budget,
+            &mut run,
+            &mut base,
+            &before,
+            victim[0],
+            &victim,
+            &BTreeSet::from(["A".into()]),
+            via,
+            Bounds::parse(&req["local_window"]),
+            end,
+            &mut budget,
         ));
         assert_eq!(run.metrics.trunk_repair_rollbacks, 1);
         assert_eq!(snapshot, obs_snapshot(&base.view()));

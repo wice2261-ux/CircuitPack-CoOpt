@@ -138,6 +138,14 @@ def _pour_polygons(record, legacy_cache):
     merged = unary_union(copper)
     if scale != 1:
         merged = affinity.scale(merged, xfact=scale, yfact=scale, origin=(0, 0))
+        if not merged.is_valid:
+            # Scaling a union can collapse near-coincident vertices. Recompute
+            # the union in final units from the original fills and strokes.
+            rebuilt = unary_union([affinity.scale(part, xfact=scale, yfact=scale, origin=(0, 0))
+                                   for part in copper])
+            if not rebuilt.is_valid or not isclose(rebuilt.area, merged.area, rel_tol=1e-12, abs_tol=1e-12):
+                raise ValueError(f"Invalid scaled pour {record.id!r}")
+            merged = rebuilt
     return [PathPolygon(p, exact, _COPPER_TOL) for p in polygon_parts(merged)]
 
 

@@ -1,30 +1,30 @@
-//! Certified land access in board coordinates. The signed distance functions
-//! are 1-Lipschitz, so the half-diagonal bounds both axes of writeback error.
+//! Certified land access in board coordinates.
 use crate::{
     clearance::World,
     geometry::{segment_distance, Bounds, Pad, Pt, Shape},
     protocol::{PhysicalState, Rule},
     smooth::distance,
-    views::{classify, uncertainty, WRITEBACK_ERROR_MM},
+    views::{classify, uncertainty},
 };
 
-pub(crate) fn quality(p: &Pad, q: Pt, width: f64) -> bool {
-    let error = WRITEBACK_ERROR_MM * std::f64::consts::SQRT_2;
-    let gap = match &p.shape {
+fn gap(p: &Pad, q: Pt) -> f64 {
+    let d = match &p.shape {
         Shape::Segment(a, b) => segment_distance(*a, *b, q, q),
         Shape::Area(poly) => poly.signed_distance(q),
-    } - p.radius
-        + error;
+    };
+    d - p.radius
+}
+
+pub(crate) fn quality_hard(p: &Pad, q: Pt, width: f64) -> bool {
     let r = width * 0.5;
     let bound = uncertainty(p.tessellation_radius, false) + uncertainty(r, false);
-    let neck = (0.45 * width).min(0.08);
-    // A tap buried in a hole has no supporting copper. Require a local
-    // copper patch between the trace centre and any internal cutout.
-    !p.drill
-        .as_ref()
-        .is_some_and(|hole| hole.violates(q, q, error + neck * 0.5))
-        && (gap <= -r || r - gap >= neck)
-        && classify(gap - r, bound) == PhysicalState::CertainContact
+    !p.drill.as_ref().is_some_and(|hole| hole.violates(q, q, 0.))
+        && classify(gap(p, q) - r, bound) == PhysicalState::CertainContact
+}
+
+// Rank only after hard contact and clearance validation.
+fn quality_preferred(p: &Pad, q: Pt, width: f64) -> bool {
+    width * 0.5 - gap(p, q) >= (0.45 * width).min(0.08)
 }
 
 pub(crate) fn contacts(p: &Pad, w: &World, rule: Rule) -> Vec<Pt> {
@@ -35,14 +35,22 @@ pub(crate) fn contacts_with_clearance(p: &Pad, w: &World, rule: Rule, gap: f64) 
     let net = w.bind(&p.net);
     let mut points = Vec::new();
     let add = |points: &mut Vec<Pt>, q: Pt| {
-        let q = ((q.0 * 1000.).round() / 1000., (q.1 * 1000.).round() / 1000.);
-        if !points.contains(&q)
-            && quality(p, q, rule.width)
-            && p.layers
-                .iter()
-                .any(|&l| w.validate_track_with_clearance(net, l, q, q, rule.width, gap))
-        {
-            points.push(q);
+        let rounded = ((q.0 * 1000.).round() / 1000., (q.1 * 1000.).round() / 1000.);
+        for candidate in [rounded, q] {
+            if points.contains(&candidate) {
+                break;
+            }
+            if quality_hard(p, candidate, rule.width)
+                && p.layers.iter().any(|&l| {
+                    w.validate_track_with_clearance(net, l, candidate, candidate, rule.width, gap)
+                })
+            {
+                points.push(candidate);
+                break;
+            }
+            if rounded == q {
+                break;
+            }
         }
     };
     add(&mut points, p.p);
@@ -96,7 +104,7 @@ pub(crate) fn contacts_with_clearance(p: &Pad, w: &World, rule: Rule, gap: f64) 
     // normals, or just outside the edge with a certified overlap. Search in
     // pad-local bounds only if the cheap contacts were all rejected.
     if points.is_empty() {
-        let extra = p.radius + (rule.width * 0.5 - (rule.width * 0.45).min(0.08) - 0.002).max(0.);
+        let extra = p.radius + rule.width * 0.5;
         let Bounds((x, y), (u, v)) = match &p.shape {
             Shape::Segment(a, b) => Bounds::around(*a, *b, extra),
             Shape::Area(poly) => Bounds::around(poly.bounds.0, poly.bounds.1, extra),
@@ -115,22 +123,11 @@ pub(crate) fn contacts_with_clearance(p: &Pad, w: &World, rule: Rule, gap: f64) 
             }
         }
     }
-    // Keep directional coverage on highly tessellated ellipses and profiles.
-    if points.len() > 17 {
-        let mut chosen = vec![points[0]];
-        for i in 0..16 {
-            let (y, x) = (i as f64 * std::f64::consts::PI / 8.).sin_cos();
-            let score = |a: Pt| a.0 * x + a.1 * y;
-            let q = *points
-                .iter()
-                .max_by(|&&a, &&b| score(a).total_cmp(&score(b)))
-                .unwrap();
-            if !chosen.contains(&q) {
-                chosen.push(q)
-            }
-        }
-        return chosen;
-    }
+    points.sort_by(|&a, &b| {
+        quality_preferred(p, b, rule.width)
+            .cmp(&quality_preferred(p, a, rule.width))
+            .then_with(|| distance(p.p, a).total_cmp(&distance(p.p, b)))
+    });
     points
 }
 
@@ -159,7 +156,7 @@ mod tests {
             let p = &crate::geometry::pads(&req)[0];
             let points = contacts(p, &World::new(&req), crate::protocol::rule(&req, "n"));
             assert!(points.len() >= 3, "{shape}");
-            assert!(points.iter().all(|&q| quality(p, q, 0.2)));
+            assert!(points.iter().all(|&q| quality_hard(p, q, 0.2)));
             if shape == "POLY" {
                 assert!(!points.contains(&p.p))
             }
@@ -179,15 +176,61 @@ mod tests {
         assert!(!landings.is_empty());
         assert!(landings
             .iter()
-            .all(|&q| quality(p, q, 0.4) && (2.149..2.171).contains(&q.1)));
+            .all(|&q| quality_hard(p, q, 0.4) && (2.149..2.171).contains(&q.1)));
     }
 
     #[test]
-    fn rejects_tangent_and_marginal_neck() {
+    fn shallow_certified_contact_is_legal_but_not_preferred() {
         let req = json!({"board":{"components":[{"pads":[{"width_mm":1.,"height_mm":1.}]}]}});
         let p = &crate::geometry::pads(&req)[0];
-        assert!(quality(p, (0.519, 0.), 0.2));
-        assert!(!quality(p, (0.52, 0.), 0.2));
-        assert!(!quality(p, (0.6, 0.), 0.2));
+        assert!(quality_hard(p, (0.519, 0.), 0.2));
+        assert!(quality_preferred(p, (0.519, 0.), 0.2));
+        assert!(quality_hard(p, (0.5987, 0.), 0.2));
+        assert!(!quality_preferred(p, (0.5987, 0.), 0.2));
+        assert!(!quality_hard(p, (0.5995, 0.), 0.2));
+        assert!(!quality_hard(p, (0.61, 0.), 0.2));
+        assert!(!quality_hard(p, (0.6, 0.), 0.2));
+    }
+    #[test]
+    fn exact_landing_survives_rounding_outside_window() {
+        let req = json!({"board":{"components":[{"x_mm":1.0004,"pads":[{"net":"n","width_mm":1.,"height_mm":1.}]}]}});
+        let p = &crate::geometry::pads(&req)[0];
+        let mut w = World::new(&req);
+        w.set_window(Some(Bounds((1.0003, -1.), (2., 1.))));
+        let points = contacts(p, &w, crate::protocol::rule(&req, "n"));
+        assert!(points.contains(&p.p));
+        assert!(!points.contains(&(1., 0.)));
+    }
+
+    #[test]
+    fn tight_neighbor_pads_admit_only_narrow_landing() {
+        let req = json!({"board":{"active_copper_layers":[1],"components":[{"pads":[
+            {"net":"n","width_mm":0.2,"height_mm":0.2},
+            {"net":"g","rel_y_mm":0.43,"width_mm":0.8,"height_mm":0.2},
+            {"net":"g","rel_y_mm":-0.43,"width_mm":0.8,"height_mm":0.2}]}]}});
+        let p = &crate::geometry::pads(&req)[0];
+        let w = World::new(&req);
+        let rule = crate::protocol::rule(&req, "n");
+        assert!(contacts(p, &w, Rule { width: 0.4, ..rule }).is_empty());
+        assert!(!contacts(p, &w, Rule { width: 0.2, ..rule }).is_empty());
+    }
+
+    #[test]
+    fn tessellated_pad_retains_all_legal_samples() {
+        let poly: Vec<_> = (0..32)
+            .map(|i| (i as f64 * std::f64::consts::PI / 16.).sin_cos())
+            .collect();
+        let req = json!({"board":{"components":[{"pads":[{"net":"n","shape":"POLY","width_mm":2.,"height_mm":2.,"custom_outline_mm":poly}]}]}});
+        let p = &crate::geometry::pads(&req)[0];
+        let points = contacts(p, &World::new(&req), crate::protocol::rule(&req, "n"));
+        assert!(points.len() > 17);
+    }
+
+    #[test]
+    fn drill_cavity_has_no_landing() {
+        let req = json!({"board":{"components":[{"pads":[{"width_mm":1.,"height_mm":1.,"hole_mm":0.5}]}]}});
+        let p = &crate::geometry::pads(&req)[0];
+        assert!(!quality_hard(p, p.p, 0.2));
+        assert!(quality_hard(p, (0.35, 0.), 0.2));
     }
 }

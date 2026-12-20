@@ -90,7 +90,7 @@ def _v1_box(box: BBox2DV2) -> BBox2D:
 
 
 def _active_copper_layers(board: BoardIR) -> list[int]:
-    copper = [layer.layer_id for layer in board.layers if layer.is_copper]
+    copper = [layer.layer_id for layer in board.layers if layer.is_copper and layer.is_active]
     if copper:
         return copper
     if board.copper_layer_count >= 4:
@@ -165,6 +165,8 @@ def board_v1_to_v2(board: BoardIR, placement: PlacementPlan | None = None) -> Bo
     ]
     return BoardIRv2(
         project_name=board.project_name, project_path=board.project_path,
+        default_track_width_mm=board.default_track_width_mm,
+        default_clearance_mm=board.default_clearance_mm,
         board_outline_bbox=_v2_box(board.board_outline_bbox),
         active_copper_layers=active_layers,
         layer_stack=layers, geometry_regions=regions, components=components,

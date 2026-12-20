@@ -20,8 +20,10 @@ from .constraints import (
     DiffPairConstraint,
     LayerPolicyConstraint,
     ModuleGroupConstraint,
+    NeckDownPolicy,
     NetClassConstraint,
     SpatialLockConstraint,
+    WidthProfile,
 )
 from .units import mil_to_mm, mm_to_mil, mm_to_rule_unit, rule_unit_to_mm
 
@@ -31,5 +33,5 @@ __all__ = [
     "TrackSegment", "ViaInstance", "ConstraintContract", "DecouplingConstraint",
     "DiffPairConstraint", "LayerPolicyConstraint", "ModuleGroupConstraint",
     "NetClassConstraint", "SpatialLockConstraint", "mil_to_mm", "mm_to_mil",
-    "mm_to_rule_unit", "rule_unit_to_mm",
+    "mm_to_rule_unit", "rule_unit_to_mm", "NeckDownPolicy", "WidthProfile",
 ]
