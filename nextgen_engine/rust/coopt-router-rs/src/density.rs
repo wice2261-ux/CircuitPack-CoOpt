@@ -22,7 +22,10 @@ impl Support {
 // Equal signed distance to the two facing supports is the maximum
 // clearance on their common normal. Project the query onto long parallel
 // overlaps too, even if both endpoints are outside the search window.
-fn ridges(origin: Pt, reach: f64, mut walls: Vec<Support>) -> Vec<Pt> {
+fn ridges(origin: Pt, reach: f64, max_slack: f64, mut walls: Vec<Support>) -> Vec<Pt> {
+    if walls.len() < 2 {
+        return vec![];
+    }
     walls.sort_by_cached_key(|s| {
         let k = |x: f64| (x * 1e9).round() as i64;
         (
@@ -35,7 +38,7 @@ fn ridges(origin: Pt, reach: f64, mut walls: Vec<Support>) -> Vec<Pt> {
         )
     });
     walls.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1 && a.2 == b.2);
-    walls.truncate(40);
+    walls.truncate(16);
     let mut candidates = Vec::new();
     for (i, &a) in walls.iter().enumerate() {
         for &b in &walls[..i] {
@@ -44,7 +47,7 @@ fn ridges(origin: Pt, reach: f64, mut walls: Vec<Support>) -> Vec<Pt> {
                 let q = second.foot(p);
                 let span = distance(p, q);
                 let slack = (span - first.2 - second.2) * 0.5;
-                if slack < -1e-9 || span <= 1e-9 || slack > reach * 0.5 {
+                if slack < -1e-9 || span <= 1e-9 || slack > max_slack {
                     continue;
                 }
                 let t = (first.2 + slack) / span;
@@ -89,12 +92,12 @@ impl World {
             return vec![];
         }
         let radius = if via { rule.diameter } else { rule.width } * 0.5;
+        // With a full trace width of free centreline travel a regular
+        // grid normally suffices. Only generate supplemental sites below it.
+        let max_slack = reach.min(rule.width) * 0.5;
+        let extent = reach + max_slack;
         let mut walls = vec![];
-        let area = Bounds::around(
-            origin,
-            origin,
-            reach * 1.5 + radius + self.clearance_bound(),
-        );
+        let area = Bounds::around(origin, origin, extent + radius + self.clearance_bound());
         self.density_supports(
             name,
             layer,
@@ -102,15 +105,20 @@ impl World {
             radius,
             via.then_some(rule.drill * 0.5),
             |a, b, r| {
-                let wall = Support(a, b, r);
-                if wall.margin(origin) <= reach * 1.5 {
+                let wall = if a <= b {
+                    Support(a, b, r)
+                } else {
+                    Support(b, a, r)
+                };
+                if wall.margin(origin) <= extent {
                     walls.push(wall)
                 }
             },
         );
         let net = self.bind(name);
         let mut sites = vec![];
-        for m in ridges(origin, reach, walls) {
+        let separation = (rule.width * 0.25).max(1e-4);
+        for m in ridges(origin, reach, max_slack, walls) {
             let legal = |p| {
                 if via {
                     self.validate_via(net, p, rule.diameter, rule.drill)
@@ -118,9 +126,13 @@ impl World {
                     self.validate_track(net, layer, p, p, rule.width)
                 }
             };
-            if !sites.iter().any(|&p| distance(p, m) < 1e-6) && legal(m) && legal(rounded(m)) {
+            let snapped = rounded(m);
+            if !sites.iter().any(|&p| distance(p, m) < separation)
+                && legal(m)
+                && (snapped == m || legal(snapped))
+            {
                 sites.push(m);
-                if sites.len() >= 8 {
+                if sites.len() >= 4 {
                     break;
                 }
             }
@@ -164,9 +176,10 @@ mod tests {
             Support((-10., 0.), (10., 0.), 0.2311),
             Support((-10., 1.), (10., 1.), 0.38),
         ];
-        let m = ridges(p, 1., walls.clone())[0];
+        assert!(ridges(p, 1., 0.1, walls.clone()).is_empty());
+        let m = ridges(p, 1., 0.2, walls.clone())[0];
         assert!(distance(m, (p.0, 0.42555)) < 1e-12);
         walls.push(Support(m, m, 0.05));
-        assert!(!ridges(p, 1., walls).contains(&m));
+        assert!(!ridges(p, 1., 0.2, walls).contains(&m));
     }
 }

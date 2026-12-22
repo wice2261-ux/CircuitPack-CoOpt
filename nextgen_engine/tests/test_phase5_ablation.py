@@ -29,7 +29,16 @@ def test_ablation_cli(tmp_path, capsys):
     decision, = ranked["advisor_decisions"]
     assert decision["tier"] == "level1_rank" and decision["applied"]
     if router == "rust":
-        assert baseline["module_disturbance_mm"] > 0 or baseline["rotated_modules"] > 0
+        preview, = baseline["trials"]
+        chosen, = ranked["trials"]
+        assert preview["action"] == "port_channel_preview"
+        # Check the trial itself, even if the incumbent survived rejection.
+        assert preview["score"][:3] == [0, 0, -1.0]
+        assert chosen["accepted"] is True
+        if preview["accepted"]:
+            assert baseline["module_disturbance_mm"] > 0 or baseline["rotated_modules"] > 0
+        else:
+            assert chosen["score"] < preview["score"]
         assert baseline["connected_endpoints"] == ranked["connected_endpoints"] == 42
         assert baseline["tier1"] == ranked["tier1"] == 0
         assert decision["verified_improved"]

@@ -222,14 +222,42 @@ fn events(
             if map.len() >= max_events {
                 return true;
             }
-            // Spend a bounded part of the existing event budget on true
-            // ridges. Via supports span every layer, so probe them once.
+            // Only the failed frontier (or blocked terminal) needs extra
+            // sub-grid sites. Keep ordinary channel events in every window.
             for via in [false, true] {
+                if origin != focus
+                    || search.world.density.is_none()
+                    || search.world.present_factor.is_some()
+                {
+                    break;
+                }
                 if via && (layer_index != 0 || search.via_limit == 0 || search.layers.len() < 2) {
                     continue;
                 }
                 if std::time::Instant::now() >= search.deadline {
                     return true;
+                }
+                let grid = RegularGrid(search.pitch);
+                let NodeId::Grid { ix, iy, .. } = grid.cell((origin, layer)) else {
+                    unreachable!()
+                };
+                let net = search.world.bind(search.net);
+                let open = |dx, dy| {
+                    let p = grid.point(ix + dx, iy + dy);
+                    if via {
+                        search
+                            .world
+                            .validate_via(net, p, search.rule.diameter, search.rule.drill)
+                    } else {
+                        search
+                            .world
+                            .validate_track(net, layer, p, p, search.rule.width)
+                    }
+                };
+                // A single open side may still be a dead end. Probe ridges
+                // when pinched across either axis or without a legal seed.
+                if open(0, 0) && (open(1, 0) || open(-1, 0)) && (open(0, 1) || open(0, -1)) {
+                    continue;
                 }
                 for p in search
                     .world
@@ -243,7 +271,7 @@ fn events(
                             .chain(to)
                             .any(|&(q, l)| layer == l && distance(p, q) < search.rule.width * 0.5)
                     })
-                    .take(4)
+                    .take(2)
                 {
                     if map.len() >= quota {
                         break;

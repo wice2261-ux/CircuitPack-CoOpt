@@ -21,6 +21,7 @@ mod pour;
 pub mod protocol;
 pub mod ripup;
 mod shove;
+mod swap;
 mod signature;
 mod smooth;
 mod tighten;
@@ -133,7 +134,7 @@ impl Session<'_> {
             rule,
             layers,
             pitch: self.pitch,
-            deadline: self.deadline.min(Instant::now() + Duration::from_secs(3)),
+            deadline: self.deadline,
             prices: &self.prices,
             hint: self.req["layer_hints"][n].as_i64(),
             via_limit: limit,
@@ -727,6 +728,7 @@ pub fn route(request: Request) -> Result<Value, &'static str> {
     base.world.begin_negotiation(&targets);
     let dense = escape::dense_pads(&base, &all);
     let mut passes = 0usize;
+    let mut stalled_strict = 0;
     let mut retry = targets.clone();
     let mut rents = BTreeMap::<String, f64>::new();
     let mut conflicts = BTreeMap::<String, usize>::new();
@@ -838,9 +840,7 @@ pub fn route(request: Request) -> Result<Value, &'static str> {
             }
         }
         order.retain(|n| !paired.contains(n));
-        let escape_deadline = run
-            .deadline
-            .min(Instant::now() + Duration::from_millis(140));
+        // The pass deadline protects plane fanout. Signal locks have a separate job cap.
         let mut planes: BTreeMap<i64, Vec<&Pad>> = BTreeMap::new();
         let eligible = pour::plane_pours(run.req, &run.world, &run.layers);
         let mut constrained = Vec::new();
@@ -852,7 +852,7 @@ pub fn route(request: Request) -> Result<Value, &'static str> {
                 // Commit each net before building the next plane's antipads.
                 for p in eligible.iter().filter(|p| p.net == n) {
                     let before = run.vias.len();
-                    run.allocate(&nets[n], Some(p.layer), &dense, escape_deadline);
+                    run.allocate(&nets[n], Some(p.layer), &dense, pass_deadline);
                     run.metrics.plane_fanout_vias += run.vias.len() - before;
                 }
             } else if let Some(&l) = run
@@ -871,9 +871,9 @@ pub fn route(request: Request) -> Result<Value, &'static str> {
                 }));
             }
         }
-        run.allocate(&constrained, None, &dense, escape_deadline);
+        run.allocate(&constrained, None, &dense, pass_deadline);
         for (layer, lands) in planes {
-            run.allocate(&lands, Some(layer), &dense, escape_deadline);
+            run.allocate(&lands, Some(layer), &dense, pass_deadline);
         }
         order.sort_by_key(|&n| {
             use std::cmp::Reverse;
@@ -901,12 +901,15 @@ pub fn route(request: Request) -> Result<Value, &'static str> {
                 escape::release(&mut run, n);
                 continue;
             }
-            // Share the remaining pass among pending nets. Redistribute unused
-            // time immediately, reserving time for subsequent nets.
-            let now = Instant::now();
-            let available = pass_deadline.saturating_duration_since(now);
-            let share = available / (count - index) as u32;
-            run.deadline = now + (share * 2).min((available + share) / 2);
+            // Large budgets rely on deterministic node tiers so trajectories stay
+            // stable across budget levels; tight trial budgets still reserve a fair
+            // share so one slow net cannot starve pending nets in the same pass.
+            if total_budget <= Duration::from_secs(10) {
+                let now = Instant::now();
+                let available = pass_deadline.saturating_duration_since(now);
+                let share = available / (count - index) as u32;
+                run.deadline = now + (share * 2).min((available + share) / 2);
+            }
             let prior_failures = run.failures.len();
             // On a node-limited search, coarsen before refining: halving
             // the pitch would quadruple the states for the same corridor.
@@ -953,7 +956,9 @@ pub fn route(request: Request) -> Result<Value, &'static str> {
                 let Some(p) = nets[n].iter().find(|p| missing.contains(&p.p)) else {
                     continue;
                 };
-                let until = pass_deadline.min(Instant::now() + Duration::from_millis(25));
+                let u_cap = (total_budget / 20)
+                    .clamp(Duration::from_millis(25), Duration::from_millis(500));
+                let until = pass_deadline.min(Instant::now() + u_cap);
                 let contacts = |pad: &Pad| {
                     let mut points = terminal(pad, &relaxed, r);
                     if let Some(width) = r.neck_width.filter(|_| points.is_empty()) {
@@ -986,7 +991,7 @@ pub fn route(request: Request) -> Result<Value, &'static str> {
                     deadline: until,
                     ..run.search(n, r, &layers, usize::MAX)
                 };
-                if let Ok(route) = search.wire(&from, &to) {
+                if let Ok(route) = search.wire_fast(&from, &to) {
                     run.world.contested_path(n, &route.vertices, r);
                     u_paths += 1;
                     reachable.insert(n);
@@ -1073,6 +1078,13 @@ pub fn route(request: Request) -> Result<Value, &'static str> {
             break;
         }
         if strict && !improved {
+            // A complete pitch cycle with no connectivity gain is a good
+            // point to switch to the reserved shove and local rip-up search.
+            // This bounds retry work only and provides no infeasibility evidence.
+            stalled_strict += 1;
+            if stalled_strict >= 6 {
+                break;
+            }
             // Do not compound a failed displacement. Reprice and retry
             // from the incumbent, keeping unrelated successful trees.
             let (winner, opens) = best.as_ref().unwrap();
@@ -1081,6 +1093,7 @@ pub fn route(request: Request) -> Result<Value, &'static str> {
             retry.extend(rents.keys().cloned());
             previous = Some(winner.clone());
         } else {
+            stalled_strict = 0;
             previous = Some(run);
         }
     }
@@ -1110,6 +1123,14 @@ pub fn route(request: Request) -> Result<Value, &'static str> {
         && !preserve_all
         && Instant::now() < deadline
         && ripup::repair_blocked_endpoints(&mut run, &errors, endpoints, &targets)
+    {
+        (errors, failed_constraints) = connectivity::disconnected(&mut run, false, endpoints);
+    }
+    if !errors.is_empty()
+        && !preserve_all
+        && !ablation.ablate_swap_chains
+        && Instant::now() < deadline
+        && swap::repair(&mut run, &errors, endpoints, &targets)
     {
         (errors, failed_constraints) = connectivity::disconnected(&mut run, false, endpoints);
     }
@@ -1180,7 +1201,13 @@ pub fn route(request: Request) -> Result<Value, &'static str> {
         &run.telemetry,
     );
     feedback::detours(&mut feedback, &run, &all);
+    feedback["force_pushes"] = if ablation.ablate_force_push || errors.is_empty() {
+        json!([])
+    } else {
+        feedback::force_pushes(&run, &all, &errors, endpoints)
+    };
     feedback["shove_commits"] = json!(shove_commits);
+    feedback["swap_chain_commits"] = json!(run.telemetry.swap_chain_commits);
     feedback["density_anchors_injected"] = json!(base.world.density_anchors_injected());
     feedback["phase2_vias_removed"] = json!(vias_removed);
     feedback["phase2_length_saved_mm"] = json!(length_saved);

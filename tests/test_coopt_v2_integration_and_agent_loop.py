@@ -256,8 +256,9 @@ def test_real_board_api(tmp_path):
     summary = report.agent_loop
     assert summary["downstream_verdict"] == "approve"
     assert summary["estimated"] is False
-    assert summary["total_api_calls"] == len(calls) >= 3
-    assert any(s["stage"].startswith("midstream_") and s["calls"] for s in summary["stages"])
+    # Upstream + downstream always run; midstream runs only when Stage 2 hits a conflict.
+    assert summary["total_api_calls"] == len(calls) >= 2
+    assert {s["stage"] for s in summary["stages"] if s["calls"]} >= {"upstream_constraints", "downstream_review"}
     assert all(not s["estimated"] for s in summary["stages"] if s["calls"])
     assert [summary[k] for k in ("total_prompt_tokens", "total_completion_tokens", "total_tokens")] == [
         len(calls) * n for n in (83, 11, 94)
@@ -279,3 +280,78 @@ def test_real_board_cli_rule(tmp_path, capsys):
     _assert_connected(report)
     assert report["agent_loop"]["downstream_verdict"] == "approve"
     assert report["report_html_path"] is None and not (tmp_path / "report.html").exists()
+
+
+def test_run_coopt_project_propagates_and_summarizes_midstream_advisor(monkeypatch):
+    from coopt_v2.orchestrator import coopt_v2
+    from coopt_v2.protocol import BBox2D, ConflictWitness
+
+    calls = []
+
+    def responder(payload):
+        calls.append(payload)
+        patch = {}
+        if "choices" in payload:
+            patch = {"case": payload["case"], "try_first": payload["choices"][0]["id"]}
+        elif "available_revisions" in payload:
+            patch = {"verdict": "approve"}
+        prompt = 61 if "choices" in payload else 37
+        return {"choices": [{"message": {"content": json.dumps(patch)}}],
+                "usage": {"prompt_tokens": prompt, "completion_tokens": 13, "total_tokens": prompt + 13}}
+
+    def run(self, board, contract, placement, *, initial_routing, initial_audit, advisor, **kwargs):
+        assert advisor is not None
+        witness = ConflictWitness(
+            witness_id="terminal:R1.1", kind="unconnected_endpoint", object_refs=["R1.1"],
+            evidence_level="OBSERVED_GEOM_VIOLATION", region_bbox=BBox2D.from_bounds((0, 0, 1, 1)),
+        )
+        choices = [{"id": "a", "action": "reroute_branch"}, {"id": "b", "action": "port_channel_preview"}]
+        assert advisor.rank_stagnation_choices(witness, repeat_count=2, choices=choices) == "a"
+        return coopt_v2.CoOptResult(placement, initial_routing, initial_audit, contract=contract)
+
+    # Exercise BoardC baseline reuse without requiring native pour support.
+    project = _PROJECT.parents[1] / "BoardC_IMU_4L/BoardC_IMU_4L.eprj3"
+    monkeypatch.setattr(coopt_v2, "large_preview", lambda board, mode: True)
+    monkeypatch.setattr(coopt_v2.CounterfactualOrchestratorV2, "run", run)
+    report = run_coopt_project(project, agent_mode="api", repour_mode="off", time_budget_s=1,
+                               llm_responder=responder, emit_report_html=False)
+    summary = report.agent_loop
+    mid, = [stage for stage in summary["stages"] if stage["stage"].startswith("midstream_")]
+    assert mid["stage"] == "midstream_l1_rank" and mid["calls"] == 1
+    assert mid["estimated"] is summary["estimated"] is False
+    assert (mid["prompt_tokens"], mid["completion_tokens"], mid["total_tokens"]) == (61, 13, 74)
+    assert summary["total_api_calls"] == len(calls) == 3
+    assert summary["total_tokens"] == 50 + 74 + 50
+
+
+def test_midstream_api_conflict_invocation():
+    from coopt_v2.eval.ablation import build_clock_escape
+    from coopt_v2.orchestrator.coopt_v2 import CounterfactualOrchestratorV2
+    from coopt_v2.router import resolve_routing_engine
+    from cpco.llm.agent_loop import summarize_midstream_advisor
+
+    calls = []
+
+    def responder(payload):
+        calls.append(payload)
+        if "choices" in payload:
+            patch = {"case": payload["case"], "try_first": payload["choices"][0]["id"]}
+        else:
+            patch = {
+                "waive_rule": "allow_bottom_layer_escape",
+                "target_refs": ["R1"],
+                "rationale": "flex neck needs bottom escape",
+            }
+        return {"choices": [{"message": {"content": json.dumps(patch)}}],
+                "usage": {"prompt_tokens": 61, "completion_tokens": 13, "total_tokens": 74}}
+
+    _, advisor = create_shared_agent_client("api", responder=responder)
+    req = build_clock_escape()
+    loop = CounterfactualOrchestratorV2(resolve_routing_engine("rust"), rounds=1, candidate_limit=2)
+    result = loop.run(req.board, req.contract, req.previous_placement,
+                      target_nets=req.target_nets, advisor=advisor, trial_budget=3)
+    stages, _ = summarize_midstream_advisor(advisor, "api")
+    assert len(calls) >= 1 and result.advisor_decisions
+    assert any(s.stage.startswith("midstream_") and s.calls >= 1 for s in stages)
+    assert all(not s.estimated for s in stages if s.calls)
+    assert sum(s.total_tokens for s in stages) == len(calls) * 74

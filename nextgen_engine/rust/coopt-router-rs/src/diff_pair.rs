@@ -1388,12 +1388,12 @@ impl Pair<'_> {
             rule,
             layers: &self.layers,
             pitch: 0.1,
-            deadline: deadline.min(Instant::now() + Duration::from_millis(80)),
+            deadline: deadline.min(Instant::now() + Duration::from_millis(500)),
             prices: &[],
             hint: None,
             via_limit: if planar { 0 } else { *remaining },
         };
-        let result = search.wire(&from, &to).or_else(|err| {
+        let result = search.wire_fast(&from, &to).or_else(|err| {
             if a.comp != b.comp || Instant::now() >= deadline {
                 return Err(err);
             }
@@ -1411,11 +1411,11 @@ impl Pair<'_> {
             );
             let reverse = Search {
                 via_limit: *remaining,
-                deadline: deadline.min(Instant::now() + Duration::from_millis(100)),
+                deadline: deadline.min(Instant::now() + Duration::from_millis(500)),
                 pitch: self.step,
                 ..search
             };
-            reverse.wire(&to, &targets)
+            reverse.wire_fast(&to, &targets)
         });
         let path = match result {
             Ok(path) => path,

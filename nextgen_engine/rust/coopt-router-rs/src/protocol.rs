@@ -70,6 +70,9 @@ pub(crate) struct Ablation {
     pub ablate_shadow_price: bool,
     pub ablate_ul_proof: bool,
     pub ablate_continuous_shove: bool,
+    pub ablate_swap_chains: bool,
+    pub ablate_force_push: bool,
+    pub ablate_density_cuts: bool,
     pub ablate_phase2_tighten: bool,
 }
 

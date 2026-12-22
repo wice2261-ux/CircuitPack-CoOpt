@@ -578,6 +578,10 @@ impl World {
     pub(crate) fn begin_negotiation(&mut self, targets: &std::collections::BTreeSet<String>) {
         self.targets = std::sync::Arc::new(targets.clone());
     }
+    pub(crate) fn negotiating_multiple_nets(&self) -> bool {
+        self.congestion.is_some() && self.targets.len() > 1
+    }
+
     /// Restore the session's mutable partition after a transactional rebuild.
     /// Certified neck geometry is re-indexed by the transaction view, but the
     /// base (including movable-looking objects outside the window) stays hard.

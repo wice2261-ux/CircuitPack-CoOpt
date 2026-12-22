@@ -371,7 +371,7 @@ fn connect_victim(
         .ok_or("no_connectivity_gain")
 }
 
-fn repair(
+pub(crate) fn repair(
     run: &mut Session,
     tx: &mut Transaction,
     before: &Graph,

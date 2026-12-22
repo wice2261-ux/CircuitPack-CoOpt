@@ -89,7 +89,18 @@ class DecouplingFeedback(ProtocolModel):
     routed_len_mm: float | None = None
 
 
+class ForcePush(ProtocolModel):
+    comp_id: str
+    dx_mm: float
+    dy_mm: float
+    deficit_mm: float = Field(gt=0)
+    nets: list[str]
+    layer_id: int
+    region_bbox: BBox2D
+
+
 class Feedbackv2(ProtocolModel):
+    force_pushes: list[ForcePush] = Field(default_factory=list)
     solve_status: SolveStatus = "unverified"
     # Diagnostics from individual attempts may survive a successful retry.
     # Keep extension fields (including nested blocker data) intact on relay.
@@ -97,6 +108,7 @@ class Feedbackv2(ProtocolModel):
     failure_counts_by_code: dict[str, int] = Field(default_factory=dict)
     budget_escalations: int = Field(default=0, ge=0)
     shove_commits: int = Field(default=0, ge=0)
+    swap_chain_commits: int = Field(default=0, ge=0)
     density_anchors_injected: int = Field(default=0, ge=0)
     phase2_vias_removed: int = Field(default=0, ge=0)
     phase2_length_saved_mm: float = Field(default=0, ge=0)

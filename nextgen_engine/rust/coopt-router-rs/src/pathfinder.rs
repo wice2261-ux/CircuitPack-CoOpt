@@ -60,7 +60,7 @@ const TURN_COST: f64 = 0.07;
 const S2_BUCKET_SIZE: usize = 4;
 const S2_NODE_LIMIT: usize = 4_000;
 const S2_LABEL_LIMIT: usize = 24_000;
-const S2_TIME_LIMIT: Duration = Duration::from_millis(250);
+const S2_TIME_LIMIT: Duration = Duration::from_secs(5);
 
 pub type Price = ([f64; 4], Option<i64>, f64);
 pub struct Search<'a> {
@@ -498,7 +498,7 @@ impl Search<'_> {
     pub fn wire(&self, from: &[Vertex], to: &[Vertex]) -> Result<RoutePath, RouteFailure> {
         // Track hard via resources from the first expansion. S0 used to
         // collapse paths with different remaining via allowances.
-        self.find_path(from, to, None, Mode::S1)
+        self.find_path(from, to, None, Mode::S1, false)
     }
 
     pub fn wire_bounded(
@@ -507,7 +507,7 @@ impl Search<'_> {
         to: &[Vertex],
         max_len_mm: f64,
     ) -> Result<RoutePath, RouteFailure> {
-        self.find_path(from, to, Some(max_len_mm), Mode::Shortest)
+        self.find_path(from, to, Some(max_len_mm), Mode::Shortest, false)
     }
 
     pub fn wire_s2(
@@ -521,7 +521,12 @@ impl Search<'_> {
             deadline: self.deadline.min(Instant::now() + S2_TIME_LIMIT),
             ..*self
         };
-        local.find_path(from, to, max_len_mm, Mode::S2)
+        local.find_path(from, to, max_len_mm, Mode::S2, false)
+    }
+
+    /// One Fast search only. Probes must not escalate into full routing work.
+    pub fn wire_fast(&self, from: &[Vertex], to: &[Vertex]) -> Result<RoutePath, RouteFailure> {
+        self.find_path(from, to, None, Mode::S1, true)
     }
 
     fn find_path(
@@ -530,6 +535,7 @@ impl Search<'_> {
         to: &[Vertex],
         bound: Option<f64>,
         mode: Mode,
+        fast_only: bool,
     ) -> Result<RoutePath, RouteFailure> {
         use FailureCode::*;
         let mut progress = Progress::default();
@@ -606,7 +612,7 @@ impl Search<'_> {
                 Err(c @ (NodeLimit | LabelTruncated)) => code = c,
                 Err(c) => code = if graph.truncated { AnchorLimit } else { c },
             }
-            if mode == Mode::S2 || Instant::now() >= self.deadline {
+            if fast_only || mode == Mode::S2 || Instant::now() >= self.deadline {
                 break;
             }
             if let Some(next) = tier.escalate(code) {
@@ -699,6 +705,10 @@ impl Search<'_> {
         let mut expanded = 0;
         let limit = if mode == Mode::S2 {
             S2_NODE_LIMIT
+        } else if mode == Mode::S1 && self.world.negotiating_multiple_nets() {
+            // Negotiation can retry at a different pitch on the next pass.
+            // Bound each attempt without cutting the standalone Full tier.
+            arena.tier.limits().0.min(32_000)
         } else {
             arena.tier.limits().0
         };
@@ -1210,7 +1220,13 @@ mod regressions {
             ..search(&w)
         };
         take_budget_escalations();
-        let failure = s.wire(&[((1., 4.), 1)], &[((4., 4.), 1)]).unwrap_err();
+        let from = [((1., 4.), 1)];
+        let to = [((4., 4.), 1)];
+        let probe = s.wire_fast(&from, &to).unwrap_err();
+        assert_eq!(probe.code, FailureCode::NodeLimit);
+        assert_eq!(probe.expanded_nodes, Tier::Fast.limits().0);
+        assert_eq!(take_budget_escalations(), 0);
+        let failure = s.wire(&from, &to).unwrap_err();
         assert_eq!(failure.code, FailureCode::NodeLimit);
         assert_eq!(failure.expanded_nodes, 8_000 + 25_000 + 80_000);
         assert_eq!(take_budget_escalations(), 2);

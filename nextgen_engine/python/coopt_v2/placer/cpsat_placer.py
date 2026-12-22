@@ -13,6 +13,7 @@ from shapely.ops import unary_union
 
 from .._geometry import courtyard_world, footprint_to_world
 from ..eval.auditor import audit_board_v2
+from ..planner.density_field import escape_throats
 from ..planner.topology import evaluate_port_inversions, port_face_misalignments
 from ..waivers import bottom_exemptions, effective_contract
 from ..planner.placement import (
@@ -241,6 +242,33 @@ def _refine_electrical(model, request, original, layers, xy, rotations, *, soft=
     return penalties
 
 
+def _density_terms(model, throats, xy, rotations, bounds, original, layers):
+    for throat in throats:
+        port = throat.port
+        i = port.comp_id
+        if i in xy:
+            pose = original[i].model_copy(update={"layer": layers[i]})
+            offsets = _pad_offsets(port.pad, pose, S)
+            center = [v + _select(rotations[i], axis) for v, axis in zip(xy[i], zip(*offsets))]
+        else:
+            center = [round(v*S) for v in port.xy]
+        radius = ceil(throat.demand_mm*S/2)
+        missed = model.new_bool_var("escape_unreserved")
+        for blocker in throat.blockers:
+            alternatives = [missed]
+            for axis, delta in enumerate(throat.delta):
+                start = center[axis] + round(min(delta, 0)*S) - radius
+                end = center[axis] + round(max(delta, 0)*S) + radius
+                lo, hi = bounds[blocker][axis::2]
+                for condition in (hi <= start, lo >= end):
+                    outside = model.new_bool_var("outside_escape")
+                    model.add(condition).only_enforce_if(outside)
+                    alternatives.append(outside)
+            # Paying the deficit always permits the original placement.
+            model.add_bool_or(alternatives)
+        yield 12 * ceil((throat.demand_mm - throat.supply_mm)*S) * missed
+
+
 class NoLegalPlacement(ValueError):
     """No verified candidate survived this solve."""
 
@@ -251,7 +279,7 @@ class CPSATPlacementEngineV2(PlacementEngineV2):
                                   supports_polygon_regions=True, supports_typed_endpoints=True,
                                   supports_rigid_rotation=True, supports_benders_cuts=True, supports_local_window=True)
 
-    def place(self, request, *, scope=None):
+    def place(self, request, *, scope=None, corridor=None):
         started = monotonic()
         board, contract = request.board, request.contract
         if contract.equity_waivers:
@@ -395,6 +423,22 @@ class CPSATPlacementEngineV2(PlacementEngineV2):
                         if scope is not None:
                             model.add(sign*edge >= ceil(sign*request.local_window.bounds[j]*S))
         _constrain_geometry(model, bounds, layers, avoid, limit, frozen)
+        if corridor is not None:
+            corridor.constrain(model, bounds)
+            # Supply constant poses for frozen electrical partners.
+            fixed_xy = {i: (round(p.x_mm*S), round(p.y_mm*S)) for i, p in base.items() if i not in xy}
+            turns = {i: round((base[i].angle_deg-original[i].angle_deg)/90) % 4 for i in fixed_xy}
+            fixed_rot = {i: tuple(int(k == turn) for k in range(4)) for i, turn in turns.items()}
+            linked = [pair for pair in contract.decoupling if any(
+                end and end.comp_id in xy for end in (pair.cap_endpoint, pair.target_endpoint))]
+            electrical = contract.model_copy(update=dict(decoupling=linked, diff_pairs=[]))
+            _refine_electrical(model, request.model_copy(update=dict(contract=electrical)),
+                               original, layers, xy | fixed_xy, rotations | fixed_rot)
+        movable = bounds.keys() - frozen.keys()
+        if movable and corridor is None and not request.ablation.get("ablate_density_cuts"):
+            poses = {i: p.model_copy(update={"layer": layers[i]}) for i, p in base.items()}
+            throats = escape_throats(request, poses, outline, scorer.cutouts, movable)
+            costs.extend(_density_terms(model, throats, xy, rotations, bounds, original, layers))
         if scope is None:
             _exclude(model, request, xy, rotations, original)
             costs.extend(objective_terms(model, request, xy, rotations, bounds, S, layers=layers))

@@ -64,6 +64,11 @@ class CoOptResult:
     working_branch: Solution | None = None
     best_complete: Solution | None = None
     scheduling: list[dict] = field(default_factory=list)
+    local_exact_exhaustions: list[dict] = field(default_factory=list)
+
+    @property
+    def local_exact_commits(self):
+        return sum(t["action"] == "local_exact_coupled" and t["accepted"] for t in self.trials)
 
     def promote(self):
         candidate = self.working_branch
@@ -280,7 +285,7 @@ def _route_request(board, contract, placement, target_nets, target_endpoints, *,
 
 def route_and_audit(router, board, contract, placement, target_nets=None, target_endpoints=(),
                     *, affected_nets=None, previous=None, window=None, branch=False, iteration=0,
-                    time_budget_s=None, unlocks=(), stop=None,
+                    time_budget_s=None, unlocks=(), stop=None, ablation=None,
                     pour_realization_mode: PourRealizationMode = "disabled"):
     started = monotonic()
     request, witnesses = _route_request(
@@ -296,6 +301,7 @@ def route_and_audit(router, board, contract, placement, target_nets=None, target
             raise TimeoutError("Local routing deadline")
         request.time_budget_s = min(request.time_budget_s or remaining, remaining)
     request.pour_realization_mode = pour_realization_mode
+    request.ablation = dict(ablation or {})
     output = router.route(request)
     accumulate(output.result.metrics)
     audit = audit_board_v2(board, placement, output.result, contract, target_nets=target_nets,
@@ -438,9 +444,18 @@ def _joint_shifts(board, rotated, members, vector, step):
             yield dx * distance / length, dy * distance / length
 
 
+def large_preview(board, mode):
+    return mode == "conservative_preview" and len(board.components) >= 32
+
+
+def repair_cap(board, mode):
+    return 10. if large_preview(board, mode) else 2.
+
+
 class CounterfactualOrchestratorV2:
     def __init__(self, router, placer=None, *, rounds=3, candidate_limit=6, polish=False, sync_isomorphic: bool = False,
-                 pour_realization_mode: PourRealizationMode = "disabled"):
+                 pour_realization_mode: PourRealizationMode = "disabled", ablation: dict[str, bool] | None = None):
+        self.ablation = dict(ablation or {})
         self.pour_realization_mode = pour_realization_mode
         self.router = router
         self.placer = placer or PortChannelPlacerV2()
@@ -479,11 +494,13 @@ class CounterfactualOrchestratorV2:
             source_audit = audit_board_v2(board, contract=contract, target_nets=target_nets,
                                           target_endpoints=target_endpoints)
         initial = initial_placement or PlacementPlanV2.from_board(board)
+        cap = repair_cap(board, self.pour_realization_mode)
         if initial_routing is None or initial_audit is None:
+            fraction = .65 if large_preview(board, self.pour_realization_mode) else 1 / 3
             initial_routing, initial_audit = route_and_audit(
                 self.router, board, contract, initial, target_nets, target_endpoints,
-                pour_realization_mode=self.pour_realization_mode,
-                time_budget_s=time_budget_s / 3,
+                ablation=self.ablation, pour_realization_mode=self.pour_realization_mode,
+                time_budget_s=min(time_budget_s * fraction, max(.001, deadline - monotonic())),
             )
         # Never seed the incumbent from a branch with new physical defects.
         initial_changes = initial_audit.compare_defects(source_audit)
@@ -561,7 +578,7 @@ class CounterfactualOrchestratorV2:
                 if top:
                     counts.setdefault(top.signature, previous_counts.get(top.signature, 0) + 1)
                 placement_s = min(8., .55 * slice_s) if initial_preview else min(2., .30 * slice_s)
-                request = PlacementRequestV2(
+                request = PlacementRequestV2(ablation=self.ablation,
                     board=board, contract=contract, iteration=iteration, previous_placement=best.placement,
                     feedback=best.routing.feedback, time_budget_s=placement_s,
                     rigid_edge_unlocks=sorted(best.rigid_edge_unlocks), benders_cuts=best.benders_cuts,
@@ -572,7 +589,8 @@ class CounterfactualOrchestratorV2:
                 stagnant = top and (counts[top.signature] >= 2 or best.benders_cuts)
                 if stagnant and self.placer.describe().supports_local_window and stop - monotonic() > .05:
                     result = solve_scoped_master_slave(
-                        request, self.router, best, top, time_budget_s=min(slice_s * .5, 2.),
+                        request, self.router, best, top, time_budget_s=min(slice_s * .75, cap),
+                        pour_realization_mode=self.pour_realization_mode,
                         stop=stop, max_iterations=min(3, remaining_trials or 3), trial_log=best.trials,
                         sync_isomorphic=self.sync_isomorphic,
                     )
@@ -591,10 +609,15 @@ class CounterfactualOrchestratorV2:
                         best, request, top, counts, active, advisor, tabu, key, begin + slice_s * .6, stop,
                     )
                 rejected = []
-                for depth in (1, 2) if checked else ():
+                for depth in (1, 2):
                     parent = best.routing
                     focus = top
                     if depth == 2:
+                        if (top and best.audit.unconnected_endpoints and budget_left()
+                                and not request.ablation.get("ablate_local_exact") and stop - monotonic() > .05):
+                            improved = self._local_exact(best, request, top, key, stop, budget_left)
+                            if improved:
+                                break
                         if not rejected or not budget_left() or monotonic() >= stop:
                             break
                         seed = self._progress_branch(best, rejected, scorer, score_window, stop)
@@ -612,10 +635,10 @@ class CounterfactualOrchestratorV2:
                         tabu.add(token)
                         routing, audit = route_and_audit(
                             self.router, board, contract, trial.placement, target_nets, target_endpoints,
-                            pour_realization_mode=self.pour_realization_mode,
+                            ablation=self.ablation, pour_realization_mode=self.pour_realization_mode,
                             affected_nets=sorted(subset), previous=parent.result, window=window,
                             branch=trial.action == "reroute_branch", iteration=iteration,
-                            time_budget_s=min(2., remaining * .8), unlocks=trial.unlocks,
+                            time_budget_s=min(cap, remaining * .8), unlocks=trial.unlocks,
                         )
                         candidate = Solution(trial.placement, routing, audit, trial.unlocks)
                         accept, reason, deltas = accepts_trial(best.audit, audit, source_audit)
@@ -697,7 +720,8 @@ class CounterfactualOrchestratorV2:
         if self.polish and budget_left() and monotonic() < deadline:
             from ..placer.alignment import apply_tex_box_glue_alignment
 
-            scorer = PlacementScorer(PlacementRequestV2(board=board, contract=contract, benders_cuts=best.benders_cuts))
+            scorer = PlacementScorer(PlacementRequestV2(
+                ablation=self.ablation, board=board, contract=contract, benders_cuts=best.benders_cuts))
             aligned = apply_tex_box_glue_alignment(board, best.placement, contract,
                                                    rigid_edge_unlocks=best.rigid_edge_unlocks, scorer=scorer)
             if aligned != best.placement:
@@ -744,6 +768,42 @@ class CounterfactualOrchestratorV2:
             if priority is None or rank > priority:
                 priority, chosen = rank, (index, candidate)
         return chosen
+
+    def _local_exact(self, best, request, top, key, stop, budget_left):
+        from ..placer.local_exact import local_exact_candidates
+        from ..protocol.spi import dispatch_deadline
+
+        mode = self.pour_realization_mode
+        cap = repair_cap(request.board, mode)
+        deadline = min(stop, monotonic() + cap)
+        action = "local_exact_coupled"
+        scorer = PlacementScorer(request)
+        for plan, nets, window in local_exact_candidates(request, best, top, deadline):
+            if not budget_left() or deadline - monotonic() < .002:
+                break
+            if not nets or not scorer.legal(plan, best.rigid_edge_unlocks, source_audit=best.source_audit):
+                continue
+            try:
+                with dispatch_deadline(deadline):
+                    routing, audit = route_and_audit(
+                        self.router, request.board, request.contract, plan, request.target_nets,
+                        request.target_endpoints, affected_nets=sorted(nets), previous=best.routing.result,
+                        window=window, iteration=request.iteration, unlocks=best.rigid_edge_unlocks,
+                        time_budget_s=max(.001, .8 * (deadline - monotonic())), stop=deadline,
+                        ablation=request.ablation, pour_realization_mode=mode)
+            except TimeoutError:
+                break
+            accept, reason, deltas = accepts_trial(best.audit, audit, best.source_audit)
+            if monotonic() >= deadline:
+                accept, reason = False, "budget_exhausted"
+            best.trials.append(dict(round=request.iteration, action=action, cluster=key,
+                                    accepted=accept, rejection_reason=reason, deltas=deltas,
+                                    witness=top.signature, nets=sorted(nets), score=audit.lexicographic_key()))
+            if accept:
+                best.working_branch = Solution(plan, routing, audit, best.rigid_edge_unlocks)
+                return Trial(action, plan, nets, best.rigid_edge_unlocks)
+        # A bounded search supplies no permanent capacity evidence.
+        best.local_exact_exhaustions.append(dict(cluster=key, round=request.iteration, status="search_exhausted"))
 
     def _followups(self, best, request, top, active, key, tabu, stop):
         """Re-diagnose the same hotspot against the private routing and pose state."""
@@ -844,7 +904,7 @@ class CounterfactualOrchestratorV2:
                 routing, audit = route_and_audit(
                     self.router, board, contract, plan, request.target_nets, request.target_endpoints,
                     previous=None, window=None, iteration=request.iteration, unlocks=unlocks,
-                    time_budget_s=remaining, stop=stop, pour_realization_mode=self.pour_realization_mode)
+                    time_budget_s=remaining, stop=stop, ablation=self.ablation, pour_realization_mode=self.pour_realization_mode)
             except TimeoutError:
                 best.trials.append(dict(round=request.iteration, action=action, accepted=False, nets=list(nets),
                                         score=None, witness=None, deltas={}, rejection_reason="timeout"))
@@ -896,7 +956,7 @@ class CounterfactualOrchestratorV2:
 
         def priority(item):
             coarse, trial, token, _, _ = item
-            return (trial.action != "joint_window_cpsat", coarse[0],
+            return (trial.action not in {"joint_window_cpsat", "force_push_2d"}, coarse[0],
                     routing_fault and trial.action != "reroute_branch",
                     coarse[1], face_scores[token], defer_compound(coarse, trial, token),
                     coarse[2] + channel_scores[token],
@@ -925,7 +985,7 @@ class CounterfactualOrchestratorV2:
                     self.router, board, contract, best.placement, None, target_endpoints,
                     affected_nets=[net], previous=best.routing.result, window=None, iteration=0,
                     unlocks=best.rigid_edge_unlocks, time_budget_s=min(1.5, remaining),
-                    stop=cap_deadline, pour_realization_mode=self.pour_realization_mode,
+                    stop=cap_deadline, ablation=self.ablation, pour_realization_mode=self.pour_realization_mode,
                 )
             except TimeoutError:
                 entry["rejection_reason"] = "timeout"
@@ -971,10 +1031,11 @@ class CounterfactualOrchestratorV2:
         if remaining <= 0:
             entry["rejection_reason"] = "timeout"
             return None
-        route_budget = min(12., .8 * remaining) if waiver.waived_rule == "allow_power_neck_down" else min(2., .8 * remaining)
+        cap = 12. if waiver.waived_rule == "allow_power_neck_down" else repair_cap(board, self.pour_realization_mode)
+        route_budget = min(cap, .8 * remaining)
         routing, audit = route_and_audit(
             self.router, board, contract, plan, request.target_nets, request.target_endpoints,
-            pour_realization_mode=self.pour_realization_mode,
+            ablation=self.ablation, pour_realization_mode=self.pour_realization_mode,
             iteration=request.iteration, time_budget_s=route_budget, unlocks=best.rigid_edge_unlocks,
         )
         score = entry["score"] = audit.lexicographic_key()
@@ -1043,14 +1104,22 @@ class CounterfactualOrchestratorV2:
                if members & implicated or group and group.pack_id in witness.object_refs]
         rounds = counts.get(witness.signature, 0)
         eligible = eligible_edge_passives(board, contract, witness, rounds)
-        from ..placer.micro_perturb import diagnose_bottleneck, micro_perturb_trials
+        from ..placer.micro_perturb import diagnose_bottleneck, force_constraints, micro_perturb_trials
+
+        scorer = PlacementScorer(request)
+        if best.audit.unconnected_endpoints and not request.ablation.get("ablate_force_push"):
+            forces = force_constraints(board, contract, plan, witness, best.routing)
+            if forces:
+                push = diagnose_bottleneck(board, contract, plan, witness, best.audit,
+                                           eligible=eligible | unlocks, forces=forces)
+                candidates.extend(micro_perturb_trials(scorer, plan, push, unlocks=unlocks,
+                                                       source_audit=best.source_audit))
 
         diagnosis = diagnose_bottleneck(
             board, contract, plan, witness, best.audit, rounds=rounds,
             benders_cut=any(c.witness.signature == witness.signature for c in request.benders_cuts),
             eligible=eligible | unlocks,
         )
-        scorer = PlacementScorer(request)
         if diagnosis.level == 2:
             candidates.extend(micro_perturb_trials(scorer, plan, diagnosis, unlocks=unlocks,
                                                    source_audit=best.source_audit))
@@ -1152,6 +1221,10 @@ class CounterfactualOrchestratorV2:
             if linked & nets:
                 nets |= linked
         nets &= active
+        if trial.action == "force_push_2d":
+            # Redistribute all lanes sharing this throat end to end. Local
+            # repair can retain the previous spine at its old centreline.
+            return nets, None
         # Distinct hotspots on a global net must not schedule identical
         # board-wide ripups. Keep placement changes and paired chains whole.
         if witness and not moved and trial.action == "reroute_branch":

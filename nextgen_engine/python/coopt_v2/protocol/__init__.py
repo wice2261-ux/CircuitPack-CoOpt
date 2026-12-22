@@ -16,7 +16,7 @@ from .constraints import (
     MobilityPolicy, SpatialLockV2, TypedEndpointRef, ZoneHint, resolve_mobility_policies,
 )
 from .feedback import (
-    BendersCut, ChannelEdgeLoad, ConflictWitness, Feedbackv2, RelocationQuote,
+    BendersCut, ChannelEdgeLoad, ConflictWitness, Feedbackv2, ForcePush, RelocationQuote,
     RoutingOutputV2, RoutingResultV2,
 )
 from .spi import (
@@ -36,7 +36,7 @@ __all__ = [
     "MobilityPolicy", "resolve_mobility_policies",
     "NeckDownPolicyV2", "WidthProfileV2",
     "ZoneHint", "BendersCut", "ChannelEdgeLoad", "ConflictWitness", "Feedbackv2",
-    "RelocationQuote", "RoutingOutputV2", "RoutingResultV2", "ComponentPoseV2",
+    "ForcePush", "RelocationQuote", "RoutingOutputV2", "RoutingResultV2", "ComponentPoseV2",
     "EngineCapabilities", "PlacementEngineV2", "PlacementPlanV2", "PlacementRequestV2",
     "PourRealizationMode", "RoutingEngineV2", "RoutingRequestV2", "SubprocessEngineError", "SubprocessEngineV2",
     "assert_capabilities_compatible",

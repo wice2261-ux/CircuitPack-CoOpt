@@ -303,3 +303,141 @@ pub(crate) fn repair(
     }
     commits
 }
+
+// Reconstruct unresolved shove pressure from the final copper only. A failed
+// speculative slide may have been superseded by a later successful repair.
+// Project both walls onto the normal to the crossing direction. These support
+// intervals are approximate for curved or nonconvex pads, never a cut proof.
+pub(crate) fn throat_residuals(
+    run: &Session,
+    pads: &[Pad],
+    victim: &str,
+    pins: [&Pad; 2],
+    out: &mut Vec<serde_json::Value>,
+) {
+    use crate::geometry::Shape;
+    use serde_json::json;
+    let [a, b] = pins.map(|p| p.p);
+    let length = distance(a, b);
+    if length <= SAFETY {
+        return;
+    }
+    let (u, v) = ((b.0 - a.0) / length, (b.1 - a.1) / length);
+    let width = rule(run.req, victim).width;
+    let clearance = run.world.clearance(victim);
+    let reach = length * 0.5 + width + clearance;
+    for &layer in &run.layers {
+        if !run.world.route_layer(victim, layer) {
+            continue;
+        }
+        let frame = Frame {
+            origin: a,
+            tangent: (u, v),
+            layer,
+        };
+        let mut walls = Vec::new();
+        for pad in pads
+            .iter()
+            .filter(|p| p.net != victim && p.layers.contains(&layer))
+        {
+            let (mut left, mut low) = (f64::INFINITY, f64::INFINITY);
+            let (mut right, mut high) = (f64::NEG_INFINITY, f64::NEG_INFINITY);
+            let mut include = |p| {
+                let (x, y) = frame.local(p);
+                left = left.min(x - pad.radius);
+                low = low.min(y - pad.radius);
+                right = right.max(x + pad.radius);
+                high = high.max(y + pad.radius);
+            };
+            match &pad.shape {
+                Shape::Segment(p, q) => {
+                    include(*p);
+                    include(*q);
+                }
+                Shape::Area(poly) => {
+                    for &(p, _) in &poly.edges {
+                        include(p);
+                    }
+                }
+            }
+            if right > 0. && left < length && low < reach && high > -reach {
+                walls.push((left.max(0.), right.min(length), low, high, pad));
+            }
+        }
+        walls.sort_by(|a, b| (a.2 + a.3).abs().total_cmp(&(b.2 + b.3).abs()));
+        walls.truncate(32);
+        let tracks: Vec<_> = run
+            .tracks
+            .iter()
+            .filter(|t| t["layer_id"] == layer && t["net"] != victim)
+            .flat_map(|t| {
+                let pts = track_points(t);
+                pts.windows(2)
+                    .map(|p| (frame.local(p[0]), frame.local(p[1]), t))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        for &(l, r, _, low, bottom) in &walls {
+            for &(x, z, high, _, top) in &walls {
+                let gap = high - low;
+                let (start, end) = (x.max(l), z.min(r));
+                if gap <= SAFETY || end <= start || bottom.comp == top.comp {
+                    continue;
+                }
+                let mid = (start + end) * 0.5;
+                if walls
+                    .iter()
+                    .any(|&(p, q, i, j, _)| p < mid && q > mid && j > low && i < high)
+                {
+                    continue;
+                }
+                let mut lanes = BTreeMap::new();
+                for &((x, y), (z, w), track) in &tracks {
+                    if x.min(z) <= mid && x.max(z) >= mid && (x - z).abs() > SAFETY {
+                        let at = y + (w - y) * (mid - x) / (z - x);
+                        if low < at && at < high {
+                            lanes.insert(s(&track["net"]), f(&track["width_mm"]));
+                        }
+                    }
+                }
+                let spacing = lanes
+                    .keys()
+                    .fold(clearance, |c, n| c.max(run.world.clearance(n)));
+                let demand = width
+                    + lanes.values().sum::<f64>()
+                    + spacing * lanes.len() as f64
+                    + spacing.max(run.world.clearance(&bottom.net))
+                    + spacing.max(run.world.clearance(&top.net));
+                let deficit = demand - gap;
+                if deficit <= SAFETY {
+                    continue;
+                }
+                let mut nets = vec![victim];
+                nets.extend(lanes.into_keys());
+                let (cx, cy) = (
+                    a.0 + u * mid - v * (low + high) * 0.5,
+                    a.1 + v * mid + u * (low + high) * 0.5,
+                );
+                let rx = (u.abs() * (end - start) + v.abs() * gap) * 0.5;
+                let ry = (v.abs() * (end - start) + u.abs() * gap) * 0.5;
+                for (pad, sign) in [(bottom, -1.), (top, 1.)] {
+                    if !crate::protocol::arr(&run.req["board"]["components"])
+                        .iter()
+                        .any(|c| c["id"] == pad.comp && c["locked"] != true)
+                    {
+                        continue;
+                    }
+                    out.push(json!({
+                        "comp_id":pad.comp,"dx_mm":-sign*v*deficit,"dy_mm":sign*u*deficit,
+                        "deficit_mm":deficit,"nets":nets,"layer_id":layer,
+                        "region_bbox":{"min_x_mm":cx-rx,"max_x_mm":cx+rx,
+                                       "min_y_mm":cy-ry,"max_y_mm":cy+ry}
+                    }));
+                    if out.len() >= 64 {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+}

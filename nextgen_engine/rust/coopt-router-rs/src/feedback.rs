@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 #[derive(Default, Clone)]
 pub(crate) struct Telemetry {
     pub budget_escalations: usize,
+    pub swap_chain_commits: usize,
     pub dp_diagnostics: Vec<Value>,
     pub dp_elapsed_ms: f64,
     pub rollbacks: BTreeMap<&'static str, usize>,
@@ -369,4 +370,29 @@ pub(crate) fn detours(feedback: &mut Value, run: &crate::Session, pads: &[Pad]) 
             "suggested_actions":["reroute_branch","relocate_passive"]
         }));
     }
+}
+
+pub(crate) fn force_pushes(
+    run: &crate::Session,
+    pads: &[Pad],
+    errors: &BTreeMap<&str, Vec<Pt>>,
+    nets: &BTreeMap<&str, Vec<&Pad>>,
+) -> Value {
+    let mut pushes = Vec::new();
+    for (&victim, missing) in errors {
+        let pins = &nets[victim];
+        let Some(&a) = pins.iter().find(|p| missing.contains(&p.p)) else {
+            continue;
+        };
+        let Some(&b) = pins.iter().filter(|p| p.p != a.p).min_by(|b, c| {
+            crate::smooth::distance(a.p, b.p).total_cmp(&crate::smooth::distance(a.p, c.p))
+        }) else {
+            continue;
+        };
+        crate::shove::throat_residuals(run, pads, victim, [a, b], &mut pushes);
+        if pushes.len() >= 64 {
+            break;
+        }
+    }
+    Value::Array(pushes)
 }

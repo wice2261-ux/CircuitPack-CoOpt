@@ -697,7 +697,7 @@ impl<'a> Job<'a> {
             }
         }
         // Sparse ray coverage can miss the only through-layer landing.
-        if rings[0].len() < 4 && Instant::now() < deadline {
+        if rings[0].is_empty() && self.bundles.is_empty() && Instant::now() < deadline {
             for b in w.ridge_sites(&p.net, p.layers[0], p.p, self.radius, r, true) {
                 if !seen.insert(((b.0 * 1e3).round() as i64, (b.1 * 1e3).round() as i64)) {
                     continue;
@@ -950,7 +950,6 @@ fn solve(
     stats: &mut EscapeStats,
 ) -> Picks {
     stats.joint_escape_clusters += 1;
-    let deadline = deadline.min(Instant::now() + std::time::Duration::from_millis(120));
     // Two pads' radial grids need not coincide. Recheck the partner's
     // landing, stub and island before offering an exact common site.
     for i in 0..jobs.len() {
@@ -1265,11 +1264,17 @@ pub(crate) fn allocate(
                 plane.is_none() && !dense.is_empty() && dense.contains(&key(p)),
             )
         })
+        .take(if plane.is_some() { usize::MAX } else { MAX_JOBS + 1 })
         .map(|mut j| {
             j.realized = realized.as_ref();
             j
         })
         .collect();
+    // Speculative locks must fit one joint solve. Leave larger batches
+    // to ordinary routing instead of locking a timing-dependent prefix.
+    if plane.is_none() && jobs.len() > MAX_JOBS {
+        return stats;
+    }
     if jobs.is_empty() || Instant::now() >= deadline {
         return stats;
     }

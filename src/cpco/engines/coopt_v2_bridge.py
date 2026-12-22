@@ -177,7 +177,7 @@ def board_v1_to_v2(board: BoardIR, placement: PlacementPlan | None = None) -> Bo
     )
 
 
-def contract_v1_to_v2(board_v2: BoardIRv2, contract: ConstraintContract) -> Contractv2:
+def contract_v1_to_v2(board_v2: BoardIRv2, contract: ConstraintContract, *, derived=False) -> Contractv2:
     """Convert a v1 ConstraintContract into a resolved Contractv2 with general overhang detection."""
     from coopt_v2.adapters.resolve import resolve_contract_v2
 
@@ -201,6 +201,13 @@ def contract_v1_to_v2(board_v2: BoardIRv2, contract: ConstraintContract) -> Cont
             comp_ref=lock.comp_ref, lock_type=lock.lock_type, edge=lock.edge,
             zone_bbox=_v2_box(lock.zone_bbox), allow_courtyard_overhang=overhang,
         ))
+
+    if derived:
+        # Preserve inferred-rule provenance and let the resolver infer intermediate
+        # pair stages only for defaults. Explicit contracts retain their intent.
+        resolved, _ = resolve_contract_v2(board_v2)
+        resolved.spatial_locks = spatial_locks
+        return resolved
 
     raw = Contractv2(
         name=contract.name,

@@ -214,6 +214,7 @@ def _run_coopt_v2_pipeline(
     agent_harness_dir: Path | None,
     llm_responder: Any,
     started: float,
+    derived_contract: bool = False,
 ) -> CoOptReport:
     """Execute the full CoOpt-v2 Python/Rust engine + native re-pour + 3-stage Agent loop."""
     from cpco.engines.coopt_v2_bridge import (
@@ -234,7 +235,7 @@ def _run_coopt_v2_pipeline(
     from coopt_v2.adapters.repour import can_native_repour, rebuild_pours_headless
     from coopt_v2.eval._benchmark import clear_unlocked_routing
     from coopt_v2.eval.auditor import audit_board_v2
-    from coopt_v2.orchestrator.coopt_v2 import CounterfactualOrchestratorV2, complete as is_complete
+    from coopt_v2.orchestrator.coopt_v2 import CounterfactualOrchestratorV2, complete as is_complete, large_preview
     from coopt_v2.placer.alignment import apply_tex_box_glue_alignment
     from coopt_v2.placer.cpsat_placer import CPSATPlacementEngineV2, NoLegalPlacement
     from coopt_v2.planner.placement import PlacementScorer, PortChannelPlacerV2
@@ -252,7 +253,9 @@ def _run_coopt_v2_pipeline(
     working_v2 = clear_unlocked_routing(
         source_v2, retention="replace_authorized" if replace_unlocked_routes else "preserve_existing",
     )
-    contract_v2 = contract_v1_to_v2(working_v2, contract_v1)
+    # Derive widths from source copper before unlocked routing is discarded.
+    contract_v2 = contract_v1_to_v2(source_v2 if derived_contract else working_v2, contract_v1,
+                                    derived=derived_contract)
 
     has_pours = any(r.feature_role == "pour_intent" for r in working_v2.geometry_regions)
     native_available = (repour_mode == "native" or (repour_mode == "auto" and run_validate and has_pours)) and (
@@ -291,10 +294,18 @@ def _run_coopt_v2_pipeline(
     # Iteration 0: Baseline snapshot on unmodified source placement
     iter0_start = perf_counter()
     base_plan_v2 = PlacementPlanV2.from_board(working_v2)
+    # On costly native previews with no explicit contract changes, spend the initial
+    # routing share once before moving legal source poses. Explicit contracts still
+    # run placement optimization first so user constraints can relocate components.
+    reuse_baseline = (derived_contract and large_preview(working_v2, pour_mode)
+                      and not source_audit.overlap_pairs
+                      and (agent_summary is None or not agent_summary.upstream_changes))
+    baseline_budget = (min(.75 * time_budget_s, max(.001, time_budget_s - (monotonic() - wall_start)))
+                       if reuse_baseline else min(5., max(1., time_budget_s * .12)))
     base_plan_v1 = IdentityPlacementEngine().place(PlacementRequest(board=board_v1, contract=contract_v1, iteration=0))
     base_route_out = routing_engine.route(RoutingRequestV2(
         board=working_v2, placement=base_plan_v2, contract=contract_v2,
-        iteration=0, time_budget_s=min(5.0, max(1.0, time_budget_s * 0.12)),
+        iteration=0, time_budget_s=baseline_budget,
         pour_realization_mode=pour_mode,
     ))
     base_audit = audit_board_v2(working_v2, base_plan_v2, base_route_out.result, contract_v2,
@@ -409,9 +420,16 @@ def _run_coopt_v2_pipeline(
 
     # Stage 2: Main CoOpt-v2 execution (+ Midstream TwoTierAdvisor when agent_mode != "off")
     iter1_start = perf_counter()
-    steered_seed = apply_feedback_push_seed(working_v2, contract_v2, base_plan_v2, base_fb_v1)
     stage2_budget = max(3.0, time_budget_s - (monotonic() - wall_start))
-    winner = _run_coopt_stage(contract_v2, steered_seed, stage2_budget, advisor)
+    if reuse_baseline:
+        loop = CounterfactualOrchestratorV2(routing_engine, placement_engine, rounds=max_iterations,
+                                          polish=True, pour_realization_mode=pour_mode)
+        winner = loop.run(working_v2, contract_v2, base_plan_v2, initial_routing=base_route_out,
+                          initial_audit=base_audit, source_audit=source_audit, time_budget_s=stage2_budget,
+                          advisor=advisor)
+    else:
+        steered_seed = apply_feedback_push_seed(working_v2, contract_v2, base_plan_v2, base_fb_v1)
+        winner = _run_coopt_stage(contract_v2, steered_seed, stage2_budget, advisor)
     contract_v2 = winner.contract
 
     output_dir = Path(out_dir) if out_dir is not None else None
@@ -541,6 +559,7 @@ def run_coopt_project(
     project = Path(project_path)
     files = resolve_project_files(project)
     board = load_board(project)
+    derived_contract = False
     if contract is None:
         default_path = files["root"] / "cpco_constraints.json"
         if contract_path is not None:
@@ -549,12 +568,14 @@ def run_coopt_project(
             contract = ConstraintContract.model_validate_json(default_path.read_bytes())
         else:
             contract = derive_default_contract(board)
+            derived_contract = True
     contract = contract.model_copy(update={"preserve_schematic_pins": True})
 
     if (placement_engine_spec in _COOPT_V2_PLACERS and routing_engine_spec in _COOPT_V2_ROUTERS
             and len(board.components) > 0):
         return _run_coopt_v2_pipeline(
             project, files, board, contract,
+            derived_contract=derived_contract,
             placement_engine_spec=placement_engine_spec, routing_engine_spec=routing_engine_spec,
             max_iterations=max_iterations, out_dir=Path(out_dir) if out_dir is not None else None,
             write_back=write_back, replace_unlocked_routes=replace_unlocked_routes,

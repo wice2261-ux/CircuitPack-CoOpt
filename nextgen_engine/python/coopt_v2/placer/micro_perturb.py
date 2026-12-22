@@ -4,13 +4,13 @@ from dataclasses import dataclass, field
 from itertools import combinations, pairwise
 from math import hypot
 
-from shapely import get_coordinates
-from shapely.geometry import LineString, Point
+from shapely import STRtree, get_coordinates
+from shapely.geometry import LineString, MultiPoint, Point
 from shapely.geometry.polygon import orient
 from shapely.ops import nearest_points
 
 from .._geometry import courtyard_world, footprint_to_world, pad_center_world
-from ..eval.copper import _with_copper_layers
+from ..eval.copper import _track_points, _with_copper_layers
 from ..planner.channel_graph import _rules
 from ..planner.placement import (
     component_refs, elastic_members, fixed_components, pose_map, resolve_mobility_policies, translate,
@@ -65,6 +65,7 @@ class BottleneckDiagnosis:
     kind: str
     target_comp_ids: tuple[str, ...] = ()
     keepout_intrusions: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    pad_keepout_intrusions: dict[str, tuple[str, ...]] = field(default_factory=dict)
     halfspaces: dict[str, list[Halfspace]] = field(default_factory=dict)
     suggested_step_mm: float = 0.
     radii: dict[str, float] = field(default_factory=dict)
@@ -136,19 +137,110 @@ def _layers(board, comp, pose):
     return layers
 
 
-def _keepouts(board):
+def _keepouts(board, comp, pose, shape):
+    """Return the actual violating feature for each applicable keepout."""
     for region in board.geometry_regions:
+        if region.kind != "keepout":
+            continue
         flags = set(map(str.upper, region.prohibit_types))
-        if region.kind == "keepout" and (not flags or flags.intersection({"COMPONENT", "TRACK"})):
-            yield region, region.polygon
+        polygon = region.polygon
+        if (not flags or "COMPONENT" in flags) and region.applies_to([1 if pose.layer == "TOP" else 2]):
+            if polygon.intersects(shape):
+                yield region, shape
+        if not flags or flags.intersection({"COPPER", "PAD"}):
+            for pad in comp.pads:
+                if region.applies_to(_with_copper_layers(pad, comp, pose, board.active_copper_layers)):
+                    copper = footprint_to_world(pad.local_copper(), pose)
+                    if polygon.intersects(copper):
+                        yield region, copper
 
 
-def diagnose_bottleneck(board, contract, plan, witness, audit, *, rounds=0, benders_cut=False, eligible=None):
+def force_constraints(board, contract, plan, witness, routing):
+    """Estimate pressure across local sections. These are trial directions only."""
+    from ..planner.topology import _port_map
+    from ..protocol.rules import routable_layers
+
+    if witness.kind not in {"channel_overflow", "pad_escape_blocked", "unconnected_endpoint", "copper_clearance"}:
+        return {}
+    poses = pose_map(board, plan)
+    victims = set(witness.object_refs) & set(routing.feedback.unrouted_nets)
+    if not victims:
+        victims = set(witness.object_refs)
+    ports = _port_map(board, poses, victims | set(routing.feedback.unrouted_nets), ())
+    corridors = {net: MultiPoint([p.xy for p in group]).convex_hull
+                 for net, group in ports.items() if len(group) >= 2}
+    fixed = fixed_components(board, contract)
+    rows = {}
+
+    def add(key, dx, dy, deficit, nets):
+        norm = hypot(dx, dy)
+        if key in fixed or norm <= _EPS or deficit <= _EPS:
+            return
+        # Leave a fraction of a pitch for snapping onto the routing lattice.
+        margin = min(sum(_rules(board, contract, n)) for n in nets) / 5
+        constraints, affected = rows.setdefault(key, ([], set()))
+        constraints.append((dx / norm, dy / norm, deficit + margin))
+        affected.update(nets)
+
+    for push in routing.feedback.force_pushes:
+        if victims.intersection(push.nets) and (not witness.layer_ids or push.layer_id in witness.layer_ids):
+            add(push.comp_id, push.dx_mm, push.dy_mm, push.deficit_mm, push.nets)
+
+    for victim, hull in corridors.items():
+        if victim not in victims:
+            continue
+        width, clearance = _rules(board, contract, victim)
+        # Use the terminal hull so endpoint-only evidence also reaches interior blockers.
+        corridor = hull.buffer(width / 2 + clearance)
+        for layer in routable_layers(board, contract, victim):
+            if witness.layer_ids and layer not in witness.layer_ids:
+                continue
+            walls = [(c.id, footprint_to_world(p.local_copper(), poses[c.id]))
+                     for c in board.components for p in c.pads if p.net != victim
+                     and layer in _with_copper_layers(p, c, poses[c.id], board.active_copper_layers)]
+            walls.extend((None, r.polygon) for r in board.geometry_regions
+                         if r.kind == "keepout" and r.applies_to([layer])
+                         and (not r.prohibit_types or "TRACK" in set(map(str.upper, r.prohibit_types))))
+            index = STRtree([shape for _, shape in walls])
+            tracks = [(t, LineString(_track_points(t))) for t in routing.result.tracks
+                      if t.layer_id == layer and t.net != victim]
+            paths = STRtree([path for _, path in tracks])
+            reach = width + 2 * clearance + sum(
+                {t.net: t.width_mm + clearance for t, path in tracks if corridor.intersects(path)}.values())
+            for key, wall in walls:
+                if key is None or key in fixed or not corridor.intersects(wall):
+                    continue
+                for i in index.query(wall, predicate="dwithin", distance=max(reach, 3 * (width + clearance))):
+                    other, opposite = walls[i]
+                    if other == key:
+                        continue
+                    a, b = nearest_points(wall, opposite)
+                    gap = a.distance(b)
+                    if gap <= _EPS:
+                        continue
+                    section = LineString([a, b])
+                    if any(walls[j][0] not in (key, other) for j in index.query(section, predicate="intersects")):
+                        continue
+                    lanes = {tracks[j][0].net: tracks[j][0].width_mm
+                             for j in paths.query(section, predicate="intersects")}
+                    for net, path in corridors.items():
+                        if (net != victim and layer in routable_layers(board, contract, net)
+                                and (path.crosses(section) or path.intersects(wall) or path.intersects(opposite))):
+                            lanes.setdefault(net, _rules(board, contract, net)[0])
+                    if not lanes and not section.intersects(corridor):
+                        continue
+                    spacing = max([clearance] + [_rules(board, contract, n)[1] for n in lanes])
+                    demand = width + sum(lanes.values()) + (len(lanes) + 2) * spacing
+                    add(key, a.x - b.x, a.y - b.y, demand - gap, {victim, *lanes})
+    return rows
+
+
+def diagnose_bottleneck(board, contract, plan, witness, audit, *, rounds=0, benders_cut=False, eligible=None, forces=None):
     """Collect displacement inequalities for each independently movable blocker."""
     refs = component_refs(board)
     blockers = {refs[k] for k in witness.blocking_comp_ids if k in refs}
     objects = set(witness.object_refs)
-    if (rounds >= 2 or benders_cut or witness.evidence_level == "CAPACITY_CUT_PROOF"
+    if not forces and (rounds >= 2 or benders_cut or witness.evidence_level == "CAPACITY_CUT_PROOF"
             or witness.kind == "diff_pair_polarity_cross"
             or any(p.polarity_crossings and objects.intersection((p.pair_name, p.positive_net, p.negative_net))
                    for p in audit.diff_pair_reports)):
@@ -201,26 +293,46 @@ def diagnose_bottleneck(board, contract, plan, witness, audit, *, rounds=0, bend
                     obstacle, gap = copper, 2 * clearance + width
                     break
 
-    keepouts = list(_keepouts(board))
     proximity = _proximity(contract, components, poses)
     diagnosis = BottleneckDiagnosis(2, "elastic_micro_perturb", nets=nets, unlocks=frozenset(elastic))
+    if forces:
+        diagnosis.kind = "force_push_2d"
     structural = set()
     for k in sorted(components.keys() - fixed):
+        if forces and k not in forces:
+            continue
         shape, comp, pose = shapes[k], components[k], poses[k]
         policy = policies.get(k)
         limit = policy.max_drift_mm if policy else None
         radius = limits.get(k, 2.) if limit is None else limit
         implicated = k in blockers or k in objects or comp.designator in objects
-        if not radius or (not implicated and shape.distance(obstacle) > radius + gap):
+        if not radius or (not forces and not implicated and shape.distance(obstacle) > radius + gap):
             continue
         layers = _layers(board, comp, pose)
         rows = []
         intrusions = []
-        for region, polygon in keepouts:
-            if region.applies_to(layers) and polygon.intersects(shape):
-                rows.append(_exit(shape, polygon, max(clearance, 1e-6)))
+        pad_intrusions = []
+        if forces:
+            rows.extend(forces[k][0])
+            diagnosis.nets = diagnosis.nets.union(forces[k][1])
+        for region, feature in _keepouts(board, comp, pose, shape):
+            rows.append(_exit(feature, region.polygon, max(clearance, 1e-6)))
+            if feature is shape:
                 intrusions.append(region.region_id)
-        if (witness.kind in {"pad_escape_blocked", "channel_overflow", "unconnected_endpoint",
+            else:
+                pad_intrusions.append(region.region_id)
+        # For an explicitly obstructed routing corridor, also try clearing
+        # the corner shared by a track exclusion and the named blocker.
+        # This optional trial never restricts mechanical placement legality.
+        if not forces and witness.kind == "channel_overflow" and k in blockers:
+            for region in board.geometry_regions:
+                if (region.kind == "keepout" and region.applies_to(witness.layer_ids or layers)
+                        and "TRACK" in set(map(str.upper, region.prohibit_types))
+                        and region.region_id not in intrusions and region.polygon.intersects(obstacle)
+                        and region.polygon.intersects(shape)):
+                    rows.append(_exit(shape, region.polygon, clearance))
+                    intrusions.append(region.region_id)
+        if (not forces and witness.kind in {"pad_escape_blocked", "channel_overflow", "unconnected_endpoint",
                              "copper_clearance", "diff_pair_sweep_blocked"}
                 and (not witness.layer_ids or layers.intersection(witness.layer_ids))
                 and not any(p.net in nets for p in comp.pads)
@@ -247,6 +359,8 @@ def diagnose_bottleneck(board, contract, plan, witness, audit, *, rounds=0, bend
             disks.append((comp.x_mm - pose.x_mm, comp.y_mm - pose.y_mm, limit))
         if intrusions:
             diagnosis.keepout_intrusions[k] = tuple(intrusions)
+        if pad_intrusions:
+            diagnosis.pad_keepout_intrusions[k] = tuple(pad_intrusions)
         diagnosis.halfspaces[k] = rows
         diagnosis.radii[k] = radius
         diagnosis.proximity[k] = disks
@@ -296,7 +410,7 @@ def micro_perturb_trials(scorer, plan, diagnosis, *, unlocks=(), source_audit=No
         comp = components[k]
         pose = pose_map(scorer.board, moved)[k]
         shape = courtyard_world(comp, pose)
-        layers = _layers(scorer.board, comp, pose)
-        if any(r.applies_to(layers) and shape.intersects(polygon) for r, polygon in _keepouts(scorer.board)):
+        if any(_keepouts(scorer.board, comp, pose, shape)):
             continue
-        yield Trial("micro_perturb_2d", moved, {p.net for p in comp.pads if p.net} | diagnosis.nets, allowed)
+        action = "force_push_2d" if diagnosis.kind == "force_push_2d" else "micro_perturb_2d"
+        yield Trial(action, moved, {p.net for p in comp.pads if p.net} | diagnosis.nets, allowed)

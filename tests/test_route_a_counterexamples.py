@@ -2,8 +2,6 @@
 
 from math import hypot
 
-import pytest
-
 from coopt_v2 import protocol as _tp
 from coopt_v2.adapters.resolve import resolve_contract_v2
 from coopt_v2.eval import audit_board_v2
@@ -140,10 +138,6 @@ def test_negotiation_ablation_and_final_clearance():
         ablate_negotiation=True, ablate_shadow_price=True, ablate_ul_proof=True))
     assert strict.result.metrics["overlap_pairs_peak"] == strict.result.metrics["u_paths"] == 0
     assert strict.feedback.search_metrics["congestion_history_updates"] == 0
-
-
-class _IncompleteRoute(AssertionError):
-    """Expected connectivity gap after all fixture and safety checks pass."""
 
 
 def _target_repair(board):
@@ -300,34 +294,141 @@ def test_t10_three_way_cyclic_swap_deadlock():
     assert audit.connected_endpoints == audit.total_endpoints >= 6
 
 
-@pytest.mark.xfail(strict=False, raises=_IncompleteRoute, reason="Target A3: push blocker to recover .25 mm capacity")
-def test_t11_force_driven_component_push():
+def _t11_board():
     blocker = _target_pad("E", "E", 6, 5.7, 2, 2.8, movable=True)
     board = _target_board(_target_rows(3, 5) + [_target_wall(.25, 3.7, "D"), blocker])
     board.geometry_regions.append(_tp.GeometryRegion(
         region_id="seal", kind="keepout", prohibit_types=["TRACK", "VIA"],
         outer_ring_mm=[(5, 7), (7, 7), (7, 8), (5, 8)]))
+    return board
+
+
+def _run_push(board, disabled):
+    from coopt_v2.orchestrator.coopt_v2 import CounterfactualOrchestratorV2
+
+    result = CounterfactualOrchestratorV2(
+        resolve_routing_engine("rust"), ablation={"ablate_force_push": disabled}).run(board, Contractv2())
+    assert result.audit.lexicographic_key()[0] == 0
+    return result
+
+
+def test_t11_force_driven_component_push():
+    board = _t11_board()
     # .60 mm available, .85 required. Verify the legal shifted placement independently.
     shifted = board.model_copy(deep=True)
     shifted.components[-1].y_mm += .32
     _, witness = _target_route(shifted)
     assert witness.connected_endpoints == witness.total_endpoints >= 4
-    audit = _target_repair(board)
-    assert audit.total_endpoints >= 4
-    if audit.connected_endpoints < audit.total_endpoints:
-        raise _IncompleteRoute(audit.unconnected_endpoints)
+    initial = resolve_routing_engine("rust").route(RoutingRequestV2(
+        board=board, contract=Contractv2(), placement=PlacementPlanV2.from_board(board), time_budget_s=2))
+    assert any(p.comp_id == board.components[-1].id and abs(p.dy_mm - .25) < 1e-6 and set(p.nets) == {"A", "B"}
+               for p in initial.feedback.force_pushes)
+    result = _run_push(board, False)
+    assert result.audit.connected_endpoints == result.audit.total_endpoints >= 4
+    assert any(t["accepted"] and t["action"] == "force_push_2d" for t in result.trials)
 
 
-def test_t12_cage_placement_density_field():
+def test_t11_force_push_ablation():
+    result = _run_push(_t11_board(), True)
+    assert result.audit.connected_endpoints < result.audit.total_endpoints
+    assert not result.routing.feedback.force_pushes
+    assert all(t["action"] != "force_push_2d" for t in result.trials)
+
+
+def _caged_board():
     parts = [_target_pad("L", "A", 4, 4), _target_pad("R", "A", 11, 4)]
     for i, (x, y) in enumerate(( (x, y) for x in range(3, 6) for y in range(3, 6)
                                 if (x, y) != (4, 4) )):
         name = f"P{i}"
         parts.append(_target_pad(name, name, x, y, .65, .65, movable=True))
-    board = _target_board(parts)
+    return _target_board(parts)
+
+
+def test_t12_cage_placement_density_field():
+    board = _caged_board()
     opened = board.model_copy(deep=True)
     opened.components[-2].y_mm += 2
     _, witness = _target_route(opened)
     assert witness.connected_endpoints == witness.total_endpoints >= 2
     audit = _target_repair(board)
     assert audit.connected_endpoints == audit.total_endpoints >= 2
+
+
+def test_t12_density_cuts_ablation():
+    from coopt_v2.placer.cpsat_placer import CPSATPlacementEngineV2
+
+    board = _caged_board()
+    original = PlacementPlanV2.from_board(board)
+    contract = Contractv2()
+    router = resolve_routing_engine("rust")
+    for disabled in (True, False):
+        # No router feedback or other repair steps to confound attribution.
+        proposal = CPSATPlacementEngineV2().place(_tp.PlacementRequestV2(
+            board=board, contract=contract, previous_placement=original,
+            ablation={"ablate_density_cuts": disabled}, time_budget_s=2))
+        result = router.route(RoutingRequestV2(board=board, contract=contract,
+                                              placement=proposal, time_budget_s=2)).result
+        report = audit_board_v2(board, proposal, result, contract)
+        assert report.lexicographic_key()[0] == 0
+        assert report.total_endpoints >= 2
+        if disabled:
+            assert report.connected_endpoints < report.total_endpoints
+        else:
+            assert report.certain_connected_endpoints == report.total_endpoints
+
+
+def test_t10_swap_chains_ablation():
+    # Two intact U detours each seal a single-layer crossing. Neither
+    # individual displacement unlocks the victim, and both barriers lie
+    # beyond the reach of an endpoint-local rip-up.
+    parts = [_land("left", 1, 4, "V"), _land("right", 17, 4, "V")]
+    prior = _tp.RoutingResultV2()
+    for net, x in (("A", 7), ("B", 10)):
+        parts.extend([_land(net + "L", x, 7.2, net), _land(net + "R", x + 1, 7.2, net)])
+        path = [(x, 7.2), (x, .7), (x + 1, .7), (x + 1, 7.2)]
+        for i, ((a, b), (c, d)) in enumerate(zip(path, path[1:])):
+            prior.tracks.append(_tp.TrackV2(
+                id=f"{net}{i}", net=net, layer_id=1, width_mm=.2,
+                start_x_mm=a, start_y_mm=b, end_x_mm=c, end_y_mm=d))
+    board = _panel(parts, [_wall("floor", 0, 0, 18, .4, (1,)),
+                           _wall("ceiling", 0, 7.6, 18, 8, (1,))],
+                   width=18, active_copper_layers=[1])
+    for disabled in (True, False):
+        out, audit = _solve(
+            board, budget=3, previous_routing=prior,
+            local_window=_tp.BBox2D.from_bounds((0, 0, 18, 8)),
+            ablation=dict(ablate_swap_chains=disabled, ablate_negotiation=True,
+                          ablate_continuous_shove=True))
+        if disabled:
+            assert out.feedback.swap_chain_commits == 0
+            assert audit.connected_endpoints < audit.total_endpoints
+        else:
+            assert out.feedback.swap_chain_commits >= 1
+            assert audit.certain_connected_endpoints == audit.total_endpoints == 6
+
+
+def test_local_exact_coupled_solve_and_ablation():
+    from coopt_v2.orchestrator.coopt_v2 import CounterfactualOrchestratorV2
+
+    # Two gates in series. Either remaining pad closes the entire opening.
+    board = _target_board(_target_rows(3.65, 4.35) + [
+        _target_pad(name, name, x, 4.4, 3., 3., movable=True)
+        for x, name in ((4, "left"), (8, "right"))])
+    board.geometry_regions.extend([_wall("floor", 2, 0, 10, 3.3),
+                                   _wall("roof", 2, 4.7, 10, 8)])
+    for gate in board.components[-2:]:
+        single = board.model_copy(deep=True)
+        next(c for c in single.components if c.id == gate.id).y_mm = 6.15
+        _, audit = _target_route(single)
+        assert audit.connected_endpoints < audit.total_endpoints
+
+    for disabled in (True, False):
+        result = CounterfactualOrchestratorV2(
+            resolve_routing_engine("rust"), rounds=1,
+            ablation={"ablate_local_exact": disabled}).run(board, Contractv2())
+        assert result.audit.lexicographic_key()[0] == 0
+        complete = result.audit.certain_connected_endpoints == result.audit.total_endpoints >= 4
+        assert complete == (not disabled), result.trials
+        assert result.local_exact_commits == int(not disabled)
+        assert any(t["action"] == "local_exact_coupled" and t["accepted"]
+                   for t in result.trials) == (not disabled)

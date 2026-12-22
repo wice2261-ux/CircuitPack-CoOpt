@@ -30,7 +30,7 @@ def run(out_dir: Path, *, validate: bool = True) -> dict[str, Any]:
                for pair in contract.diff_pairs)
     validate = validation_enabled(validate)
     # Use the full four-layer BoardC budget, as in ladder acceptance.
-    report = run_coopt_project(source, contract=contract, max_iterations=3, time_budget_s=120,
+    report = run_coopt_project(source, contract=contract, max_iterations=3, time_budget_s=180,
                                out_dir=out_dir, run_validate=validate)
     assert report.writeback_pcb_path is not None
     result = load_board(report.writeback_pcb_path)

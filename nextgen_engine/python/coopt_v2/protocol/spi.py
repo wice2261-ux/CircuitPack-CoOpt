@@ -100,6 +100,7 @@ class PlacementPlanV2(ProtocolModel):
 
 
 class PlacementRequestV2(ProtocolModel):
+    ablation: dict[str, bool] = Field(default_factory=dict)
     board: BoardIRv2
     contract: Contractv2
     mode: Literal["optimize", "fresh"] = "optimize"

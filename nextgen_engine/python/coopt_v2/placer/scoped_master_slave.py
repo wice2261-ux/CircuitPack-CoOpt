@@ -96,9 +96,10 @@ def proven_cuts(board, plan, witnesses, existing):
 
 
 def solve_scoped_master_slave(request, router, best, witness, *, time_budget_s, max_blocks=4,
-                              max_iterations=3, sync_isomorphic: bool = False, trial_log=None, stop=None):
+                              max_iterations=3, sync_isomorphic: bool = False, trial_log=None, stop=None,
+                              pour_realization_mode="disabled"):
     """Return the incumbent unchanged on exhaustion. Only proof cuts escape this call."""
-    from ..orchestrator.coopt_v2 import accepts_trial, colliding_routing_nets, route_and_audit
+    from ..orchestrator.coopt_v2 import accepts_trial, colliding_routing_nets, repair_cap, route_and_audit
 
     deadline = min(monotonic() + time_budget_s, stop if stop is not None else float("inf"))
     board, contract = request.board, request.contract
@@ -169,8 +170,9 @@ def solve_scoped_master_slave(request, router, best, witness, *, time_budget_s, 
             with dispatch_deadline(deadline):
                 routing, audit = route_and_audit(
                     router, board, contract, plan, request.target_nets, request.target_endpoints,
-                    affected_nets=subset, previous=best.routing.result, window=window,
-                    iteration=request.iteration, time_budget_s=min(2., remaining * .8),
+                    ablation=request.ablation, affected_nets=subset, previous=best.routing.result, window=window,
+                    iteration=request.iteration, pour_realization_mode=pour_realization_mode,
+                    time_budget_s=min(repair_cap(board, pour_realization_mode), remaining * .8),
                     unlocks=request.rigid_edge_unlocks, stop=deadline,
                 )
         except TimeoutError:
