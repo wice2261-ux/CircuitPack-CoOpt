@@ -611,6 +611,12 @@ pub fn route(request: Request) -> Result<Value, &'static str> {
     };
     let preserve_all = req["contract"]["run_policy"]["routing_retention"] == "preserve_existing";
     let total_budget = deadline.duration_since(started);
+    let short_budget = total_budget <= Duration::from_secs(10);
+    let strict_reserve = if short_budget {
+        total_budget.mul_f64(0.30)
+    } else {
+        total_budget.mul_f64(0.15).min(Duration::from_secs(15))
+    };
     // Even a short run needs a chance to remove blocking copper after
     // exhausting bounded searches against the unchanged world.
     let repair_reserve = if !preserve_all && total_budget >= Duration::from_secs(1) {
@@ -783,7 +789,7 @@ pub fn route(request: Request) -> Result<Value, &'static str> {
         let present = (0.35 * 6.0_f64.powi(passes.min(8) as i32 - 1)).min(512.);
         let strict = ablation.ablate_negotiation
             || run.world.congestion.is_none()
-            || remaining < total_budget.mul_f64(0.30)
+            || remaining < strict_reserve
             || present >= 512.;
         if !strict {
             run.world.present_factor = Some(present);
@@ -904,7 +910,7 @@ pub fn route(request: Request) -> Result<Value, &'static str> {
             // Large budgets rely on deterministic node tiers so trajectories stay
             // stable across budget levels; tight trial budgets still reserve a fair
             // share so one slow net cannot starve pending nets in the same pass.
-            if total_budget <= Duration::from_secs(10) {
+            if short_budget {
                 let now = Instant::now();
                 let available = pass_deadline.saturating_duration_since(now);
                 let share = available / (count - index) as u32;
@@ -956,9 +962,14 @@ pub fn route(request: Request) -> Result<Value, &'static str> {
                 let Some(p) = nets[n].iter().find(|p| missing.contains(&p.p)) else {
                     continue;
                 };
-                let u_cap = (total_budget / 20)
-                    .clamp(Duration::from_millis(25), Duration::from_millis(500));
-                let until = pass_deadline.min(Instant::now() + u_cap);
+                // For longer runs let wire_fast's node limit bound the probe.
+                let until = if short_budget {
+                    let u_cap = (total_budget / 20)
+                        .clamp(Duration::from_millis(25), Duration::from_millis(500));
+                    pass_deadline.min(Instant::now() + u_cap)
+                } else {
+                    pass_deadline
+                };
                 let contacts = |pad: &Pad| {
                     let mut points = terminal(pad, &relaxed, r);
                     if let Some(width) = r.neck_width.filter(|_| points.is_empty()) {

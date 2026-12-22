@@ -633,12 +633,17 @@ class CounterfactualOrchestratorV2:
                         if token in tabu:
                             continue
                         tabu.add(token)
+                        # The last allowed trial has no later candidates to starve.
+                        # Keep the slice's audit reserve even on slow hosts.
+                        route_budget = remaining * .8
+                        if trial_budget is None or len(best.trials) + 1 < trial_budget:
+                            route_budget = min(cap, route_budget)
                         routing, audit = route_and_audit(
                             self.router, board, contract, trial.placement, target_nets, target_endpoints,
                             ablation=self.ablation, pour_realization_mode=self.pour_realization_mode,
                             affected_nets=sorted(subset), previous=parent.result, window=window,
                             branch=trial.action == "reroute_branch", iteration=iteration,
-                            time_budget_s=min(cap, remaining * .8), unlocks=trial.unlocks,
+                            time_budget_s=route_budget, unlocks=trial.unlocks,
                         )
                         candidate = Solution(trial.placement, routing, audit, trial.unlocks)
                         accept, reason, deltas = accepts_trial(best.audit, audit, source_audit)

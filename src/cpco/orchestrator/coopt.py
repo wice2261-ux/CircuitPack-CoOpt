@@ -235,7 +235,9 @@ def _run_coopt_v2_pipeline(
     from coopt_v2.adapters.repour import can_native_repour, rebuild_pours_headless
     from coopt_v2.eval._benchmark import clear_unlocked_routing
     from coopt_v2.eval.auditor import audit_board_v2
-    from coopt_v2.orchestrator.coopt_v2 import CounterfactualOrchestratorV2, complete as is_complete, large_preview
+    from coopt_v2.orchestrator.coopt_v2 import (
+        CoOptResult, CounterfactualOrchestratorV2, _unsafe, complete as is_complete, large_preview,
+    )
     from coopt_v2.placer.alignment import apply_tex_box_glue_alignment
     from coopt_v2.placer.cpsat_placer import CPSATPlacementEngineV2, NoLegalPlacement
     from coopt_v2.planner.placement import PlacementScorer, PortChannelPlacerV2
@@ -269,6 +271,7 @@ def _run_coopt_v2_pipeline(
     pour_mode = "conservative_preview" if use_native_repour else "disabled"
 
     # Stage 1: Upstream Agent semantic constraint compilation
+    derived_base_contract_v2 = contract_v2 if derived_contract else None
     agent_summary: AgentClosedLoopSummary | None = None
     shared_client = None
     advisor = None
@@ -294,17 +297,20 @@ def _run_coopt_v2_pipeline(
     # Iteration 0: Baseline snapshot on unmodified source placement
     iter0_start = perf_counter()
     base_plan_v2 = PlacementPlanV2.from_board(working_v2)
-    # On costly native previews with no explicit contract changes, spend the initial
-    # routing share once before moving legal source poses. Explicit contracts still
-    # run placement optimization first so user constraints can relocate components.
-    reuse_baseline = (derived_contract and large_preview(working_v2, pour_mode)
-                      and not source_audit.overlap_pairs
-                      and (agent_summary is None or not agent_summary.upstream_changes))
+    # Soft layout hints can guide trials without displacing a legal incumbent.
+    # Unknown changes and newly rigid groups require placement optimization.
+    soft_only = agent_summary is None or all(
+        change.startswith("zone_hint:") or (change.startswith("module_group:") and change.endswith("->elastic"))
+        for change in agent_summary.upstream_changes
+    )
+    compare_baseline = derived_contract and not source_audit.overlap_pairs
+    reuse_baseline = compare_baseline and soft_only and large_preview(working_v2, pour_mode)
     baseline_budget = (min(.75 * time_budget_s, max(.001, time_budget_s - (monotonic() - wall_start)))
                        if reuse_baseline else min(5., max(1., time_budget_s * .12)))
     base_plan_v1 = IdentityPlacementEngine().place(PlacementRequest(board=board_v1, contract=contract_v1, iteration=0))
     base_route_out = routing_engine.route(RoutingRequestV2(
-        board=working_v2, placement=base_plan_v2, contract=contract_v2,
+        board=working_v2, placement=base_plan_v2,
+        contract=derived_base_contract_v2 if reuse_baseline else contract_v2,
         iteration=0, time_budget_s=baseline_budget,
         pour_realization_mode=pour_mode,
     ))
@@ -430,6 +436,16 @@ def _run_coopt_v2_pipeline(
     else:
         steered_seed = apply_feedback_push_seed(working_v2, contract_v2, base_plan_v2, base_fb_v1)
         winner = _run_coopt_stage(contract_v2, steered_seed, stage2_budget, advisor)
+        if compare_baseline:
+            # Score both under Stage 1 rules even if a trial negotiated a waiver.
+            candidate_audit = winner.audit
+            if winner.contract != contract_v2:
+                candidate_audit = audit_board_v2(working_v2, winner.placement, winner.routing.result,
+                                                 contract_v2, pour_realization_mode=pour_mode)
+            if (base_audit.lexicographic_key() < candidate_audit.lexicographic_key()
+                    and not _unsafe(base_audit, base_audit.compare_defects(source_audit))):
+                winner = CoOptResult(base_plan_v2, base_route_out, base_audit, contract=contract_v2,
+                                     source_audit=source_audit)
     contract_v2 = winner.contract
 
     output_dir = Path(out_dir) if out_dir is not None else None

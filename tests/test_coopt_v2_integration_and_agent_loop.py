@@ -1,6 +1,8 @@
 import json
 from pathlib import Path
 
+import pytest
+
 from coopt_v2.adapters import load_board_v2
 from coopt_v2.eval.auditor import AuditReportV2, audit_board_v2
 from coopt_v2.protocol import (
@@ -282,7 +284,8 @@ def test_real_board_cli_rule(tmp_path, capsys):
     assert report["report_html_path"] is None and not (tmp_path / "report.html").exists()
 
 
-def test_run_coopt_project_propagates_and_summarizes_midstream_advisor(monkeypatch):
+@pytest.mark.parametrize("soft_hints", [False, True], ids=["unchanged", "soft-hints"])
+def test_run_coopt_project_propagates_and_summarizes_midstream_advisor(monkeypatch, soft_hints):
     from coopt_v2.orchestrator import coopt_v2
     from coopt_v2.protocol import BBox2D, ConflictWitness
 
@@ -295,12 +298,22 @@ def test_run_coopt_project_propagates_and_summarizes_midstream_advisor(monkeypat
             patch = {"case": payload["case"], "try_first": payload["choices"][0]["id"]}
         elif "available_revisions" in payload:
             patch = {"verdict": "approve"}
+        elif soft_hints:
+            group = next(g for g in payload["module_groups"] if g["mode"] == "rigid")
+            patch = {
+                "module_groups": [{"pack_id": group["pack_id"], "mode": "elastic"}],
+                "zone_hints": [{"hint_id": "test-edge", "targets": [group["pack_id"]], "preferred_zone": "WEST"}],
+            }
         prompt = 61 if "choices" in payload else 37
         return {"choices": [{"message": {"content": json.dumps(patch)}}],
                 "usage": {"prompt_tokens": prompt, "completion_tokens": 13, "total_tokens": prompt + 13}}
 
     def run(self, board, contract, placement, *, initial_routing, initial_audit, advisor, **kwargs):
         assert advisor is not None
+        assert initial_routing is not None and initial_audit is not None
+        assert placement == PlacementPlanV2.from_board(board)
+        if soft_hints:
+            assert any(h.hint_id == "test-edge" for h in contract.zone_hints)
         witness = ConflictWitness(
             witness_id="terminal:R1.1", kind="unconnected_endpoint", object_refs=["R1.1"],
             evidence_level="OBSERVED_GEOM_VIOLATION", region_bbox=BBox2D.from_bounds((0, 0, 1, 1)),
@@ -316,12 +329,36 @@ def test_run_coopt_project_propagates_and_summarizes_midstream_advisor(monkeypat
     report = run_coopt_project(project, agent_mode="api", repour_mode="off", time_budget_s=1,
                                llm_responder=responder, emit_report_html=False)
     summary = report.agent_loop
+    if soft_hints:
+        group_change, zone_change = summary["upstream_changes"]
+        assert group_change.startswith("module_group:") and group_change.endswith("->elastic")
+        assert zone_change == "zone_hint:test-edge(WEST)"
+    else:
+        assert not summary["upstream_changes"]
     mid, = [stage for stage in summary["stages"] if stage["stage"].startswith("midstream_")]
     assert mid["stage"] == "midstream_l1_rank" and mid["calls"] == 1
     assert mid["estimated"] is summary["estimated"] is False
     assert (mid["prompt_tokens"], mid["completion_tokens"], mid["total_tokens"]) == (61, 13, 74)
     assert summary["total_api_calls"] == len(calls) == 3
     assert summary["total_tokens"] == 50 + 74 + 50
+
+
+def test_small_preview_keeps_better_derived_baseline(monkeypatch):
+    from coopt_v2.orchestrator import coopt_v2
+    from coopt_v2.protocol import RoutingOutputV2
+
+    def worse_trial(self, board, contract, placement, **kwargs):
+        assert "initial_routing" not in kwargs
+        routing = RoutingOutputV2(result=RoutingResultV2())
+        audit = audit_board_v2(board, placement, routing.result, contract)
+        audit.pin_net_invariant = False
+        return coopt_v2.CoOptResult(placement, routing, audit, contract=contract)
+
+    project = _PROJECT.parents[1] / "BoardB_MCU_Base/BoardB_MCU_Base.eprj3"
+    monkeypatch.setattr(coopt_v2.CounterfactualOrchestratorV2, "run", worse_trial)
+    report = run_coopt_project(project, repour_mode="off", time_budget_s=2, emit_report_html=False)
+    assert report.pin_net_invariant and report.tier0_violations == 0
+    assert report.best_metrics.total_track_length_mm == report.baseline_metrics.total_track_length_mm
 
 
 def test_midstream_api_conflict_invocation():

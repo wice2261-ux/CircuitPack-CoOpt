@@ -679,7 +679,7 @@ fn repair_conflict_set(
                 run.metrics.multinet_repair_attempts += 1;
             }
             let mut tx = base.begin();
-            let end = deadline.min(Instant::now() + Duration::from_millis(600));
+            let end = deadline.min(Instant::now() + Duration::from_secs(5));
             let result = repair(
                 run,
                 &mut tx,
@@ -871,7 +871,7 @@ pub(crate) fn repair_blocked_endpoints(
                     }
                 }
                 run.metrics.leaf_ripup_attempts += 1;
-                let end = deadline.min(Instant::now() + Duration::from_millis(600));
+                let end = deadline.min(Instant::now() + Duration::from_secs(5));
                 if attempt(
                     run,
                     &mut base,

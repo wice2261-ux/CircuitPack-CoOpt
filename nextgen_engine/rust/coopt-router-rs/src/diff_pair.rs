@@ -1388,7 +1388,7 @@ impl Pair<'_> {
             rule,
             layers: &self.layers,
             pitch: 0.1,
-            deadline: deadline.min(Instant::now() + Duration::from_millis(500)),
+            deadline: deadline.min(Instant::now() + Duration::from_secs(2)),
             prices: &[],
             hint: None,
             via_limit: if planar { 0 } else { *remaining },
@@ -1411,7 +1411,7 @@ impl Pair<'_> {
             );
             let reverse = Search {
                 via_limit: *remaining,
-                deadline: deadline.min(Instant::now() + Duration::from_millis(500)),
+                deadline: deadline.min(Instant::now() + Duration::from_secs(2)),
                 pitch: self.step,
                 ..search
             };

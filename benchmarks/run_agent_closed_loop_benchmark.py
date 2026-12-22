@@ -26,7 +26,7 @@ ROOT = Path(__file__).resolve().parents[1]
 BOARDS = (
     ("BoardA_USB_Power", 45.0),
     ("BoardB_MCU_Base", 45.0),
-    ("BoardC_IMU_4L", 90.0),
+    ("BoardC_IMU_4L", 180.0),
 )
 
 
