@@ -22,6 +22,7 @@ class LayerDef(BaseModel):
     name: str
     layer_type: str = "SIGNAL"
     is_copper: bool = True
+    is_active: bool = True
 
 
 class PadInstance(BaseModel):
@@ -110,6 +111,8 @@ class SchematicSummary(BaseModel):
 
 class BoardIR(BaseModel):
     project_name: str
+    default_track_width_mm: float = Field(default=0.2, gt=0)
+    default_clearance_mm: float = Field(default=0.15, ge=0)
     project_path: str = ""
     board_outline_bbox: BBox2D | None = None
     copper_layer_count: int = 2

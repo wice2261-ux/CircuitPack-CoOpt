@@ -1,0 +1,20 @@
+{
+  "board": {
+    "components": [
+      {"id":"A0","designator":"A0","locked":true,"x_mm":0.4,"y_mm":3.4,"courtyard_polygon_mm":[[-0.25,-0.25],[0.25,-0.25],[0.25,0.25],[-0.25,0.25]],"pads":[{"pad_id":"A0","pad_number":"A0","net":"A","width_mm":0.4,"height_mm":0.4,"layer_id":1}]},
+      {"id":"A1","designator":"A1","locked":true,"x_mm":10.1,"y_mm":3.4,"courtyard_polygon_mm":[[-0.25,-0.25],[0.25,-0.25],[0.25,0.25],[-0.25,0.25]],"pads":[{"pad_id":"A1","pad_number":"A1","net":"A","width_mm":0.4,"height_mm":0.4,"layer_id":1}]},
+      {"id":"B0","designator":"B0","locked":true,"x_mm":0.4,"y_mm":4.1,"courtyard_polygon_mm":[[-0.25,-0.25],[0.25,-0.25],[0.25,0.25],[-0.25,0.25]],"pads":[{"pad_id":"B0","pad_number":"B0","net":"B","width_mm":0.4,"height_mm":0.4,"layer_id":1}]},
+      {"id":"B1","designator":"B1","locked":true,"x_mm":10.1,"y_mm":4.1,"courtyard_polygon_mm":[[-0.25,-0.25],[0.25,-0.25],[0.25,0.25],[-0.25,0.25]],"pads":[{"pad_id":"B1","pad_number":"B1","net":"B","width_mm":0.4,"height_mm":0.4,"layer_id":1}]}
+    ],
+    "geometry_regions": [
+      {"region_id":"edge","kind":"board_outline","layer_ids":[],"prohibit_types":[],"outer_ring_mm":[[0,0],[10.5,0],[10.5,7.5],[0,7.5]]},
+      {"region_id":"left","kind":"keepout","layer_ids":[1],"prohibit_types":["TRACK","VIA"],"outer_ring_mm":[[3,2.6],[4.5,2.6],[4.5,3.52],[3,3.52]]},
+      {"region_id":"floor","kind":"keepout","layer_ids":[1],"prohibit_types":["TRACK","VIA"],"outer_ring_mm":[[3,3.98],[4.5,3.98],[4.5,7.5],[3,7.5]]},
+      {"region_id":"roof","kind":"keepout","layer_ids":[1],"prohibit_types":["TRACK","VIA"],"outer_ring_mm":[[6,0],[7.5,0],[7.5,3.52],[6,3.52]]},
+      {"region_id":"right","kind":"keepout","layer_ids":[1],"prohibit_types":["TRACK","VIA"],"outer_ring_mm":[[6,3.98],[7.5,3.98],[7.5,4.9],[6,4.9]]}
+    ],
+    "active_copper_layers": [1]
+  },
+  "contract": {"run_policy":{"routing_retention":"preserve_existing"}},
+  "placement": {}
+}

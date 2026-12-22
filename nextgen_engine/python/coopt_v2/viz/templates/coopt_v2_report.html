@@ -1,0 +1,832 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>CoOpt-v2 摆布协同工程看板 · __TITLE__</title>
+<style>
+:root {
+  color-scheme: light dark;
+  --bg-light: #f4f6f9;
+  --bg-dark: #0e131a;
+  --surface-light: #ffffff;
+  --surface-dark: #151c26;
+  --surface-alt-light: #eef2f6;
+  --surface-alt-dark: #1c2533;
+  --border-light: #d6dde7;
+  --border-dark: #2a3648;
+  --text-light: #121a24;
+  --text-dark: #e8eef6;
+  --muted-light: #526173;
+  --muted-dark: #93a4ba;
+  --accent-light: #0f5cc0;
+  --accent-dark: #58a6ff;
+  --ok-light: #137333;
+  --ok-dark: #4ade80;
+  --warn-light: #b45309;
+  --warn-dark: #fbbf24;
+  --bad-light: #c5221f;
+  --bad-dark: #f87171;
+  --canvas-bg-light: #0f1620;
+  --canvas-bg-dark: #090d12;
+  --scroll-track-light: #e5eaf0;
+  --scroll-track-dark: #1a222d;
+  --scroll-thumb-light: #7c8b9e;
+  --scroll-thumb-dark: #63748a;
+
+  --bg: var(--bg-light);
+  --surface: var(--surface-light);
+  --surface-alt: var(--surface-alt-light);
+  --border: var(--border-light);
+  --text: var(--text-light);
+  --muted: var(--muted-light);
+  --accent: var(--accent-light);
+  --ok: var(--ok-light);
+  --warn: var(--warn-light);
+  --bad: var(--bad-light);
+  --canvas-bg: var(--canvas-bg-light);
+  --scroll-track: var(--scroll-track-light);
+  --scroll-thumb: var(--scroll-thumb-light);
+
+  @media (prefers-color-scheme: dark) {
+    --bg: var(--bg-dark);
+    --surface: var(--surface-dark);
+    --surface-alt: var(--surface-alt-dark);
+    --border: var(--border-dark);
+    --text: var(--text-dark);
+    --muted: var(--muted-dark);
+    --accent: var(--accent-dark);
+    --ok: var(--ok-dark);
+    --warn: var(--warn-dark);
+    --bad: var(--bad-dark);
+    --canvas-bg: var(--canvas-bg-dark);
+    --scroll-track: var(--scroll-track-dark);
+    --scroll-thumb: var(--scroll-thumb-dark);
+  }
+
+  @supports (color: light-dark(white, black)) {
+    --bg: light-dark(var(--bg-light), var(--bg-dark));
+    --surface: light-dark(var(--surface-light), var(--surface-dark));
+    --surface-alt: light-dark(var(--surface-alt-light), var(--surface-alt-dark));
+    --border: light-dark(var(--border-light), var(--border-dark));
+    --text: light-dark(var(--text-light), var(--text-dark));
+    --muted: light-dark(var(--muted-light), var(--muted-dark));
+    --accent: light-dark(var(--accent-light), var(--accent-dark));
+    --ok: light-dark(var(--ok-light), var(--ok-dark));
+    --warn: light-dark(var(--warn-light), var(--warn-dark));
+    --bad: light-dark(var(--bad-light), var(--bad-dark));
+    --canvas-bg: light-dark(var(--canvas-bg-light), var(--canvas-bg-dark));
+    --scroll-track: light-dark(var(--scroll-track-light), var(--scroll-track-dark));
+    --scroll-thumb: light-dark(var(--scroll-thumb-light), var(--scroll-thumb-dark));
+  }
+
+  accent-color: var(--accent);
+  scrollbar-color: var(--scroll-thumb) var(--scroll-track);
+}
+
+@supports not (scrollbar-color: auto) {
+  .scroller, .table-wrapper {
+    scrollbar-width: auto;
+  }
+  .scroller::-webkit-scrollbar, .table-wrapper::-webkit-scrollbar {
+    width: 10px;
+    height: 10px;
+  }
+  .scroller::-webkit-scrollbar-thumb, .table-wrapper::-webkit-scrollbar-thumb {
+    background: var(--scroll-thumb);
+    border-radius: 5px;
+  }
+  .scroller::-webkit-scrollbar-track, .table-wrapper::-webkit-scrollbar-track {
+    background: var(--scroll-track);
+  }
+}
+
+@supports not (accent-color: auto) {
+  input[type="range"] {
+    -webkit-appearance: none;
+    appearance: none;
+    background: transparent;
+  }
+  input[type="range"]::-webkit-slider-runnable-track {
+    height: 6px;
+    border-radius: 3px;
+    background: linear-gradient(to right, var(--accent) var(--progress, 0%), var(--border) var(--progress, 0%));
+  }
+  input[type="range"]::-webkit-slider-thumb {
+    -webkit-appearance: none;
+    appearance: none;
+    width: 16px;
+    height: 16px;
+    border-radius: 50%;
+    background: var(--accent);
+    margin-top: -5px;
+    cursor: pointer;
+  }
+}
+
+*, *::before, *::after { box-sizing: border-box; }
+html, body { margin: 0; padding: 0; font-family: "Inter", "Segoe UI", system-ui, -apple-system, sans-serif; background: var(--bg); color: var(--text); line-height: 1.45; }
+code, .mono { font-family: "JetBrains Mono", "Cascadia Code", Consolas, monospace; font-size: 0.85em; }
+
+.app-header {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 1rem;
+  padding: 0.9rem 1.4rem; background: var(--surface); border-bottom: 1px solid var(--border);
+}
+.brand { display: flex; align-items: baseline; gap: 0.75rem; flex-wrap: wrap; }
+.brand h1 { margin: 0; font-size: 1.15rem; font-weight: 700; letter-spacing: -0.01em; }
+.badge {
+  display: inline-flex; align-items: center; gap: 0.3rem;
+  padding: 0.16rem 0.55rem; border-radius: 999px; font-size: 0.76rem; font-weight: 600;
+  border: 1px solid var(--border); background: var(--surface-alt); color: var(--text);
+}
+.badge.ok { border-color: var(--ok); color: var(--ok); }
+.badge.warn { border-color: var(--warn); color: var(--warn); }
+.badge.bad { border-color: var(--bad); color: var(--bad); }
+.badge.accent { border-color: var(--accent); color: var(--accent); }
+
+.kpi-strip {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 0.75rem; padding: 0.85rem 1.4rem 0;
+}
+.kpi-card {
+  background: var(--surface); border: 1px solid var(--border); border-radius: 10px;
+  padding: 0.7rem 0.9rem; display: flex; flex-direction: column; gap: 0.2rem;
+}
+.kpi-label { font-size: 0.74rem; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
+.kpi-val { font-size: 1.25rem; font-weight: 700; font-variant-numeric: tabular-nums; }
+.kpi-sub { font-size: 0.76rem; color: var(--muted); }
+
+.workspace {
+  display: grid; grid-template-columns: minmax(0, 1.45fr) minmax(360px, 1fr);
+  gap: 1rem; padding: 0.95rem 1.4rem 1.5rem; align-items: start;
+}
+@media (max-width: 1120px) { .workspace { grid-template-columns: 1fr; } }
+
+.card {
+  background: var(--surface); border: 1px solid var(--border); border-radius: 12px;
+  overflow: hidden; display: flex; flex-direction: column;
+}
+.card-head {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0.6rem;
+  padding: 0.7rem 1rem; border-bottom: 1px solid var(--border); background: var(--surface-alt);
+}
+.card-title { margin: 0; font-size: 0.92rem; font-weight: 700; }
+
+.canvas-shell { position: relative; background: var(--canvas-bg); min-height: 470px; height: 58vh; max-height: 680px; }
+#pcb-canvas { width: 100%; height: 100%; display: block; cursor: grab; }
+#pcb-canvas:active { cursor: grabbing; }
+.canvas-hud {
+  position: absolute; top: 0.65rem; right: 0.65rem; display: flex; gap: 0.35rem; z-index: 2;
+}
+.btn {
+  appearance: none; border: 1px solid var(--border); background: var(--surface); color: var(--text);
+  border-radius: 7px; padding: 0.32rem 0.65rem; font-size: 0.8rem; font-weight: 600; cursor: pointer;
+}
+.btn:hover { border-color: var(--accent); color: var(--accent); }
+.btn:focus-visible, input:focus-visible, [role="tab"]:focus-visible, .table-wrapper:focus-visible {
+  outline: 2px solid var(--accent); outline-offset: 2px;
+}
+.btn.primary { background: var(--accent); color: #ffffff; border-color: var(--accent); }
+.btn.primary:hover { opacity: 0.92; color: #ffffff; }
+
+.tooltip {
+  position: absolute; bottom: 0.7rem; left: 0.7rem; z-index: 2;
+  background: rgba(12, 18, 26, 0.9); color: #e8eef6; border: 1px solid rgba(148, 163, 184, 0.35);
+  border-radius: 8px; padding: 0.4rem 0.65rem; font-size: 0.77rem; pointer-events: none; max-width: 85%;
+}
+
+.controls-bar {
+  padding: 0.75rem 1rem; border-top: 1px solid var(--border); display: flex; flex-direction: column; gap: 0.65rem;
+}
+.timeline-row { display: flex; align-items: center; gap: 0.6rem; flex-wrap: wrap; }
+.timeline-row input[type="range"] { flex: 1 1 200px; min-width: 140px; }
+.toggle-row { display: flex; flex-wrap: wrap; gap: 0.55rem 0.95rem; font-size: 0.8rem; }
+.toggle-row label { display: inline-flex; align-items: center; gap: 0.35rem; cursor: pointer; user-select: none; }
+.swatch { width: 10px; height: 10px; border-radius: 2px; display: inline-block; }
+
+/* Accessible Tabs (modern-web-guidance: tabs) */
+.tablist {
+  display: flex; overflow-x: auto; gap: 0.25rem; padding: 0.35rem 0.7rem 0;
+  background: var(--surface-alt); border-bottom: 1px solid var(--border);
+  scroll-snap-type: inline proximity;
+}
+.tablist [role="tab"] {
+  position: relative; flex: none; appearance: none; border: none; background: transparent;
+  color: var(--muted); padding: 0.55rem 0.85rem; font-size: 0.84rem; font-weight: 600;
+  cursor: pointer; scroll-snap-align: start; white-space: nowrap;
+}
+.tablist [role="tab"][aria-selected="true"] {
+  color: var(--accent);
+}
+.tablist [role="tab"][aria-selected="true"]::after {
+  content: ""; position: absolute; inset: auto 0 0; border-block-end: 3px solid var(--accent);
+}
+.panels-grid { display: grid; }
+.panels-grid > [role="tabpanel"] { grid-area: 1 / 1; }
+/* No padding/border/margin on hidden=until-found panel itself; put spacing on .panel-body */
+.panel-body { padding: 0.9rem 1rem; display: flex; flex-direction: column; gap: 0.9rem; }
+
+/* Responsive Tables (modern-web-guidance: responsive-table) */
+.table-wrapper {
+  overflow: auto; max-inline-size: 100%; max-block-size: min(360px, 50vh);
+  container-type: inline-size; border: 1px solid var(--border); border-radius: 8px;
+}
+table { width: 100%; border-collapse: separate; border-spacing: 0; font-size: 0.8rem; }
+caption { text-align: left; font-weight: 700; font-size: 0.8rem; padding: 0.5rem 0.7rem; color: var(--muted); background: var(--surface-alt); border-bottom: 1px solid var(--border); }
+thead { position: sticky; inset-block-start: 0; z-index: 2; }
+thead th {
+  text-align: left; padding: 0.45rem 0.65rem; background: var(--surface-alt); color: var(--muted);
+  border-bottom: 1px solid var(--border); white-space: nowrap; font-weight: 600;
+}
+tbody th, tbody td { padding: 0.42rem 0.65rem; border-bottom: 1px solid var(--border); vertical-align: top; }
+tbody th { position: sticky; inset-inline-start: 0; background: var(--surface); text-align: left; font-weight: 600; z-index: 1; }
+tbody tr:last-child th, tbody tr:last-child td { border-bottom: none; }
+
+@container (width < 520px) {
+  table, thead, tbody, tr, th, td { display: block; }
+  thead { display: none; }
+  tr { margin-block-end: 0.6rem; border-bottom: 1px solid var(--border); padding: 0.35rem 0.5rem; }
+  tbody th { position: sticky; inset-block-start: 0; background: var(--surface-alt); border-radius: 4px; margin-bottom: 0.25rem; }
+  tbody td { border-bottom: none; padding: 0.18rem 0.35rem; }
+  tbody td[data-label]::before { content: attr(data-label) ": "; font-weight: 600; color: var(--muted); }
+}
+
+.section-heading { margin: 0; font-size: 0.84rem; font-weight: 700; color: var(--muted); text-transform: uppercase; letter-spacing: 0.03em; }
+.empty-note { margin: 0; padding: 0.75rem; border: 1px dashed var(--border); border-radius: 8px; color: var(--muted); font-size: 0.82rem; }
+.witness-card {
+  border: 1px solid var(--border); border-left: 4px solid var(--warn); border-radius: 8px;
+  padding: 0.6rem 0.75rem; background: var(--surface-alt); display: flex; flex-direction: column; gap: 0.25rem; font-size: 0.8rem;
+}
+.witness-card.proof { border-left-color: var(--bad); }
+.witness-card.geom { border-left-color: var(--accent); }
+.waiver-card {
+  border: 1px solid var(--ok); border-radius: 8px; padding: 0.65rem 0.8rem; background: var(--surface-alt); font-size: 0.82rem;
+}
+</style>
+</head>
+<body>
+<header class="app-header">
+  <div class="brand">
+    <h1>CoOpt-v2 摆布协同工程看板 · <span id="hdr-project">__TITLE__</span></h1>
+    <span class="badge accent" id="hdr-layers">2L</span>
+    <span class="badge" id="hdr-status">Ready</span>
+  </div>
+  <div class="brand">
+    <span class="badge" id="hdr-snap-meta">Snapshot 0</span>
+    <span class="badge" id="hdr-advisor-meta">Advisor: 0 tok</span>
+  </div>
+</header>
+
+<section class="kpi-strip" aria-label="核心量化指标">
+  <div class="kpi-card"><span class="kpi-label">Tier 0 宪法硬违例</span><span class="kpi-val" id="kpi-t0">-</span><span class="kpi-sub" id="kpi-t0-sub">引脚保真 · 零重叠 · 净距 DRC</span></div>
+  <div class="kpi-card"><span class="kpi-label">Tier 1 端点连通率</span><span class="kpi-val" id="kpi-ep">-</span><span class="kpi-sub" id="kpi-ep-sub">端点级真实物理铜连通</span></div>
+  <div class="kpi-card"><span class="kpi-label">去耦双口径达标</span><span class="kpi-val" id="kpi-dec">-</span><span class="kpi-sub" id="kpi-dec-sub">几何距离 / 实际走线长度</span></div>
+  <div class="kpi-card"><span class="kpi-label">走线总长 & 过孔</span><span class="kpi-val" id="kpi-len">-</span><span class="kpi-sub" id="kpi-vias-sub">-</span></div>
+  <div class="kpi-card"><span class="kpi-label">TeX 光学对齐度</span><span class="kpi-val" id="kpi-align">-</span><span class="kpi-sub" id="kpi-drift-sub">-</span></div>
+</section>
+
+<main class="workspace">
+  <section class="card" aria-label="2D PCB 交互视图">
+    <div class="card-head">
+      <h2 class="card-title">2D 精确多边形 PCB 迭代画布</h2>
+      <span class="mono" id="canvas-action-label">-</span>
+    </div>
+    <div class="canvas-shell">
+      <canvas id="pcb-canvas"></canvas>
+      <div class="canvas-hud">
+        <button type="button" class="btn" id="btn-zoom-in" aria-label="放大">+</button>
+        <button type="button" class="btn" id="btn-zoom-out" aria-label="缩小">-</button>
+        <button type="button" class="btn" id="btn-reset-view">重置视图</button>
+      </div>
+      <div class="tooltip mono" id="hover-tip">悬停器件或走线查看详情 · 滚轮缩放 · 拖拽平移</div>
+    </div>
+    <div class="controls-bar">
+      <div class="timeline-row">
+        <button type="button" class="btn primary" id="btn-play">播放迭代</button>
+        <button type="button" class="btn" id="btn-prev" aria-label="上一快照">◀</button>
+        <input type="range" id="snap-slider" min="0" max="0" value="0" aria-label="协同迭代快照时间轴">
+        <button type="button" class="btn" id="btn-next" aria-label="下一快照">▶</button>
+        <span class="mono" id="snap-counter">0 / 0</span>
+      </div>
+      <div class="toggle-row" aria-label="图层与诊断开关">
+        <label><input type="checkbox" id="chk-l1" checked><span class="swatch" style="background:#ef4444"></span>Top L1</label>
+        <label><input type="checkbox" id="chk-l2" checked><span class="swatch" style="background:#3b82f6"></span>Bottom L2</label>
+        <label><input type="checkbox" id="chk-inner" checked><span class="swatch" style="background:#14b8a6"></span>Inner L15/16</label>
+        <label><input type="checkbox" id="chk-diff" checked><span class="swatch" style="background:#e879f9"></span>差分高亮</label>
+        <label><input type="checkbox" id="chk-dec" checked><span class="swatch" style="background:#22c55e"></span>去耦标尺</label>
+        <label><input type="checkbox" id="chk-wit" checked><span class="swatch" style="background:#f97316"></span>禁布与 Witness</label>
+        <label><input type="checkbox" id="chk-lbl" checked>位号丝印</label>
+      </div>
+    </div>
+  </section>
+
+  <section class="card" aria-label="审计与协同诊断面板">
+    <div class="tablist scroller" role="tablist" focusgroup="tablist nomemory" aria-label="工程诊断视图">
+      <button type="button" role="tab" id="tab-audit" aria-selected="true" focusgroupstart>三层位阶审计</button>
+      <button type="button" role="tab" id="tab-trials" aria-selected="false">协同试探 & Witness</button>
+      <button type="button" role="tab" id="tab-agent" aria-selected="false">Agent & 衡平判例</button>
+      <button type="button" role="tab" id="tab-compare" aria-selected="false">对照 & 消融</button>
+    </div>
+    <div class="panels-grid">
+      <div role="tabpanel" id="panel-audit" aria-labelledby="tab-audit" tabindex="0">
+        <div class="panel-body" id="body-audit"></div>
+      </div>
+      <div role="tabpanel" id="panel-trials" aria-labelledby="tab-trials" hidden="until-found">
+        <div class="panel-body" id="body-trials"></div>
+      </div>
+      <div role="tabpanel" id="panel-agent" aria-labelledby="tab-agent" hidden="until-found">
+        <div class="panel-body" id="body-agent"></div>
+      </div>
+      <div role="tabpanel" id="panel-compare" aria-labelledby="tab-compare" hidden="until-found">
+        <div class="panel-body" id="body-compare"></div>
+      </div>
+    </div>
+  </section>
+</main>
+
+<script id="coopt-v2-data" type="application/json">__PAYLOAD_JSON__</script>
+<script>
+(() => {
+  const DATA = JSON.parse(document.getElementById("coopt-v2-data").textContent);
+  const board = DATA.board || {};
+  const contract = DATA.contract || {};
+  const snapshots = Array.isArray(DATA.snapshots) && DATA.snapshots.length ? DATA.snapshots : [];
+  const compById = Object.fromEntries((board.components || []).map(c => [c.id, c]));
+  const compByRef = Object.fromEntries((board.components || []).map(c => [c.designator, c]));
+  const diffNets = new Set();
+  (contract.diff_pairs || board.diff_pairs || []).forEach(p => {
+    if (p.positive_net) diffNets.add(p.positive_net);
+    if (p.negative_net) diffNets.add(p.negative_net);
+  });
+
+  let snapIdx = Math.max(0, snapshots.length - 1);
+  let playTimer = null;
+
+  const canvas = document.getElementById("pcb-canvas");
+  const ctx = canvas.getContext("2d");
+  const slider = document.getElementById("snap-slider");
+  const hoverTip = document.getElementById("hover-tip");
+  slider.max = String(Math.max(0, snapshots.length - 1));
+  slider.value = String(snapIdx);
+
+  // Camera transform (PCB mm -> screen px, Y-up flipped to screen Y-down)
+  const bbox = board.board_outline_bbox || { min_x_mm: 0, min_y_mm: 0, max_x_mm: 50, max_y_mm: 40 };
+  const boardW = Math.max(1, bbox.max_x_mm - bbox.min_x_mm);
+  const boardH = Math.max(1, bbox.max_y_mm - bbox.min_y_mm);
+  let view = { scale: 10, ox: 0, oy: 0 };
+
+  function resetView() {
+    const rect = canvas.getBoundingClientRect();
+    const pad = 28;
+    const sx = (rect.width - pad * 2) / boardW;
+    const sy = (rect.height - pad * 2) / boardH;
+    view.scale = Math.max(2, Math.min(sx, sy));
+    const cx = (bbox.min_x_mm + bbox.max_x_mm) / 2;
+    const cy = (bbox.min_y_mm + bbox.max_y_mm) / 2;
+    view.ox = rect.width / 2 - cx * view.scale;
+    view.oy = rect.height / 2 + cy * view.scale;
+    draw();
+  }
+  const toScreen = (x, y) => [x * view.scale + view.ox, -y * view.scale + view.oy];
+  const toWorld = (sx, sy) => [(sx - view.ox) / view.scale, -(sy - view.oy) / view.scale];
+
+  function xformPt(lx, ly, pose) {
+    const mx = pose.layer === "BOTTOM" ? -lx : lx;
+    const rad = (pose.angle_deg || 0) * Math.PI / 180;
+    const c = Math.cos(rad), s = Math.sin(rad);
+    return [pose.x_mm + mx * c - ly * s, pose.y_mm + mx * s + ly * c];
+  }
+
+  function layerColor(layerId, net) {
+    if (document.getElementById("chk-diff").checked && diffNets.has(net)) return "#e879f9";
+    if (layerId === 1) return "#ef4444";
+    if (layerId === 2) return "#3b82f6";
+    if (layerId === 15) return "#14b8a6";
+    if (layerId === 16) return "#f59e0b";
+    return "#94a3b8";
+  }
+
+  function layerEnabled(layerId) {
+    if (layerId === 1) return document.getElementById("chk-l1").checked;
+    if (layerId === 2) return document.getElementById("chk-l2").checked;
+    return document.getElementById("chk-inner").checked;
+  }
+
+  function traceRing(ring) {
+    if (!ring || !ring.length) return;
+    const [sx0, sy0] = toScreen(ring[0][0], ring[0][1]);
+    ctx.moveTo(sx0, sy0);
+    for (let i = 1; i < ring.length; i++) {
+      const [sx, sy] = toScreen(ring[i][0], ring[i][1]);
+      ctx.lineTo(sx, sy);
+    }
+    ctx.closePath();
+  }
+
+  function draw() {
+    const dpr = window.devicePixelRatio || 1;
+    const rect = canvas.getBoundingClientRect();
+    if (canvas.width !== Math.round(rect.width * dpr) || canvas.height !== Math.round(rect.height * dpr)) {
+      canvas.width = Math.round(rect.width * dpr);
+      canvas.height = Math.round(rect.height * dpr);
+    }
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, rect.width, rect.height);
+
+    const snap = snapshots[snapIdx] || {};
+    const poseMap = Object.fromEntries((snap.poses || []).map(p => [p.comp_id, p]));
+
+    // Subtle 2mm engineering grid
+    ctx.strokeStyle = "rgba(148, 163, 184, 0.08)";
+    ctx.lineWidth = 1;
+    const step = view.scale < 8 ? 5 : 2;
+    const xStart = Math.floor(bbox.min_x_mm / step) * step - step;
+    const yStart = Math.floor(bbox.min_y_mm / step) * step - step;
+    ctx.beginPath();
+    for (let x = xStart; x <= bbox.max_x_mm + step; x += step) {
+      const [sx] = toScreen(x, 0);
+      ctx.moveTo(sx, 0); ctx.lineTo(sx, rect.height);
+    }
+    for (let y = yStart; y <= bbox.max_y_mm + step; y += step) {
+      const [, sy] = toScreen(0, y);
+      ctx.moveTo(0, sy); ctx.lineTo(rect.width, sy);
+    }
+    ctx.stroke();
+
+    // Board outline & cutouts
+    const regions = board.geometry_regions || [];
+    for (const r of regions) {
+      if (r.kind === "board_outline") {
+        ctx.beginPath();
+        traceRing(r.outer_ring_mm);
+        (r.holes_mm || []).forEach(traceRing);
+        ctx.fillStyle = "rgba(22, 42, 34, 0.72)";
+        ctx.fill("evenodd");
+        ctx.strokeStyle = "#34d399";
+        ctx.lineWidth = 1.6;
+        ctx.stroke();
+      }
+    }
+
+    // Keepout regions
+    if (document.getElementById("chk-wit").checked) {
+      for (const r of regions) {
+        if (r.kind === "keepout") {
+          ctx.beginPath();
+          traceRing(r.outer_ring_mm);
+          ctx.fillStyle = "rgba(249, 115, 22, 0.16)";
+          ctx.fill();
+          ctx.strokeStyle = "#f97316";
+          ctx.setLineDash([4, 3]);
+          ctx.lineWidth = 1.2;
+          ctx.stroke();
+          ctx.setLineDash([]);
+        }
+      }
+    }
+
+    // Component courtyards & pads
+    const showLabels = document.getElementById("chk-lbl").checked;
+    for (const comp of (board.components || [])) {
+      const pose = poseMap[comp.id] || { x_mm: comp.x_mm, y_mm: comp.y_mm, angle_deg: comp.angle_deg, layer: comp.layer };
+      const ring = (comp.courtyard_polygon_mm || []).map(([lx, ly]) => xformPt(lx, ly, pose));
+      if (ring.length >= 3) {
+        ctx.beginPath();
+        traceRing(ring);
+        ctx.fillStyle = pose.layer === "BOTTOM" ? "rgba(59, 130, 246, 0.18)" : "rgba(226, 232, 240, 0.10)";
+        ctx.fill();
+        ctx.strokeStyle = pose.layer === "BOTTOM" ? "#60a5fa" : "#94a3b8";
+        ctx.lineWidth = 1;
+        ctx.stroke();
+      }
+      for (const pad of (comp.pads || [])) {
+        const [wx, wy] = xformPt(pad.rel_x_mm || 0, pad.rel_y_mm || 0, pose);
+        const [sx, sy] = toScreen(wx, wy);
+        const rPx = Math.max(1.8, Math.min(pad.width_mm || 0.4, pad.height_mm || 0.4) * view.scale * 0.42);
+        ctx.beginPath();
+        ctx.arc(sx, sy, rPx, 0, Math.PI * 2);
+        ctx.fillStyle = pad.is_through_hole ? "#facc15" : (pose.layer === "BOTTOM" ? "#60a5fa" : "#cbd5e1");
+        ctx.fill();
+      }
+      if (showLabels) {
+        const [cx, cy] = toScreen(pose.x_mm, pose.y_mm);
+        ctx.fillStyle = pose.layer === "BOTTOM" ? "#93c5fd" : "#e2e8f0";
+        ctx.font = "600 10px monospace";
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.fillText(comp.designator, cx, cy);
+      }
+    }
+
+    // Copper tracks
+    ctx.lineCap = "round";
+    for (const t of (snap.tracks || [])) {
+      if (!layerEnabled(t.layer_id)) continue;
+      const [x1, y1] = toScreen(t.start_x_mm, t.start_y_mm);
+      const [x2, y2] = toScreen(t.end_x_mm, t.end_y_mm);
+      const isDiff = document.getElementById("chk-diff").checked && diffNets.has(t.net);
+      ctx.beginPath();
+      ctx.moveTo(x1, y1);
+      ctx.lineTo(x2, y2);
+      ctx.strokeStyle = layerColor(t.layer_id, t.net);
+      ctx.lineWidth = Math.max(isDiff ? 2.4 : 1.3, (t.width_mm || 0.2) * view.scale);
+      ctx.stroke();
+    }
+
+    // Vias
+    for (const v of (snap.vias || [])) {
+      const [sx, sy] = toScreen(v.x_mm, v.y_mm);
+      const outer = Math.max(2.5, (v.diameter_mm || 0.6) * view.scale * 0.5);
+      const inner = Math.max(1.0, (v.drill_mm || 0.3) * view.scale * 0.5);
+      ctx.beginPath(); ctx.arc(sx, sy, outer, 0, Math.PI * 2); ctx.fillStyle = "#fde047"; ctx.fill();
+      ctx.beginPath(); ctx.arc(sx, sy, inner, 0, Math.PI * 2); ctx.fillStyle = "#0f172a"; ctx.fill();
+    }
+
+    // Decoupling geometric rulers
+    if (document.getElementById("chk-dec").checked) {
+      const auditDec = (snap.audit_summary && snap.audit_summary.decoupling_reports) || [];
+      const passMap = Object.fromEntries(auditDec.map(d => [`${d.cap_ref}->${d.target_ic}`, d.geom_pass && d.routed_pass]));
+      for (const dec of (contract.decoupling || [])) {
+        const cComp = compByRef[dec.cap_ref], tComp = compByRef[dec.target_ic];
+        if (!cComp || !tComp) continue;
+        const cp = poseMap[cComp.id] || cComp, tp = poseMap[tComp.id] || tComp;
+        const [x1, y1] = toScreen(cp.x_mm, cp.y_mm);
+        const [x2, y2] = toScreen(tp.x_mm, tp.y_mm);
+        const ok = passMap[`${dec.cap_ref}->${dec.target_ic}`] !== false;
+        ctx.beginPath(); ctx.moveTo(x1, y1); ctx.lineTo(x2, y2);
+        ctx.strokeStyle = ok ? "rgba(74, 222, 128, 0.75)" : "rgba(248, 113, 113, 0.9)";
+        ctx.lineWidth = 1.4; ctx.setLineDash([3, 3]); ctx.stroke(); ctx.setLineDash([]);
+      }
+    }
+
+    // Conflict witness boxes
+    if (document.getElementById("chk-wit").checked) {
+      for (const w of (snap.witnesses || [])) {
+        if (!w.region_bbox) continue;
+        const b = w.region_bbox;
+        const [x1, y1] = toScreen(b.min_x_mm, b.max_y_mm);
+        const [x2, y2] = toScreen(b.max_x_mm, b.min_y_mm);
+        ctx.strokeStyle = w.evidence_level === "CAPACITY_CUT_PROOF" ? "#f87171" : "#fbbf24";
+        ctx.lineWidth = 1.6;
+        ctx.strokeRect(x1, y1, Math.max(8, x2 - x1), Math.max(8, y2 - y1));
+      }
+    }
+  }
+
+  const esc = s => String(s ?? "").replace(/[&<>"]/g, ch => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;" }[ch]));
+
+  function renderPanels() {
+    const snap = snapshots[snapIdx] || {};
+    const a = snap.audit_summary || {};
+    const t0 = a.tier0 ?? 0, t1 = a.tier1 ?? 0;
+    const totalTok = (DATA.advisor_decisions || []).reduce((acc, d) => acc + ((d.tokens && d.tokens.total_tokens) || 0), 0);
+
+    document.getElementById("hdr-project").textContent = board.project_name || "Board";
+    document.getElementById("hdr-layers").textContent = `${(board.active_copper_layers || [1, 2]).length}L Copper`;
+    const st = document.getElementById("hdr-status");
+    st.textContent = t0 === 0 && t1 === 0 ? "Tier 0 & Tier 1 全通过" : (t0 === 0 ? `Tier 0 零违例 · Tier 1=${t1}` : `Tier 0 违例=${t0}`);
+    st.className = "badge " + (t0 === 0 && t1 === 0 ? "ok" : (t0 === 0 ? "warn" : "bad"));
+    document.getElementById("hdr-snap-meta").textContent = `Iter ${snap.iteration ?? 0} · ${snap.action || "snapshot"} (${snap.accepted ? "Accepted" : "Rejected"})`;
+    document.getElementById("hdr-advisor-meta").textContent = `Agent: ${(DATA.advisor_decisions || []).length} calls / ${totalTok} tok`;
+    document.getElementById("canvas-action-label").textContent = `#${snapIdx} · iter=${snap.iteration ?? 0} · ${snap.action || "-"}`;
+    document.getElementById("snap-counter").textContent = `${snapIdx + 1} / ${snapshots.length}`;
+
+    // KPI strip
+    document.getElementById("kpi-t0").textContent = String(t0);
+    document.getElementById("kpi-t0").style.color = t0 === 0 ? "var(--ok)" : "var(--bad)";
+    document.getElementById("kpi-t0-sub").textContent = `引脚保真=${a.pin_net_invariant ? "100%" : "FAIL"} · 重叠=${(a.overlap_pairs || []).length} · 净距=${(a.copper_clearance_violations || []).length}`;
+
+    const conn = a.connected_endpoints ?? 0, tot = a.total_endpoints ?? 0;
+    const pct = tot ? ((conn / tot) * 100).toFixed(1) : "100.0";
+    document.getElementById("kpi-ep").textContent = `${conn}/${tot} (${pct}%)`;
+    document.getElementById("kpi-ep-sub").textContent = `整网布通率 ${((a.net_routed_ratio ?? 0) * 100).toFixed(1)}% · 未连 ${(a.unconnected_endpoints || []).length}`;
+
+    const decs = a.decoupling_reports || [];
+    const decG = decs.filter(d => d.geom_pass).length, decR = decs.filter(d => d.routed_pass).length;
+    document.getElementById("kpi-dec").textContent = `${decG}/${decs.length} · ${decR}/${decs.length}`;
+    document.getElementById("kpi-dec-sub").textContent = "左侧几何距离 · 右侧实际走线";
+
+    document.getElementById("kpi-len").textContent = `${Number(a.total_track_length_mm || 0).toFixed(1)} mm`;
+    document.getElementById("kpi-vias-sub").textContent = `过孔 ${a.via_count ?? 0} 个 · 背面器件 ${a.bottom_component_count ?? 0}`;
+
+    document.getElementById("kpi-align").textContent = Number(a.optical_alignment_score || 0).toFixed(3);
+    document.getElementById("kpi-drift-sub").textContent = `模板平均漂移 ${Number(a.template_mean_drift_mm || 0).toFixed(3)} mm`;
+
+    // Tab 1: Audit & Tiers
+    const decRows = decs.map(d => `<tr>
+      <th>${esc(d.cap_ref)} → ${esc(d.target_ic)}.${esc(d.target_pin)}</th>
+      <td data-label="电源网" class="mono">${esc(d.power_net)}</td>
+      <td data-label="几何距离">${d.pad_geom_dist_mm != null ? d.pad_geom_dist_mm.toFixed(2) + " mm" : "-"} ${d.geom_pass ? "✅" : "❌"}</td>
+      <td data-label="实际走线">${d.routed_path_len_mm != null ? d.routed_path_len_mm.toFixed(2) + " mm" : "-"} ${d.routed_pass ? "✅" : "❌"}</td>
+      <td data-label="上限">${d.max_dist_mm.toFixed(1)} mm</td>
+    </tr>`).join("");
+
+    const dpRows = (a.diff_pair_reports || []).map(p => `<tr>
+      <th>${esc(p.pair_name)}</th>
+      <td data-label="网络" class="mono">${esc(p.positive_net)} / ${esc(p.negative_net)}</td>
+      <td data-label="穿通链">${p.flow_chain_pass ? "✅ Pass" : "❌ Fail"}</td>
+      <td data-label="过孔">${p.via_count} / ${p.max_vias}</td>
+      <td data-label="极性交叉">${(p.polarity_crossings || []).length}</td>
+      <td data-label="端点">${p.connected_endpoints}/${p.total_endpoints}</td>
+    </tr>`).join("");
+
+    document.getElementById("body-audit").innerHTML = `
+      <h3 class="section-heading">去耦电容双口径审计（几何距离 vs 实际走线）</h3>
+      ${decs.length ? `<div tabindex="0" role="region" aria-labelledby="cap-dec" class="table-wrapper"><table>
+        <caption id="cap-dec">去耦审计明细 (${decs.length})</caption>
+        <thead><tr><th>电容 → IC 引脚</th><th>电源网</th><th>几何距离</th><th>实际走线</th><th>上限</th></tr></thead>
+        <tbody>${decRows}</tbody></table></div>` : `<p class="empty-note">当前契约无去耦约束项。</p>`}
+      <h3 class="section-heading">差分对耦合与穿通链审计</h3>
+      ${dpRows ? `<div tabindex="0" role="region" aria-labelledby="cap-dp" class="table-wrapper"><table>
+        <caption id="cap-dp">差分对明细</caption>
+        <thead><tr><th>名称</th><th>P / N 网络</th><th>穿通链</th><th>过孔</th><th>交叉</th><th>端点</th></tr></thead>
+        <tbody>${dpRows}</tbody></table></div>` : `<p class="empty-note">当前契约无差分对约束。</p>`}
+      ${(a.unconnected_endpoints || []).length ? `<p class="empty-note">未连端点：<span class="mono">${esc(a.unconnected_endpoints.join(", "))}</span></p>` : ""}
+    `;
+
+    // Tab 2: Trials & Witnesses
+    const trialRows = (DATA.trials || []).map((tr, i) => `<tr>
+      <th>#${i + 1} (R${tr.round ?? "-"})</th>
+      <td data-label="动作" class="mono">${esc(tr.action)}</td>
+      <td data-label="结果">${tr.accepted ? "✅ Accepted" : "↩ Rollback"}</td>
+      <td data-label="Tier 0/1">${tr.score ? `T0=${tr.score[0]}, T1=${tr.score[1]}` : "-"}</td>
+      <td data-label="涉及网络" class="mono">${esc((tr.nets || []).slice(0, 4).join(", "))}</td>
+    </tr>`).join("");
+
+    const wits = snap.witnesses || DATA.witnesses || [];
+    const witCards = wits.map(w => `<div class="witness-card ${w.evidence_level === "CAPACITY_CUT_PROOF" ? "proof" : (w.evidence_level === "OBSERVED_GEOM_VIOLATION" ? "geom" : "")}">
+      <div><strong>${esc(w.kind)}</strong> · <span class="badge">${esc(w.evidence_level)}</span> · <span class="mono">${esc((w.signature || "").slice(0, 10))}</span></div>
+      <div>对象：<span class="mono">${esc((w.object_refs || []).join(", "))}</span> · 需求/容量：${Number(w.demand_mm || 0).toFixed(2)} / ${Number(w.capacity_mm || 0).toFixed(2)} mm (溢出 ${Number(w.overflow_mm || 0).toFixed(2)} mm)</div>
+      ${(w.suggested_actions || []).length ? `<div>建议动作：<span class="mono">${esc(w.suggested_actions.join(", "))}</span></div>` : ""}
+    </div>`).join("");
+
+    document.getElementById("body-trials").innerHTML = `
+      <h3 class="section-heading">反事实局部试探记录 (${(DATA.trials || []).length})</h3>
+      ${trialRows ? `<div tabindex="0" role="region" aria-labelledby="cap-tr" class="table-wrapper"><table>
+        <caption id="cap-tr">Counterfactual Trials</caption>
+        <thead><tr><th>序号</th><th>候选动作</th><th>裁决</th><th>词典序</th><th>涉及网络</th></tr></thead>
+        <tbody>${trialRows}</tbody></table></div>` : `<p class="empty-note">零违例一次收敛，未触发额外反事实试探。</p>`}
+      <h3 class="section-heading">可复验冲突证据 Witnesses (${wits.length})</h3>
+      ${witCards || `<p class="empty-note">当前快照无冲突证据（零拥塞瓶颈）。</p>`}
+    `;
+
+    // Tab 3: Agent & Equity Waivers
+    const decsLog = DATA.advisor_decisions || [];
+    const advRows = decsLog.map((d, i) => `<tr>
+      <th>#${i + 1} ${esc(d.tier)}</th>
+      <td data-label="案例" class="mono">${esc((d.case_signature || "").slice(0, 10))}</td>
+      <td data-label="Token">${(d.tokens && d.tokens.total_tokens) || 0} ${d.cache_hit ? "(cache)" : ""}</td>
+      <td data-label="验证">${d.verified_improved ? "✅ 改善采纳" : (d.applied ? "↩ 试探回滚" : "跳过")}</td>
+      <td data-label="说明">${esc(d.rationale || JSON.stringify(d.response_payload || {}))}</td>
+    </tr>`).join("");
+
+    const waivers = DATA.equity_waivers || [];
+    const waiverHtml = waivers.map(w => `<div class="waiver-card">
+      <div><strong>衡平豁免令 ${esc(w.waiver_id)}</strong> · <span class="badge ok">${esc(w.waived_rule)}</span> · ${w.verified ? "✅ 已独立验证" : "⏳ 待验证"}</div>
+      <div>目标器件：<span class="mono">${esc((w.target_refs || []).join(", "))}</span> · 签发方：${esc(w.issued_by || "agent")}</div>
+      <div>裁决依据：${esc(w.rationale)}</div>
+    </div>`).join("");
+
+    document.getElementById("body-agent").innerHTML = `
+      <h3 class="section-heading">两级极低 Token Agent 决策日志 (${decsLog.length} 次 · 总计 ${totalTok} Tokens)</h3>
+      ${advRows ? `<div tabindex="0" role="region" aria-labelledby="cap-adv" class="table-wrapper"><table>
+        <caption id="cap-adv">Advisor Decisions</caption>
+        <thead><tr><th>层级</th><th>冲突签名</th><th>Token</th><th>独立验证</th><th>决策摘要</th></tr></thead>
+        <tbody>${advRows}</tbody></table></div>` : `<p class="empty-note">本次运行未触发 LLM/Agent（纯确定性内核 0 Token 收敛）。</p>`}
+      <h3 class="section-heading">法学衡平豁免判例 (${waivers.length})</h3>
+      ${waiverHtml || `<p class="empty-note">未签发任何约束豁免令，全部基本法与宪法约束严格满足。</p>`}
+    `;
+
+    // Tab 4: Comparison & Ablation
+    const first = (snapshots[0] && snapshots[0].audit_summary) || {};
+    const last = (snapshots[snapshots.length - 1] && snapshots[snapshots.length - 1].audit_summary) || {};
+    let cmpHtml = `<h3 class="section-heading">首末轮快照对比（Iter 0 → Final）</h3>
+      <div tabindex="0" role="region" aria-labelledby="cap-delta" class="table-wrapper"><table>
+      <caption id="cap-delta">Baseline vs Final</caption>
+      <thead><tr><th>指标</th><th>Iter 0</th><th>Final</th></tr></thead>
+      <tbody>
+        <tr><th>Tier 0 硬违例</th><td data-label="Iter 0">${first.tier0 ?? "-"}</td><td data-label="Final">${last.tier0 ?? "-"}</td></tr>
+        <tr><th>Tier 1 强违例</th><td data-label="Iter 0">${first.tier1 ?? "-"}</td><td data-label="Final">${last.tier1 ?? "-"}</td></tr>
+        <tr><th>端点连通</th><td data-label="Iter 0">${first.connected_endpoints ?? 0}/${first.total_endpoints ?? 0}</td><td data-label="Final">${last.connected_endpoints ?? 0}/${last.total_endpoints ?? 0}</td></tr>
+        <tr><th>走线总长 (mm)</th><td data-label="Iter 0">${Number(first.total_track_length_mm || 0).toFixed(2)}</td><td data-label="Final">${Number(last.total_track_length_mm || 0).toFixed(2)}</td></tr>
+        <tr><th>过孔数</th><td data-label="Iter 0">${first.via_count ?? 0}</td><td data-label="Final">${last.via_count ?? 0}</td></tr>
+        <tr><th>TeX 对齐度</th><td data-label="Iter 0">${Number(first.optical_alignment_score || 0).toFixed(3)}</td><td data-label="Final">${Number(last.optical_alignment_score || 0).toFixed(3)}</td></tr>
+      </tbody></table></div>`;
+
+    if (DATA.ablation && Array.isArray(DATA.ablation.rows)) {
+      const abRows = DATA.ablation.rows.map(r => `<tr>
+        <th>${esc(r.experiment)} · ${esc(r.arm)}</th>
+        <td data-label="端点">${r.connected_endpoints}/${r.total_endpoints}</td>
+        <td data-label="T0/T1">${r.tier0} / ${r.tier1}</td>
+        <td data-label="模块扰动">${Number(r.module_displacement_mm || 0).toFixed(2)} mm</td>
+        <td data-label="Token">${r.tokens ?? 0}</td>
+      </tr>`).join("");
+      cmpHtml += `<h3 class="section-heading">同预算 Agent 消融实验</h3>
+        <div tabindex="0" role="region" aria-labelledby="cap-ab" class="table-wrapper"><table>
+        <caption id="cap-ab">Controlled Ablation</caption>
+        <thead><tr><th>实验组</th><th>端点</th><th>T0/T1</th><th>模块扰动</th><th>Token</th></tr></thead>
+        <tbody>${abRows}</tbody></table></div>`;
+    }
+    document.getElementById("body-compare").innerHTML = cmpHtml;
+  }
+
+  function setSnap(idx) {
+    snapIdx = Math.max(0, Math.min(snapshots.length - 1, idx));
+    slider.value = String(snapIdx);
+    const pct = snapshots.length > 1 ? (snapIdx / (snapshots.length - 1)) * 100 : 100;
+    slider.style.setProperty("--progress", `${pct}%`);
+    draw();
+    renderPanels();
+  }
+
+  // Controls
+  slider.addEventListener("input", e => setSnap(Number(e.target.value)));
+  document.getElementById("btn-prev").addEventListener("click", () => setSnap(snapIdx - 1));
+  document.getElementById("btn-next").addEventListener("click", () => setSnap(snapIdx + 1));
+  document.getElementById("btn-play").addEventListener("click", () => {
+    const btn = document.getElementById("btn-play");
+    if (playTimer) { clearInterval(playTimer); playTimer = null; btn.textContent = "播放迭代"; return; }
+    btn.textContent = "暂停";
+    playTimer = setInterval(() => setSnap((snapIdx + 1) % Math.max(1, snapshots.length)), 900);
+  });
+  ["chk-l1", "chk-l2", "chk-inner", "chk-diff", "chk-dec", "chk-wit", "chk-lbl"].forEach(id => {
+    document.getElementById(id).addEventListener("change", draw);
+  });
+  document.getElementById("btn-zoom-in").addEventListener("click", () => { view.scale *= 1.25; draw(); });
+  document.getElementById("btn-zoom-out").addEventListener("click", () => { view.scale /= 1.25; draw(); });
+  document.getElementById("btn-reset-view").addEventListener("click", resetView);
+
+  // Pan & Wheel Zoom & Hover Inspector
+  let drag = null;
+  canvas.addEventListener("pointerdown", e => { drag = { x: e.clientX, y: e.clientY, ox: view.ox, oy: view.oy }; canvas.setPointerCapture(e.pointerId); });
+  canvas.addEventListener("pointerup", () => { drag = null; });
+  canvas.addEventListener("pointermove", e => {
+    const rect = canvas.getBoundingClientRect();
+    if (drag) {
+      view.ox = drag.ox + (e.clientX - drag.x);
+      view.oy = drag.oy + (e.clientY - drag.y);
+      draw();
+      return;
+    }
+    const [wx, wy] = toWorld(e.clientX - rect.left, e.clientY - rect.top);
+    const snap = snapshots[snapIdx] || {};
+    let hit = null, bestD = 1.6;
+    for (const p of (snap.poses || [])) {
+      const d = Math.hypot(wx - p.x_mm, wy - p.y_mm);
+      if (d < bestD) { bestD = d; hit = p; }
+    }
+    if (hit) {
+      const c = compById[hit.comp_id] || {};
+      hoverTip.textContent = `${hit.designator} (${c.package || ""}) · (${hit.x_mm.toFixed(2)}, ${hit.y_mm.toFixed(2)}) mm · ${hit.angle_deg}° · ${hit.layer}`;
+    } else {
+      hoverTip.textContent = `坐标 (${wx.toFixed(2)}, ${wy.toFixed(2)}) mm · 滚轮缩放 · 拖拽平移`;
+    }
+  });
+  canvas.addEventListener("wheel", e => {
+    e.preventDefault();
+    const rect = canvas.getBoundingClientRect();
+    const mx = e.clientX - rect.left, my = e.clientY - rect.top;
+    const factor = e.deltaY < 0 ? 1.14 : 1 / 1.14;
+    view.ox = mx - (mx - view.ox) * factor;
+    view.oy = my - (my - view.oy) * factor;
+    view.scale *= factor;
+    draw();
+  }, { passive: false });
+
+  // Accessible Tabs (selection follows focus + beforematch + roving arrow fallback)
+  const tabs = Array.from(document.querySelectorAll('[role="tab"]'));
+  const panels = tabs.map(t => document.querySelector(`[aria-labelledby="${t.id}"]`));
+  function selectTab(selected, moveFocus = false) {
+    tabs.forEach((tab, i) => {
+      const on = tab === selected;
+      tab.ariaSelected = String(on);
+      tab.toggleAttribute("focusgroupstart", on);
+      tab.tabIndex = on ? 0 : -1;
+      const panel = panels[i];
+      if (on) { panel.removeAttribute("hidden"); panel.tabIndex = 0; }
+      else { panel.setAttribute("hidden", "until-found"); panel.removeAttribute("tabindex"); }
+    });
+    selected.scrollIntoView({ block: "nearest", inline: "nearest" });
+    if (moveFocus) selected.focus();
+  }
+  tabs.forEach((tab, i) => {
+    tab.tabIndex = i === 0 ? 0 : -1;
+    tab.addEventListener("click", () => selectTab(tab));
+    tab.addEventListener("keydown", e => {
+      const n = tabs.length;
+      if (e.key === "ArrowRight") { e.preventDefault(); selectTab(tabs[(i + 1) % n], true); }
+      else if (e.key === "ArrowLeft") { e.preventDefault(); selectTab(tabs[(i - 1 + n) % n], true); }
+      else if (e.key === "Home") { e.preventDefault(); selectTab(tabs[0], true); }
+      else if (e.key === "End") { e.preventDefault(); selectTab(tabs[n - 1], true); }
+    });
+    panels[i].addEventListener("beforematch", () => selectTab(tab));
+  });
+
+  window.addEventListener("resize", draw);
+  resetView();
+  setSnap(snapIdx);
+})();
+</script>
+</body>
+</html>

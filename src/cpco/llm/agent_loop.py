@@ -1,0 +1,809 @@
+"""Three-stage LLM Agent closed-loop around the deterministic CoOpt-v2 engine.
+
+Stage 1 (Upstream): Analyze schematic + PCB digest -> validated Contractv2 semantic constraints.
+Stage 2 (Midstream): Deterministic CoOpt-v2 execution + TwoTierAdvisor deadlock intervention.
+Stage 3 (Downstream): Independent post-repour audit review -> approve or targeted revision round.
+
+Advisors and agents propose only; independent physical audit (audit_board_v2) + native
+lceda-pro validation always hold final veto authority.
+"""
+
+from __future__ import annotations
+
+import hashlib
+from collections import Counter
+from math import hypot
+from pathlib import Path
+from time import perf_counter
+from typing import Any, Literal
+
+from pydantic import BaseModel, Field
+
+from coopt_v2._geometry import courtyard_world, pad_center_world
+from coopt_v2.adapters.resolve import resolve_contract_v2
+from coopt_v2.advisor.client import OpenAICompatibleClient, compact, estimate_tokens, estimate_usage, parse_object
+from coopt_v2.advisor.engine import TwoTierAdvisor, blocking_nets_for_witness
+from coopt_v2.advisor.models import AdvisorConfig, AdvisorDecisionLog
+from coopt_v2.eval.auditor import AuditReportV2
+from coopt_v2.planner.placement import component_refs
+from coopt_v2.planner.urban import derive_urban_zone_hints
+from coopt_v2.protocol import (
+    BBox2D,
+    BoardIRv2,
+    ComponentPoseV2,
+    ConflictWitness,
+    Contractv2,
+    EquityWaiver,
+    NeckDownPolicyV2,
+    PlacementPlanV2,
+    RoutingResultV2,
+    SpatialLockV2,
+    WidthProfileV2,
+    ZoneHint,
+)
+from coopt_v2.waivers import eligible_passives
+
+AgentMode = Literal["off", "rule", "api", "harness"]
+
+_UPSTREAM_SYSTEM = (
+    "You are a senior PCB hardware engineer configuring semantic placement and routing constraints "
+    "before a deterministic CP-SAT + Rust 45-deg router runs. Return ONE strict JSON object with ONLY "
+    "the keys you want to set or refine:\n"
+    '{"layer_policy":{"policy":"top_only|prefer_top|both"},'
+    '"spatial_locks":[{"comp_ref":"REF","lock_type":"board_edge|fixed","edge":"LEFT|RIGHT|TOP|BOTTOM|ANY","allow_courtyard_overhang":false}],'
+    '"module_groups":[{"pack_id":"ID","mode":"rigid|elastic"}],'
+    '"net_class_neck_down":[{"net_class_name":"NAME","min_width_mm":0.20,"max_length_mm":1.0}],'
+    '"decoupling_max_dist_mm":{"CAP_REF":2.5},'
+    '"diff_pair_max_vias":{"PAIR_NAME":2},'
+    '"zone_hints":[{"hint_id":"...","targets":["pack_id_or_ref"],"preferred_zone":"NORTH|SOUTH|EAST|WEST|CENTER","repel_from":[]}],'
+    '"rationale":"concise reason"}.\n'
+    "Rules: Never change pin-net assignments. Reuse exact designator, net, pack_id, and net_class_name strings "
+    "from the digest. Authorize net_class_neck_down (min_width_mm=0.20, max_length_mm=1.0) when wide power/ground "
+    "classes (>0.25mm) must enter fine-pitch IC pads (<=0.65mm pitch). Keep tight sensor/crystal clusters rigid "
+    "and oversized/crowded non-template packs elastic."
+)
+
+_DOWNSTREAM_SYSTEM = (
+    "You are a senior PCB engineer reviewing post-routing + native-repour independent audit results. "
+    "Return ONE strict JSON object:\n"
+    '{"verdict":"approve|revise_constraints|escalate_to_human",'
+    '"net_class_neck_down":["CLASS_NAME"],'
+    '"relax_rigid_groups":["PACK_ID"],'
+    '"allow_bottom_passives":["COMP_ID_OR_REF"],'
+    '"allow_extra_diff_vias":["PAIR_NAME"],'
+    '"rationale":"concise engineering assessment"}.\n'
+    "Rules: Approve when tier0==0, validation_errors==0, and connectivity/decoupling/diff-pairs are acceptable "
+    "(always approve when 100% connected with tier0==0 and clean validation). Only choose revise_constraints when unconnected>0 "
+    "and at least one target exists in available_revisions; pick targets ONLY from available_revisions."
+)
+
+
+class StageTokenRecord(BaseModel):
+    stage: Literal["upstream_constraints", "midstream_l1_rank", "midstream_l2_equity", "downstream_review"]
+    mode: str
+    provider: str = ""
+    model: str = ""
+    calls: int = 0
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    total_tokens: int = 0
+    estimated: bool = True
+    latency_ms: float = 0.0
+    applied: bool = False
+    rationale: str = ""
+
+
+class AgentReviewDecision(BaseModel):
+    verdict: Literal["approve", "revise_constraints", "escalate_to_human"] = "approve"
+    net_class_neck_down: list[str] = Field(default_factory=list)
+    relax_rigid_groups: list[str] = Field(default_factory=list)
+    allow_bottom_passives: list[str] = Field(default_factory=list)
+    allow_extra_diff_vias: list[str] = Field(default_factory=list)
+    rationale: str = ""
+
+
+class AgentClosedLoopSummary(BaseModel):
+    mode: AgentMode = "off"
+    provider: str = ""
+    model: str = ""
+    stages: list[StageTokenRecord] = Field(default_factory=list)
+    total_api_calls: int = 0
+    total_prompt_tokens: int = 0
+    total_completion_tokens: int = 0
+    total_tokens: int = 0
+    estimated: bool = True
+    total_latency_ms: float = 0.0
+    upstream_changes: list[str] = Field(default_factory=list)
+    midstream_waivers_applied: list[str] = Field(default_factory=list)
+    downstream_verdict: str = ""
+    downstream_rationale: str = ""
+    downstream_revision_applied: bool = False
+    downstream_revision_improved: bool = False
+    warnings: list[str] = Field(default_factory=list)
+
+    def finalize(self) -> "AgentClosedLoopSummary":
+        self.total_api_calls = sum(s.calls for s in self.stages)
+        self.total_prompt_tokens = sum(s.prompt_tokens for s in self.stages)
+        self.total_completion_tokens = sum(s.completion_tokens for s in self.stages)
+        self.total_tokens = sum(s.total_tokens for s in self.stages)
+        self.total_latency_ms = round(sum(s.latency_ms for s in self.stages), 2)
+        non_empty = [s for s in self.stages if s.calls > 0]
+        self.estimated = not non_empty or any(s.estimated for s in non_empty)
+        return self
+
+
+def _digest_hash(payload: dict[str, Any]) -> str:
+    return hashlib.sha256(compact(payload).encode("utf-8")).hexdigest()
+
+
+def _component_min_pitch_mm(comp) -> float | None:
+    if len(comp.pads) < 2:
+        return None
+    pts = [(p.rel_x_mm, p.rel_y_mm) for p in comp.pads]
+    best = float("inf")
+    for i, (ax, ay) in enumerate(pts):
+        for bx, by in pts[i + 1:]:
+            d = hypot(ax - bx, ay - by)
+            if 1e-4 < d < best:
+                best = d
+    return best if best < float("inf") else None
+
+
+def _edge_overhang_mm(board: BoardIRv2, comp) -> float:
+    if board.board_outline_bbox is None:
+        return 0.0
+    poly = courtyard_world(comp, ComponentPoseV2.from_component(comp))
+    minx, miny, maxx, maxy = poly.bounds
+    ox0, oy0, ox1, oy1 = board.board_outline_bbox.bounds
+    return round(max(ox0 - minx, oy0 - miny, maxx - ox1, maxy - oy1, 0.0), 3)
+
+
+def build_upstream_digest(
+    board: BoardIRv2,
+    base_contract: Contractv2,
+    schematic_summary: dict[str, Any] | None = None,
+    *,
+    max_tokens: int = 2300,
+) -> dict[str, Any]:
+    """Build a compact schematic + PCB engineering digest for Stage 1 semantic planning."""
+    outline = board.board_outline_bbox
+    size_mm = [round(outline.max_x_mm - outline.min_x_mm, 2), round(outline.max_y_mm - outline.min_y_mm, 2)] if outline else [0.0, 0.0]
+    pours = [
+        {"layer": r.layer_ids[0] if r.layer_ids else 0, "net": r.net}
+        for r in board.geometry_regions if r.feature_role == "pour_intent" and r.net
+    ]
+    keepouts = [
+        {"id": r.region_id[:16], "layers": r.layer_ids, "prohibit": r.prohibit_types}
+        for r in board.geometry_regions if r.kind == "keepout"
+    ][:8]
+
+    comp_min_pitch: dict[str, float | None] = {}
+    net_pin_counts: Counter[str] = Counter()
+    net_min_pitch: dict[str, float] = {}
+    for comp in board.components:
+        pitch = _component_min_pitch_mm(comp)
+        comp_min_pitch[comp.id] = pitch
+        for pad in comp.pads:
+            if not pad.net:
+                continue
+            net_pin_counts[pad.net] += 1
+            if pitch is not None:
+                net_min_pitch[pad.net] = min(net_min_pitch.get(pad.net, pitch), pitch)
+
+    class_by_net = {n: nc for nc in base_contract.net_classes for n in nc.nets}
+    comp_rows = []
+    # Prioritize multi-pin ICs, connectors, crystals, and locked/overhanging parts first.
+    ordered_comps = sorted(
+        board.components,
+        key=lambda c: (-len(c.pads), comp_min_pitch[c.id] or 99.0, c.designator),
+    )
+    for comp in ordered_comps:
+        row = {
+            "ref": comp.designator,
+            "title": (comp.device_title or comp.value or comp.package)[:28],
+            "pads": len(comp.pads),
+            "layer": comp.layer,
+        }
+        if comp_min_pitch[comp.id] is not None:
+            row["pitch"] = comp_min_pitch[comp.id]
+        if any(p.is_through_hole or p.hole_mm for p in comp.pads):
+            row["th"] = True
+        oh = _edge_overhang_mm(board, comp)
+        if oh > 0.01:
+            row["edge_overhang_mm"] = oh
+        comp_rows.append(row)
+
+    net_classes_digest = [
+        {
+            "name": nc.name,
+            "width_mm": nc.width_mm,
+            "clearance_mm": nc.clearance_mm,
+            "has_neck_down": bool(nc.width_profile and nc.width_profile.neck_down),
+            "min_pad_pitch_mm": min((net_min_pitch[n] for n in nc.nets if n in net_min_pitch), default=99.0),
+            "nets": nc.nets[:8],
+        }
+        for nc in base_contract.net_classes
+    ]
+    payload: dict[str, Any] = {
+        "project": board.project_name,
+        "size_mm": size_mm,
+        "copper_layers": board.active_copper_layers,
+        "pours": pours,
+        "keepouts": keepouts,
+        "schematic": schematic_summary or {},
+        "components": [],
+        "net_classes": net_classes_digest,
+        "module_groups": [
+            {"pack_id": g.pack_id, "mode": g.mode, "count": len(g.members), "members": g.members[:8]}
+            for g in base_contract.module_groups
+        ],
+        "diff_pairs": [
+            {"name": p.name, "pos": p.positive_net, "neg": p.negative_net,
+             "flow": p.flow_chain, "max_vias": p.max_vias}
+            for p in base_contract.diff_pairs
+        ],
+        "spatial_locks": [
+            {"comp_ref": l.comp_ref, "lock_type": l.lock_type, "edge": l.edge,
+             "overhang": l.allow_courtyard_overhang}
+            for l in base_contract.spatial_locks
+        ],
+        "layer_policy": base_contract.layer_policy.policy,
+        "decoupling_count": len(base_contract.decoupling),
+        "top_nets": [
+            {"net": n, "pins": cnt, "min_pitch": net_min_pitch.get(n), "cls": class_by_net[n].name if n in class_by_net else ""}
+            for n, cnt in net_pin_counts.most_common(14)
+        ],
+    }
+    for row in comp_rows:
+        payload["components"].append(row)
+        if estimate_tokens(payload) + estimate_tokens(_UPSTREAM_SYSTEM) >= max_tokens:
+            payload["components"].pop()
+            break
+    return payload
+
+
+def _rule_upstream_patch(board: BoardIRv2, base_contract: Contractv2, digest: dict[str, Any]) -> dict[str, Any]:
+    """Deterministic zero-API physical heuristic baseline for Stage 1."""
+    neck_down = []
+    for nc in digest["net_classes"]:
+        if nc["width_mm"] > 0.25 and not nc["has_neck_down"] and nc["min_pad_pitch_mm"] <= 0.65:
+            neck_down.append({"net_class_name": nc["name"], "min_width_mm": 0.20, "max_length_mm": 1.0})
+
+    # Relax oversized or edge-connector-spanning groups to elastic; preserve compact templates rigid.
+    edge_refs = {l.comp_ref for l in base_contract.spatial_locks if l.lock_type == "board_edge"}
+    comp_by_ref = {ref: c for c in board.components for ref in (c.designator, c.id)}
+    mod_groups = []
+    for g in base_contract.module_groups:
+        has_edge = any(m in edge_refs for m in g.members)
+        if g.mode == "rigid" and (len(g.members) >= 7 or has_edge):
+            mod_groups.append({"pack_id": g.pack_id, "mode": "elastic"})
+
+    spatial_locks = []
+    for l in base_contract.spatial_locks:
+        if l.lock_type == "board_edge" and not l.allow_courtyard_overhang and l.comp_ref in comp_by_ref:
+            if 0.01 < _edge_overhang_mm(board, comp_by_ref[l.comp_ref]) <= 3.5:
+                spatial_locks.append({
+                    "comp_ref": l.comp_ref, "lock_type": "board_edge",
+                    "edge": l.edge, "allow_courtyard_overhang": True,
+                })
+
+    extra_hints = derive_urban_zone_hints(board, base_contract)[len(base_contract.zone_hints):]
+    return {
+        "net_class_neck_down": neck_down,
+        "module_groups": mod_groups,
+        "spatial_locks": spatial_locks,
+        "zone_hints": [h.model_dump(exclude_defaults=True) for h in extra_hints],
+        "rationale": (
+            f"Rule Stage 1: {len(neck_down)} fine-pitch power neck-down(s), "
+            f"{len(mod_groups)} oversized/edge group(s) relaxed to elastic, {len(extra_hints)} urban zone hint(s)."
+        ),
+    }
+
+
+def apply_upstream_semantic_patch(
+    board: BoardIRv2,
+    base_contract: Contractv2,
+    patch: dict[str, Any],
+    *,
+    provenance: str = "agent_upstream_semantic",
+) -> tuple[Contractv2, list[str], list[str]]:
+    """Deterministically validate and apply a Stage 1 semantic patch onto Contractv2."""
+    changes: list[str] = []
+    warnings: list[str] = []
+    refs = component_refs(board)
+    known_packs = {g.pack_id for g in base_contract.module_groups}
+    known_classes = {nc.name for nc in base_contract.net_classes}
+    known_pairs = {p.name for p in base_contract.diff_pairs}
+
+    contract = base_contract.model_copy(deep=True)
+
+    # 1. Layer policy
+    lp = patch.get("layer_policy")
+    if isinstance(lp, dict) and lp.get("policy") in ("top_only", "prefer_top", "both"):
+        if contract.layer_policy.policy != lp["policy"]:
+            contract.layer_policy = contract.layer_policy.model_copy(update={"policy": lp["policy"]})
+            changes.append(f"layer_policy={lp['policy']}")
+
+    # 2. Spatial locks (board_edge / fixed)
+    if isinstance(patch.get("spatial_locks"), list):
+        existing_locks = {(l.comp_ref, l.lock_type): i for i, l in enumerate(contract.spatial_locks)}
+        for item in patch["spatial_locks"]:
+            if not isinstance(item, dict):
+                continue
+            ref = item.get("comp_ref")
+            ltype = item.get("lock_type")
+            if not isinstance(ref, str) or ref not in refs or ltype not in ("board_edge", "fixed"):
+                warnings.append(f"Ignored invalid spatial_lock: {item}")
+                continue
+            edge = item.get("edge") if ltype == "board_edge" and item.get("edge") in ("LEFT", "RIGHT", "TOP", "BOTTOM", "ANY") else None
+            overhang = ltype == "board_edge" and item.get("allow_courtyard_overhang") is True
+            lock_obj = SpatialLockV2(comp_ref=ref, lock_type=ltype, edge=edge, allow_courtyard_overhang=overhang)
+            key = (ref, ltype)
+            if key in existing_locks:
+                prev = contract.spatial_locks[existing_locks[key]]
+                merged_lock = prev.model_copy(update={
+                    "edge": edge or prev.edge,
+                    "allow_courtyard_overhang": prev.allow_courtyard_overhang or overhang,
+                })
+                if merged_lock != prev:
+                    contract.spatial_locks[existing_locks[key]] = merged_lock
+                    changes.append(f"spatial_lock:{ref}({ltype},overhang={merged_lock.allow_courtyard_overhang})")
+            else:
+                contract.spatial_locks.append(lock_obj)
+                existing_locks[key] = len(contract.spatial_locks) - 1
+                changes.append(f"spatial_lock:+{ref}({ltype})")
+
+    # 3. Module groups mode refinement
+    if isinstance(patch.get("module_groups"), list):
+        by_pack = {g.pack_id: i for i, g in enumerate(contract.module_groups)}
+        for item in patch["module_groups"]:
+            if not isinstance(item, dict):
+                continue
+            pid, mode = item.get("pack_id"), item.get("mode")
+            if not isinstance(pid, str) or pid not in known_packs or mode not in ("rigid", "elastic"):
+                warnings.append(f"Ignored invalid module_group update: {item}")
+                continue
+            idx = by_pack[pid]
+            if contract.module_groups[idx].mode != mode:
+                contract.module_groups[idx] = contract.module_groups[idx].model_copy(update={"mode": mode})
+                changes.append(f"module_group:{pid}->{mode}")
+
+    # 4. Net class pad-entry neck-down policies
+    if isinstance(patch.get("net_class_neck_down"), list):
+        by_cls = {nc.name: i for i, nc in enumerate(contract.net_classes)}
+        for item in patch["net_class_neck_down"]:
+            if isinstance(item, str):
+                item = {"net_class_name": item, "min_width_mm": 0.20, "max_length_mm": 1.0}
+            if not isinstance(item, dict):
+                continue
+            cname = item.get("net_class_name")
+            if not isinstance(cname, str) or cname not in known_classes:
+                warnings.append(f"Ignored unknown net_class_neck_down: {cname!r}")
+                continue
+            idx = by_cls[cname]
+            nc = contract.net_classes[idx]
+            if nc.width_mm <= 0.25:
+                continue
+            min_w = item.get("min_width_mm", 0.20)
+            max_l = item.get("max_length_mm", 1.0)
+            if (type(min_w) not in (float, int) or type(max_l) not in (float, int)
+                    or not (0.15 <= min_w <= nc.width_mm and 0.2 <= max_l <= 1.5)):
+                warnings.append(f"Ignored out-of-range neck_down for {cname}: {item}")
+                continue
+            if nc.width_profile is None or nc.width_profile.neck_down is None:
+                contract.net_classes[idx] = nc.model_copy(update={
+                    "width_profile": WidthProfileV2(
+                        nominal_width_mm=nc.width_mm,
+                        neck_down=NeckDownPolicyV2(
+                            min_width_mm=min_w, max_length_mm=max_l,
+                            min_clearance_mm=None, provenance=provenance,
+                        ),
+                        enforcement="strict", provenance=provenance,
+                    )
+                })
+                changes.append(f"neck_down:{cname}({min_w:.2f}mm/{max_l:.1f}mm)")
+
+    # 5. Decoupling max distance budgets
+    if isinstance(patch.get("decoupling_max_dist_mm"), dict):
+        for target_key, val in patch["decoupling_max_dist_mm"].items():
+            if not any(target_key in (d.cap_ref, d.power_net) for d in contract.decoupling):
+                warnings.append(f"Ignored unknown decoupling target: {target_key!r}")
+                continue
+            if type(val) not in (int, float) or not (0.5 <= val <= 10.0):
+                continue
+            for i, d in enumerate(contract.decoupling):
+                if d.cap_ref == target_key or d.power_net == target_key:
+                    if abs(d.max_dist_mm - float(val)) > 1e-6:
+                        contract.decoupling[i] = d.model_copy(update={"max_dist_mm": float(val)})
+                        changes.append(f"decoupling:{d.cap_ref}={float(val):.2f}mm")
+
+    # 6. Diff pair via budgets
+    if isinstance(patch.get("diff_pair_max_vias"), dict):
+        for pname, val in patch["diff_pair_max_vias"].items():
+            if pname not in known_pairs or type(val) is not int or not (0 <= val <= 4):
+                warnings.append(f"Ignored invalid diff_pair_max_vias: {pname!r}")
+                continue
+            for i, p in enumerate(contract.diff_pairs):
+                if p.name == pname and p.max_vias != val:
+                    contract.diff_pairs[i] = p.model_copy(update={"max_vias": val})
+                    changes.append(f"diff_pair:{pname}.max_vias={val}")
+
+    # 7. Urban zone hints
+    if isinstance(patch.get("zone_hints"), list):
+        existing_ids = {h.hint_id for h in contract.zone_hints}
+        for item in patch["zone_hints"]:
+            if not isinstance(item, dict):
+                continue
+            try:
+                hint = ZoneHint.model_validate(item)
+            except ValueError:
+                warnings.append(f"Ignored invalid zone_hint: {item}")
+                continue
+            if (not hint.hint_id or hint.hint_id in existing_ids or not hint.targets
+                    or any(t not in known_packs and t not in refs for t in hint.targets + hint.repel_from)):
+                continue
+            contract.zone_hints.append(hint)
+            existing_ids.add(hint.hint_id)
+            changes.append(f"zone_hint:{hint.hint_id}({hint.preferred_zone})")
+
+    resolved, _ = resolve_contract_v2(board, contract)
+    return resolved, changes, warnings
+
+
+def _invoke_json_stage(
+    *,
+    stage_name: str,
+    mode: AgentMode,
+    system_prompt: str,
+    payload: dict[str, Any],
+    client: OpenAICompatibleClient,
+    rule_fn,
+    harness_dir: Path | None = None,
+) -> tuple[dict[str, Any] | None, StageTokenRecord]:
+    started = perf_counter()
+    provider = client.provider if mode == "api" else mode
+    model = client.model if mode == "api" else mode
+    record = StageTokenRecord(stage=stage_name, mode=mode, provider=provider, model=model, calls=1)
+    if mode == "off":
+        record.calls = 0
+        return None, record
+    data: dict[str, Any] | None = None
+    try:
+        if mode == "rule":
+            data = rule_fn()
+            tok = estimate_usage(system_prompt, payload, data)
+        elif mode == "harness" and harness_dir is not None:
+            harness_dir.mkdir(parents=True, exist_ok=True)
+            stem = f"{stage_name}-{_digest_hash(payload)[:16]}"
+            (harness_dir / f"{stem}.prompt.json").write_text(
+                compact({"system": system_prompt, "payload": payload}), encoding="utf-8",
+            )
+            patch_path = harness_dir / f"{stem}.patch.json"
+            if not patch_path.exists():
+                record.rationale = "Awaiting harness patch"
+                record.latency_ms = round((perf_counter() - started) * 1000.0, 2)
+                return None, record
+            data = parse_object(patch_path.read_text(encoding="utf-8-sig"))
+            tok = estimate_usage(system_prompt, payload, data)
+        elif mode == "harness" and getattr(client, "responder", None) is None:
+            record.rationale = "Awaiting harness responder"
+            record.latency_ms = round((perf_counter() - started) * 1000.0, 2)
+            return None, record
+        else:
+            data, tok = client.chat_json(system_prompt, compact(payload))
+        record.prompt_tokens = tok.prompt_tokens
+        record.completion_tokens = tok.completion_tokens
+        record.total_tokens = tok.total_tokens
+        record.estimated = tok.estimated
+        record.rationale = str(data.get("rationale", ""))[:200] if isinstance(data, dict) else ""
+    except (ValueError, TypeError, OSError) as exc:
+        record.rationale = f"Agent stage failed ({type(exc).__name__}: {exc})"
+        data = None
+    record.latency_ms = round((perf_counter() - started) * 1000.0, 2)
+    return data, record
+
+
+def compile_upstream_semantic_contract(
+    board: BoardIRv2,
+    base_contract: Contractv2,
+    *,
+    mode: AgentMode,
+    client: OpenAICompatibleClient,
+    schematic_summary: dict[str, Any] | None = None,
+    harness_dir: Path | None = None,
+) -> tuple[Contractv2, StageTokenRecord, list[str], list[str]]:
+    """Stage 1: Produce a validated Contractv2 from schematic + board digest."""
+    digest = build_upstream_digest(board, base_contract, schematic_summary)
+    data, record = _invoke_json_stage(
+        stage_name="upstream_constraints", mode=mode, system_prompt=_UPSTREAM_SYSTEM,
+        payload=digest, client=client,
+        rule_fn=lambda: _rule_upstream_patch(board, base_contract, digest),
+        harness_dir=harness_dir,
+    )
+    if not isinstance(data, dict):
+        return base_contract, record, [], [record.rationale] if record.rationale else []
+    provenance = f"agent_{mode}_upstream"
+    contract, changes, warnings = apply_upstream_semantic_patch(board, base_contract, data, provenance=provenance)
+    record.applied = bool(changes)
+    return contract, record, changes, warnings
+
+
+def build_downstream_review_dossier(
+    board: BoardIRv2,
+    placement: PlacementPlanV2,
+    routing: RoutingResultV2,
+    contract: Contractv2,
+    audit: AuditReportV2,
+    *,
+    repour_summary: dict[str, Any] | None = None,
+    validation_errors: int | None = None,
+) -> dict[str, Any]:
+    """Build a compact post-repour audit dossier (<950 tokens) for Stage 3 Agent review."""
+    pose_by_id = {p.comp_id: p for p in placement.poses}
+    ep_to_comp: dict[str, tuple[str, str, float, float]] = {}
+    for comp in board.components:
+        pose = pose_by_id.get(comp.id, ComponentPoseV2.from_component(comp))
+        numbers = Counter(p.pad_number for p in comp.pads)
+        for index, pad in enumerate(comp.pads):
+            if not pad.net:
+                continue
+            pt = pad_center_world(pad, pose)
+            label = f"{comp.designator}.{pad.pad_number}"
+            if numbers[pad.pad_number] > 1:
+                label += f"/{pad.pad_id or index}"
+            ep_to_comp[label] = (comp.id, pad.net, pt.x, pt.y)
+
+    residual = []
+    residual_nets = set()
+    residual_comps = set()
+    residual_pts = []
+    for ep in audit.unconnected_endpoints[:12]:
+        info = ep_to_comp.get(ep)
+        if not info:
+            residual.append({"ep": ep, "net": "", "blocking_nets": []})
+            continue
+        cid, net, px, py = info
+        residual_nets.add(net)
+        residual_comps.add(cid)
+        residual_pts.append((px, py))
+        witness = ConflictWitness(
+            witness_id=f"terminal:{ep}", kind="unconnected_endpoint", object_refs=[net],
+            evidence_level="OBSERVED_GEOM_VIOLATION",
+            region_bbox=BBox2D(min_x_mm=px - 0.35, min_y_mm=py - 0.35, max_x_mm=px + 0.35, max_y_mm=py + 0.35),
+        )
+        _, bnets = blocking_nets_for_witness(board, routing, witness)
+        residual.append({"ep": ep, "net": net, "blocking_nets": bnets[:4]})
+
+    all_choked_nets = set(residual_nets) | {n for r in residual for n in r["blocking_nets"]}
+    neck_classes = [
+        nc.name for nc in contract.net_classes
+        if nc.width_mm > 0.25 and (nc.width_profile is None or nc.width_profile.neck_down is None)
+        and (set(nc.nets) & all_choked_nets)
+    ][:6]
+
+    refs = component_refs(board)
+    rigid_groups = [
+        g.pack_id for g in contract.module_groups
+        if g.mode == "rigid" and (
+            any(refs.get(m) in residual_comps for m in g.members)
+            or any(
+                p.net in all_choked_nets
+                for c in board.components if c.id in {refs.get(m) for m in g.members}
+                for p in c.pads
+            )
+        )
+    ][:6]
+
+    eligible = eligible_passives(board, contract)
+    bottom_passives = []
+    if contract.layer_policy.policy in {"top_only", "prefer_top"} and residual_pts:
+        scored = []
+        for comp in board.components:
+            if comp.id not in eligible or comp.layer != "TOP":
+                continue
+            pose = pose_by_id.get(comp.id, ComponentPoseV2.from_component(comp))
+            d = min(hypot(pose.x_mm - rx, pose.y_mm - ry) for rx, ry in residual_pts)
+            if d <= 6.0 or any(p.net in all_choked_nets for p in comp.pads):
+                scored.append((d, comp.designator))
+        scored.sort()
+        bottom_passives = [ref for _, ref in scored[:6]]
+
+    choked_dps = [
+        dp.pair_name for dp in audit.diff_pair_reports
+        if not (dp.via_pass and dp.flow_chain_pass and not dp.unconnected_endpoints)
+        or ({dp.positive_net, dp.negative_net} & all_choked_nets)
+    ][:4]
+
+    dec_ok = sum(1 for d in audit.decoupling_reports if d.geom_pass and d.routed_pass)
+    return {
+        "project": board.project_name,
+        "tier0": audit.lexicographic_key()[0],
+        "connected": audit.connected_endpoints,
+        "total": audit.total_endpoints,
+        "connectivity_pct": round(100.0 * audit.endpoint_connectivity_ratio, 2),
+        "vias": audit.via_count,
+        "track_length_mm": round(audit.total_track_length_mm, 1),
+        "bottom_components": audit.bottom_component_count,
+        "validation_errors": validation_errors,
+        "repour": {
+            "status": (repour_summary or {}).get("status", "off"),
+            "agree": (repour_summary or {}).get("connectivity_agreement"),
+        },
+        "decoupling": f"{dec_ok}/{len(audit.decoupling_reports)}",
+        "diff_pairs": [
+            {"name": d.pair_name, "conn": f"{d.connected_endpoints}/{d.total_endpoints}",
+             "flow": d.flow_chain_pass, "via": d.via_pass}
+            for d in audit.diff_pair_reports
+        ],
+        "residual_unconnected": residual,
+        "available_revisions": {
+            "net_class_neck_down": neck_classes,
+            "relax_rigid_groups": rigid_groups,
+            "allow_bottom_passives": bottom_passives,
+            "allow_extra_diff_vias": choked_dps,
+        },
+    }
+
+
+def _rule_downstream_review(dossier: dict[str, Any]) -> dict[str, Any]:
+    unconn = dossier["total"] - dossier["connected"]
+    if dossier["tier0"] == 0 and unconn == 0 and (dossier["validation_errors"] in (None, 0)):
+        return {"verdict": "approve", "rationale": "100% connected with zero Tier-0 defects and clean validation."}
+    avail = dossier["available_revisions"]
+    if avail["net_class_neck_down"]:
+        return {
+            "verdict": "revise_constraints",
+            "net_class_neck_down": avail["net_class_neck_down"][:2],
+            "rationale": f"Authorize pad-entry neck-down on choked wide class {avail['net_class_neck_down'][:2]}.",
+        }
+    if avail["relax_rigid_groups"]:
+        return {
+            "verdict": "revise_constraints",
+            "relax_rigid_groups": avail["relax_rigid_groups"][:1],
+            "rationale": f"Relax congested rigid group {avail['relax_rigid_groups'][0]} to elastic.",
+        }
+    if avail["allow_bottom_passives"]:
+        return {
+            "verdict": "revise_constraints",
+            "allow_bottom_passives": avail["allow_bottom_passives"][:2],
+            "rationale": f"Allow passive(s) {avail['allow_bottom_passives'][:2]} onto bottom layer to relieve dense congestion.",
+        }
+    return {
+        "verdict": "approve" if dossier["tier0"] == 0 and dossier["connectivity_pct"] >= 90.0 else "escalate_to_human",
+        "rationale": f"No remaining statutory revision options ({dossier['connected']}/{dossier['total']} connected).",
+    }
+
+
+def review_downstream_audit(
+    board: BoardIRv2,
+    placement: PlacementPlanV2,
+    routing: RoutingResultV2,
+    contract: Contractv2,
+    audit: AuditReportV2,
+    *,
+    mode: AgentMode,
+    client: OpenAICompatibleClient,
+    repour_summary: dict[str, Any] | None = None,
+    validation_errors: int | None = None,
+    harness_dir: Path | None = None,
+) -> tuple[AgentReviewDecision, StageTokenRecord, Contractv2 | None]:
+    """Stage 3: Review post-repour audit and optionally emit a validated revised Contractv2."""
+    dossier = build_downstream_review_dossier(
+        board, placement, routing, contract, audit,
+        repour_summary=repour_summary, validation_errors=validation_errors,
+    )
+    data, record = _invoke_json_stage(
+        stage_name="downstream_review", mode=mode, system_prompt=_DOWNSTREAM_SYSTEM,
+        payload=dossier, client=client,
+        rule_fn=lambda: _rule_downstream_review(dossier),
+        harness_dir=harness_dir,
+    )
+    if dossier["tier0"] or validation_errors:
+        return AgentReviewDecision(verdict="escalate_to_human", rationale="Physical or native validation failed."), record, None
+    if not isinstance(data, dict):
+        return AgentReviewDecision(verdict="escalate_to_human", rationale=record.rationale), record, None
+
+    avail = dossier["available_revisions"]
+    verdict = data.get("verdict")
+    if verdict not in ("approve", "revise_constraints", "escalate_to_human"):
+        verdict = "escalate_to_human"
+
+    def targets(key, limit):
+        values = data.get(key)
+        if not isinstance(values, list) or verdict != "revise_constraints" or dossier["total"] <= dossier["connected"]:
+            return []
+        return list(dict.fromkeys(x for x in values if x in avail[key]))[:limit]
+
+    neck = targets("net_class_neck_down", 3)
+    groups = targets("relax_rigid_groups", 2)
+    passives = targets("allow_bottom_passives", 3)
+    dps = targets("allow_extra_diff_vias", 2)
+    if verdict == "revise_constraints" and not (neck or groups or passives or dps):
+        verdict = "escalate_to_human"
+    decision = AgentReviewDecision(
+        verdict=verdict, net_class_neck_down=neck, relax_rigid_groups=groups,
+        allow_bottom_passives=passives, allow_extra_diff_vias=dps,
+        rationale=str(data.get("rationale", ""))[:240],
+    )
+    if decision.verdict != "revise_constraints" or not (neck or groups or passives or dps):
+        return decision, record, None
+
+    waivers: list[EquityWaiver] = list(contract.equity_waivers)
+    sig = _digest_hash(dossier)[:12]
+    if neck:
+        waivers.append(EquityWaiver(
+            waiver_id=f"review-neck-{sig}", case_signature=sig, target_refs=neck,
+            waived_rule="allow_power_neck_down", parameters={"min_width_mm": 0.20, "max_length_mm": 1.0},
+            rationale=decision.rationale, issued_by=f"downstream_{mode}", verified=True,
+        ))
+    if groups:
+        waivers.append(EquityWaiver(
+            waiver_id=f"review-elastic-{sig}", case_signature=sig, target_refs=groups,
+            waived_rule="rigid_to_elastic", parameters={},
+            rationale=decision.rationale, issued_by=f"downstream_{mode}", verified=True,
+        ))
+    if passives:
+        rule_name = "top_only_allow_bottom" if contract.layer_policy.policy == "top_only" else "layer_preference_override"
+        waivers.append(EquityWaiver(
+            waiver_id=f"review-bottom-{sig}", case_signature=sig, target_refs=passives,
+            waived_rule=rule_name, parameters={},
+            rationale=decision.rationale, issued_by=f"downstream_{mode}", verified=True,
+        ))
+    if dps:
+        waivers.append(EquityWaiver(
+            waiver_id=f"review-dpvia-{sig}", case_signature=sig, target_refs=dps,
+            waived_rule="allow_extra_diff_via", parameters={"extra_vias": 1},
+            rationale=decision.rationale, issued_by=f"downstream_{mode}", verified=True,
+        ))
+    revised = contract.model_copy(update={"equity_waivers": waivers})
+    record.applied = True
+    return decision, record, revised
+
+
+def summarize_midstream_advisor(advisor: TwoTierAdvisor | None, mode: AgentMode) -> tuple[list[StageTokenRecord], list[str]]:
+    """Aggregate TwoTierAdvisor Level-1 and Level-2 token usage and applied waivers."""
+    if advisor is None:
+        return [], []
+    stages: list[StageTokenRecord] = []
+    waivers_applied: list[str] = []
+    for tier, stage_name in (("level1_rank", "midstream_l1_rank"), ("level2_equity", "midstream_l2_equity")):
+        logs: list[AdvisorDecisionLog] = [d for d in advisor.decisions if d.tier == tier]
+        if not logs:
+            continue
+        rec = StageTokenRecord(
+            stage=stage_name, mode=mode,
+            provider=advisor.client.provider if mode == "api" else mode,
+            model=advisor.client.model if mode == "api" else mode,
+            calls=sum(1 for d in logs if not d.cache_hit),
+            prompt_tokens=sum(d.tokens.prompt_tokens for d in logs),
+            completion_tokens=sum(d.tokens.completion_tokens for d in logs),
+            total_tokens=sum(d.tokens.total_tokens for d in logs),
+            estimated=any(d.tokens.estimated for d in logs if not d.cache_hit),
+            latency_ms=round(sum(d.elapsed_ms for d in logs), 2),
+            applied=any(d.verified_improved for d in logs),
+            rationale="; ".join(d.rationale for d in logs if d.rationale)[:220],
+        )
+        stages.append(rec)
+        if tier == "level2_equity":
+            for d in logs:
+                if d.verified_improved:
+                    waivers_applied.append(f"{d.response_payload.get('waived_rule')}:{d.response_payload.get('target_refs')}")
+    return stages, waivers_applied
+
+
+def create_shared_agent_client(
+    mode: AgentMode,
+    *,
+    intents: tuple[str, ...] = (),
+    responder=None,
+    harness_dir: Path | None = None,
+) -> tuple[OpenAICompatibleClient, TwoTierAdvisor]:
+    """Create a shared OpenAI-compatible client and midstream TwoTierAdvisor."""
+    config = AdvisorConfig(
+        mode=mode, design_intents=list(intents),
+        enable_pass0_urban=False,  # Stage 1 upstream handles Pass 0 floorplanning.
+        max_l1_calls=4, max_l2_calls=3,
+    )
+    client = OpenAICompatibleClient(config, responder=responder)
+    advisor = TwoTierAdvisor(config, responder=responder, client=client, harness_dir=harness_dir)
+    return client, advisor

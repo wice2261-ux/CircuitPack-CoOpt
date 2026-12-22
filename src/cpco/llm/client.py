@@ -39,7 +39,8 @@ class LLMConfig(BaseModel):
             "openai" if any(values.get(field) for field in ("base_url", "api_key", "model")) else "rule"
         )
         values["provider"] = provider
-        values.setdefault("base_url", PROVIDER_BASE_URLS.get(provider, ""))
+        if not values.get("base_url"):
+            values["base_url"] = PROVIDER_BASE_URLS.get(provider, "")
         return cls.model_validate(values)
 
 

@@ -114,7 +114,8 @@ def _layers(records: list[StreamRecord]) -> tuple[list[LayerDef], set[int], set[
             active = not physical or layer_id in physical or layer_id in {1, 2}
         if is_copper and active:
             active_copper.add(layer_id)
-        layers.append(LayerDef(layer_id=layer_id, name=name, layer_type=kind, is_copper=is_copper))
+        layers.append(LayerDef(layer_id=layer_id, name=name, layer_type=kind,
+                               is_copper=is_copper, is_active=bool(active)))
     if not outlines and all(layer.layer_id != 11 for layer in layers):
         outlines.add(11)
     if layers or physical:

@@ -1,0 +1,551 @@
+{
+  "fold": {
+    "board": {
+      "components": [
+        {
+          "id": "A",
+          "designator": "A",
+          "x_mm": 1.5,
+          "y_mm": 4,
+          "locked": true,
+          "courtyard_polygon_mm": [
+            [-0.21, -0.61],
+            [0.21, -0.61],
+            [0.21, 0.61],
+            [-0.21, 0.61]
+          ],
+          "pads": [
+            {
+              "pad_id": "P1",
+              "pad_number": "P1",
+              "net": "P",
+              "rel_x_mm": 0,
+              "rel_y_mm": -0.4,
+              "width_mm": 0.35,
+              "height_mm": 0.35,
+              "layer_id": 1
+            },
+            {
+              "pad_id": "N1",
+              "pad_number": "N1",
+              "net": "N",
+              "rel_x_mm": 0,
+              "rel_y_mm": 0.4,
+              "width_mm": 0.35,
+              "height_mm": 0.35,
+              "layer_id": 1
+            }
+          ]
+        },
+        {
+          "id": "B",
+          "designator": "B",
+          "x_mm": 9,
+          "y_mm": 4,
+          "locked": true,
+          "courtyard_polygon_mm": [
+            [-0.8, -0.61],
+            [0.8, -0.61],
+            [0.8, 0.61],
+            [-0.8, 0.61]
+          ],
+          "pads": [
+            {
+              "pad_id": "Pi",
+              "pad_number": "Pi",
+              "net": "P",
+              "rel_x_mm": -0.6,
+              "rel_y_mm": -0.4,
+              "width_mm": 0.35,
+              "height_mm": 0.35,
+              "layer_id": 1
+            },
+            {
+              "pad_id": "Ni",
+              "pad_number": "Ni",
+              "net": "N",
+              "rel_x_mm": -0.6,
+              "rel_y_mm": 0.4,
+              "width_mm": 0.35,
+              "height_mm": 0.35,
+              "layer_id": 1
+            },
+            {
+              "pad_id": "Po",
+              "pad_number": "Po",
+              "net": "P",
+              "rel_x_mm": 0.6,
+              "rel_y_mm": -0.4,
+              "width_mm": 0.35,
+              "height_mm": 0.35,
+              "layer_id": 1
+            },
+            {
+              "pad_id": "No",
+              "pad_number": "No",
+              "net": "N",
+              "rel_x_mm": 0.6,
+              "rel_y_mm": 0.4,
+              "width_mm": 0.35,
+              "height_mm": 0.35,
+              "layer_id": 1
+            }
+          ]
+        },
+        {
+          "id": "C",
+          "designator": "C",
+          "x_mm": 5,
+          "y_mm": 3.6,
+          "locked": true,
+          "courtyard_polygon_mm": [
+            [-0.21, -0.61],
+            [0.21, -0.61],
+            [0.21, 0.61],
+            [-0.21, 0.61]
+          ],
+          "pads": [
+            {
+              "pad_id": "P",
+              "pad_number": "P",
+              "net": "P",
+              "rel_x_mm": 0,
+              "rel_y_mm": 0.4,
+              "width_mm": 0.35,
+              "height_mm": 0.35,
+              "layer_id": 1
+            },
+            {
+              "pad_id": "N",
+              "pad_number": "N",
+              "net": "N",
+              "rel_x_mm": 0,
+              "rel_y_mm": -0.4,
+              "width_mm": 0.35,
+              "height_mm": 0.35,
+              "layer_id": 1
+            }
+          ]
+        }
+      ],
+      "active_copper_layers": [
+        1
+      ],
+      "default_clearance_mm": 0.15,
+      "geometry_regions": [
+        {
+          "kind": "board_outline",
+          "region_id": "rim",
+          "outer_ring_mm": [
+            [0, 0],
+            [14, 0],
+            [14, 8],
+            [0, 8]
+          ]
+        }
+      ]
+    },
+    "placement": {},
+    "time_budget_s": 5,
+    "contract": {
+      "net_classes": [
+        {
+          "name": "paired",
+          "nets": [
+            "P",
+            "N"
+          ],
+          "width_mm": 0.15,
+          "clearance_mm": 0.15
+        }
+      ],
+      "diff_pairs": [
+        {
+          "name": "chain",
+          "positive_net": "P",
+          "negative_net": "N",
+          "max_vias": 0,
+          "width_mm": 0.15,
+          "gap_mm": 0.15,
+          "stages": [
+            {
+              "comp_id": "A",
+              "designator": "A",
+              "endpoint_refs": [
+                {
+                  "comp_id": "A",
+                  "designator": "A",
+                  "pad_id": "P1",
+                  "pad_number": "P1",
+                  "net": "P",
+                  "role": "diff_pos_out"
+                },
+                {
+                  "comp_id": "A",
+                  "designator": "A",
+                  "pad_id": "N1",
+                  "pad_number": "N1",
+                  "net": "N",
+                  "role": "diff_neg_out"
+                }
+              ]
+            },
+            {
+              "comp_id": "B",
+              "designator": "B",
+              "endpoint_refs": [
+                {
+                  "comp_id": "B",
+                  "designator": "B",
+                  "pad_id": "Pi",
+                  "pad_number": "Pi",
+                  "net": "P",
+                  "role": "diff_pos_in"
+                },
+                {
+                  "comp_id": "B",
+                  "designator": "B",
+                  "pad_id": "Ni",
+                  "pad_number": "Ni",
+                  "net": "N",
+                  "role": "diff_neg_in"
+                },
+                {
+                  "comp_id": "B",
+                  "designator": "B",
+                  "pad_id": "Po",
+                  "pad_number": "Po",
+                  "net": "P",
+                  "role": "diff_pos_out"
+                },
+                {
+                  "comp_id": "B",
+                  "designator": "B",
+                  "pad_id": "No",
+                  "pad_number": "No",
+                  "net": "N",
+                  "role": "diff_neg_out"
+                }
+              ]
+            },
+            {
+              "comp_id": "C",
+              "designator": "C",
+              "endpoint_refs": [
+                {
+                  "comp_id": "C",
+                  "designator": "C",
+                  "pad_id": "P",
+                  "pad_number": "P",
+                  "net": "P",
+                  "role": "diff_pos_in"
+                },
+                {
+                  "comp_id": "C",
+                  "designator": "C",
+                  "pad_id": "N",
+                  "pad_number": "N",
+                  "net": "N",
+                  "role": "diff_neg_in"
+                }
+              ]
+            }
+          ],
+          "endpoint_refs": []
+        }
+      ]
+    }
+  },
+  "lands": {
+    "board": {
+      "components": [
+        {
+          "id": "A",
+          "designator": "A",
+          "x_mm": 1.5,
+          "y_mm": 4,
+          "locked": true,
+          "courtyard_polygon_mm": [
+            [-0.21, -1.4],
+            [0.21, -1.4],
+            [0.21, 1.4],
+            [-0.21, 1.4]
+          ],
+          "pads": [
+            {
+              "pad_id": "P1",
+              "pad_number": "P1",
+              "net": "P",
+              "rel_x_mm": 0,
+              "rel_y_mm": -1.2,
+              "width_mm": 0.35,
+              "height_mm": 0.35,
+              "layer_id": 1
+            },
+            {
+              "pad_id": "N1",
+              "pad_number": "N1",
+              "net": "N",
+              "rel_x_mm": 0,
+              "rel_y_mm": -0.4,
+              "width_mm": 0.35,
+              "height_mm": 0.35,
+              "layer_id": 1
+            },
+            {
+              "pad_id": "P2",
+              "pad_number": "P2",
+              "net": "P",
+              "rel_x_mm": 0,
+              "rel_y_mm": 0.4,
+              "width_mm": 0.35,
+              "height_mm": 0.35,
+              "layer_id": 1
+            },
+            {
+              "pad_id": "N2",
+              "pad_number": "N2",
+              "net": "N",
+              "rel_x_mm": 0,
+              "rel_y_mm": 1.2,
+              "width_mm": 0.35,
+              "height_mm": 0.35,
+              "layer_id": 1
+            }
+          ]
+        },
+        {
+          "id": "B",
+          "designator": "B",
+          "x_mm": 9,
+          "y_mm": 4,
+          "locked": true,
+          "courtyard_polygon_mm": [
+            [-0.8, -0.61],
+            [0.8, -0.61],
+            [0.8, 0.61],
+            [-0.8, 0.61]
+          ],
+          "pads": [
+            {
+              "pad_id": "Pi",
+              "pad_number": "Pi",
+              "net": "P",
+              "rel_x_mm": -0.6,
+              "rel_y_mm": -0.4,
+              "width_mm": 0.35,
+              "height_mm": 0.35,
+              "layer_id": 1
+            },
+            {
+              "pad_id": "Ni",
+              "pad_number": "Ni",
+              "net": "N",
+              "rel_x_mm": -0.6,
+              "rel_y_mm": 0.4,
+              "width_mm": 0.35,
+              "height_mm": 0.35,
+              "layer_id": 1
+            },
+            {
+              "pad_id": "Po",
+              "pad_number": "Po",
+              "net": "P",
+              "rel_x_mm": 0.6,
+              "rel_y_mm": -0.4,
+              "width_mm": 0.35,
+              "height_mm": 0.35,
+              "layer_id": 1
+            },
+            {
+              "pad_id": "No",
+              "pad_number": "No",
+              "net": "N",
+              "rel_x_mm": 0.6,
+              "rel_y_mm": 0.4,
+              "width_mm": 0.35,
+              "height_mm": 0.35,
+              "layer_id": 1
+            }
+          ]
+        },
+        {
+          "id": "C",
+          "designator": "C",
+          "x_mm": 12,
+          "y_mm": 4,
+          "locked": true,
+          "courtyard_polygon_mm": [
+            [-0.21, -0.61],
+            [0.21, -0.61],
+            [0.21, 0.61],
+            [-0.21, 0.61]
+          ],
+          "pads": [
+            {
+              "pad_id": "P",
+              "pad_number": "P",
+              "net": "P",
+              "rel_x_mm": 0,
+              "rel_y_mm": -0.4,
+              "width_mm": 0.35,
+              "height_mm": 0.35,
+              "layer_id": 1
+            },
+            {
+              "pad_id": "N",
+              "pad_number": "N",
+              "net": "N",
+              "rel_x_mm": 0,
+              "rel_y_mm": 0.4,
+              "width_mm": 0.35,
+              "height_mm": 0.35,
+              "layer_id": 1
+            }
+          ]
+        }
+      ],
+      "active_copper_layers": [
+        1
+      ],
+      "default_clearance_mm": 0.15,
+      "geometry_regions": [
+        {
+          "kind": "board_outline",
+          "region_id": "rim",
+          "outer_ring_mm": [
+            [0, 0],
+            [14, 0],
+            [14, 8],
+            [0, 8]
+          ]
+        }
+      ]
+    },
+    "placement": {},
+    "time_budget_s": 5,
+    "contract": {
+      "net_classes": [
+        {
+          "name": "paired",
+          "nets": [
+            "P",
+            "N"
+          ],
+          "width_mm": 0.15,
+          "clearance_mm": 0.15
+        }
+      ],
+      "diff_pairs": [
+        {
+          "name": "chain",
+          "positive_net": "P",
+          "negative_net": "N",
+          "max_vias": 0,
+          "width_mm": 0.15,
+          "gap_mm": 0.15,
+          "stages": [
+            {
+              "comp_id": "A",
+              "designator": "A",
+              "endpoint_refs": [
+                {
+                  "comp_id": "A",
+                  "designator": "A",
+                  "pad_id": "P1",
+                  "pad_number": "P1",
+                  "net": "P",
+                  "role": "diff_pos_out"
+                },
+                {
+                  "comp_id": "A",
+                  "designator": "A",
+                  "pad_id": "N1",
+                  "pad_number": "N1",
+                  "net": "N",
+                  "role": "diff_neg_out"
+                }
+              ]
+            },
+            {
+              "comp_id": "B",
+              "designator": "B",
+              "endpoint_refs": [
+                {
+                  "comp_id": "B",
+                  "designator": "B",
+                  "pad_id": "Pi",
+                  "pad_number": "Pi",
+                  "net": "P",
+                  "role": "diff_pos_in"
+                },
+                {
+                  "comp_id": "B",
+                  "designator": "B",
+                  "pad_id": "Ni",
+                  "pad_number": "Ni",
+                  "net": "N",
+                  "role": "diff_neg_in"
+                },
+                {
+                  "comp_id": "B",
+                  "designator": "B",
+                  "pad_id": "Po",
+                  "pad_number": "Po",
+                  "net": "P",
+                  "role": "diff_pos_out"
+                },
+                {
+                  "comp_id": "B",
+                  "designator": "B",
+                  "pad_id": "No",
+                  "pad_number": "No",
+                  "net": "N",
+                  "role": "diff_neg_out"
+                }
+              ]
+            },
+            {
+              "comp_id": "C",
+              "designator": "C",
+              "endpoint_refs": [
+                {
+                  "comp_id": "C",
+                  "designator": "C",
+                  "pad_id": "P",
+                  "pad_number": "P",
+                  "net": "P",
+                  "role": "diff_pos_in"
+                },
+                {
+                  "comp_id": "C",
+                  "designator": "C",
+                  "pad_id": "N",
+                  "pad_number": "N",
+                  "net": "N",
+                  "role": "diff_neg_in"
+                }
+              ]
+            }
+          ],
+          "endpoint_refs": [
+            {
+              "comp_id": "A",
+              "designator": "A",
+              "pad_id": "P2",
+              "pad_number": "P2",
+              "net": "P"
+            },
+            {
+              "comp_id": "A",
+              "designator": "A",
+              "pad_id": "N2",
+              "pad_number": "N2",
+              "net": "N"
+            }
+          ]
+        }
+      ]
+    }
+  }
+}

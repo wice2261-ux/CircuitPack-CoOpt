@@ -49,6 +49,21 @@ class SpatialLockConstraint(BaseModel):
     zone_bbox: BBox2D | None = None
 
 
+class NeckDownPolicy(BaseModel):
+    min_width_mm: float = Field(gt=0)
+    max_length_mm: float = Field(gt=0)
+    min_clearance_mm: float | None = Field(default=None, ge=0)
+    scope: Literal["pad_entry"] = "pad_entry"
+    provenance: str = ""
+
+
+class WidthProfile(BaseModel):
+    nominal_width_mm: float = Field(gt=0)
+    neck_down: NeckDownPolicy | None = None
+    enforcement: Literal["strict", "advisory"] = "strict"
+    provenance: str = ""
+
+
 class NetClassConstraint(BaseModel):
     name: str
     nets: list[str]
@@ -56,6 +71,7 @@ class NetClassConstraint(BaseModel):
     clearance_mm: float
     via_drill_mm: float = 0.3
     via_diameter_mm: float = 0.6
+    width_profile: WidthProfile | None = None
 
 
 class ConstraintContract(BaseModel):

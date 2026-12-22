@@ -193,6 +193,18 @@ def test_routing_rejects_nonrouting_lines_and_inactive_layers(tmp_path, kind, pa
     assert pcb.read_bytes() == original
 
 
+def test_v2_bridge_excludes_disabled_inner_copper(tmp_path):
+    from cpco.engines.coopt_v2_bridge import board_v1_to_v2
+
+    pcb = tmp_path / "stack.epcb2"
+    pcb.write_text("\n".join([
+        record("DOCHEAD", {"docType": "PCB"}),
+        *(record("LAYER", {"layerType": "SIGNAL", "use": lid != 15}, ["LAYER", lid])
+          for lid in (1, 15, 16, 17, 2)),
+    ]), encoding="utf-8")
+    assert board_v1_to_v2(load_board(pcb)).active_copper_layers == [1, 16, 17, 2]
+
+
 def test_bottom_pad_fallback_and_pair_with_one_annotated_net(tmp_path):
     pcb = tmp_path / "bottom.epcb2"
     lines = [

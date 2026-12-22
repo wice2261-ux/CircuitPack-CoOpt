@@ -126,7 +126,9 @@ def _load_engine(spec: str, base: type[EngineT], bridge: type[EngineT]) -> Engin
 
 
 def load_placement_engine(spec: str) -> PlacementEngine:
-    if spec in ("builtin", "default"):
+    if spec in ("builtin", "default", "coopt_v2", "cpsat"):
+        spec = "cpco.engines.coopt_v2_bridge:CoOptV2PlacementEngine"
+    elif spec in ("minimal", "mvp"):
         spec = "cpco.engines.placer:MinimalPlacementEngine"
     elif spec == "identity":
         return IdentityPlacementEngine()
@@ -134,7 +136,9 @@ def load_placement_engine(spec: str) -> PlacementEngine:
 
 
 def load_routing_engine(spec: str) -> RoutingEngine:
-    if spec in ("builtin", "default"):
+    if spec in ("builtin", "default", "coopt_v2", "rust"):
+        spec = "cpco.engines.coopt_v2_bridge:CoOptV2RoutingEngine"
+    elif spec in ("minimal", "mvp"):
         spec = "cpco.engines.router:MinimalRoutingEngine"
     elif spec == "passthrough":
         return PassthroughRoutingEngine()
