@@ -223,7 +223,7 @@ def _coopt_cli(args: argparse.Namespace) -> tuple[dict, str]:
         args.project_path, contract_path=args.constraints, placement_engine_spec=args.placement_engine,
         routing_engine_spec=args.routing_engine, max_iterations=args.iterations, out_dir=args.out_dir,
         write_back=args.write_back, replace_unlocked_routes=not args.keep_existing_routes,
-        emit_report_html=not args.no_report, run_validate=args.validate,
+        emit_report_html=not args.no_report, run_validate=args.validate, run_native_drc=args.native_drc,
         time_budget_s=args.time_budget, placer_mode=args.placer, repour_mode=args.repour,
         agent_mode=args.agent_mode, agent_intents=tuple(args.agent_intent),
         review_rounds=args.review_rounds, agent_harness_dir=args.agent_harness_dir,
@@ -243,6 +243,10 @@ def _coopt_cli(args: argparse.Namespace) -> tuple[dict, str]:
             f"Re-pour  {report.repour_summary.get('status')} "
             f"(agree={report.repour_summary.get('connectivity_agreement')})"
         )
+    if report.native_drc_summary:
+        drc = report.native_drc_summary
+        lines.append(f"Native PCB_Drc  {drc['native_drc_status']} | {drc['error_count']} errors, "
+                     f"{drc['warning_count']} warnings")
     if report.agent_loop:
         al = report.agent_loop
         lines.append(
@@ -289,7 +293,8 @@ def _benchmark_cli(args: argparse.Namespace) -> tuple[dict, str]:
 def _drc_cli(args: argparse.Namespace) -> tuple[dict, str]:
     from .eprj3 import run_pcb_drc
 
-    report = run_pcb_drc(args.path, contract_path=args.constraints, attempt_native=not args.no_native)
+    report = run_pcb_drc(args.path, contract_path=args.constraints, attempt_native=not args.no_native,
+                         allow_headless=args.headless)
     lines = [
         f"PCB  {report.pcb_path}",
         f"Native PCB_Drc  {report.native_drc_status} — {report.native_drc_note}",
@@ -380,6 +385,7 @@ def _parser() -> argparse.ArgumentParser:
     coopt.add_argument("--keep-existing-routes", action="store_true")
     coopt.add_argument("--no-report", action="store_true")
     coopt.add_argument("--validate", action="store_true")
+    coopt.add_argument("--native-drc", action="store_true", help="Check the written PCB in an isolated headless project")
     coopt.set_defaults(handler=_coopt_cli)
 
     benchmark = commands.add_parser("benchmark", help="Compare placement and routing engine candidates")
@@ -397,6 +403,7 @@ def _parser() -> argparse.ArgumentParser:
     drc.add_argument("path", type=Path, metavar="PROJECT_OR_PCB")
     drc.add_argument("--constraints", type=Path)
     drc.add_argument("--no-native", action="store_true")
+    drc.add_argument("--headless", action="store_true", help="Allow an isolated native check when no matching tab is open")
     drc.set_defaults(handler=_drc_cli)
 
     for command in (doctor, importer, inspect, validate, decompile, install, export, selector, compiler, coopt,

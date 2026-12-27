@@ -53,3 +53,25 @@ cpco benchmark benchmarks/boards/BoardA_USB_Power/BoardA_USB_Power.eprj3 \
 ```
 
 后续接入满血摆放/布线求解引擎时，只需按上述协议指定 `--placement-engine` / `--routing-engine`（或替换 `builtin` 默认指向），无需改动协同调度器、`.eprj3` 读写器、验收案例或可视化看板。
+
+## 四、FreeRouting 布线插件（Specctra DSN / SES）
+
+[FreeRoutingSPIEngine](freerouting_spi_router.py) 需要可执行的 `lceda-pro`、FreeRouting CLI 和包含 PCB 的文件夹工程（`.eprj3`）。插件在临时副本中应用摆放方案、清理未锁定的布线、导出 DSN，再导入 FreeRouting 生成的 SES，按需重建铺铜。它从保存后的 PCB 读取走线和过孔，并用铜连接性审计生成未布通网络列表。临时工程、DSN、SES 和日志随本次调用清理。
+
+在已安装本项目的 PowerShell 环境中运行。把两个路径替换为实际位置。Python 构造参数 `freerouting_exe` 优先，其次是环境变量。两者均未设置时依次从 `PATH` 查找 `freerouting-cli` 和 `freerouting`。
+
+```powershell
+$env:CPCO_FREEROUTING_EXE = (Resolve-Path './tools/freerouting-cli.exe').Path
+$project = (Resolve-Path './project/design.eprj3').Path
+
+# 使用完整 Python SPI 名称
+cpco coopt $project --placement-engine identity --routing-engine plugins_examples.freerouting_spi_router:FreeRoutingSPIEngine --iterations 1 --out-dir ./out_free --validate
+
+# 固定摆放，使用别名 freerouting 与 builtin 对比
+cpco benchmark $project --candidate 'builtin|identity|builtin' --candidate 'freerouting|identity|freerouting' --iterations 1 --out-dir ./bench_free --validate
+
+# JSON 文件接口，输入 RoutingRequest，输出 RoutingOutput
+python -m plugins_examples.freerouting_spi_router --input request.json --output result.json
+```
+
+也可以把 `--routing-engine` 设为 `"cmd:python -m plugins_examples.freerouting_spi_router --input {input} --output {output}"`。通用子进程接口默认超时为 60 秒，较大工程建议直接使用 Python 插件（默认 `max_passes=50`、`timeout_s=180`）。Windows 上请串行执行各命令，全部完成后运行 `lceda-pro stop`。验收时请分别查看格式校验错误数、未布通网络和原生 DRC 结果。

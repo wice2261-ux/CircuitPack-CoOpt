@@ -142,6 +142,8 @@ def load_routing_engine(spec: str) -> RoutingEngine:
         spec = "cpco.engines.router:MinimalRoutingEngine"
     elif spec == "passthrough":
         return PassthroughRoutingEngine()
+    elif spec == "freerouting":
+        spec = "plugins_examples.freerouting_spi_router:FreeRoutingSPIEngine"
     return _load_engine(spec, RoutingEngine, SubprocessRoutingEngine)
 
 

@@ -1,12 +1,15 @@
-"""Check stored PCB geometry and optionally run DRC in the visible editor."""
+"""Check stored PCB geometry and optionally run visible or isolated native DRC."""
 
+from collections import Counter
 import json
 from pathlib import Path
-from typing import Literal
+from tempfile import TemporaryDirectory
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
 from .cli_bridge import LcedaCli, LcedaCliError
+from .headless import ready_session, stage_project
 from .reader import load_board, resolve_project_files
 from .stream import RecordStream
 
@@ -78,6 +81,9 @@ def _format_violations(value: dict) -> list[DrcViolation]:
 
 def _native_violations(result: object) -> list[DrcViolation]:
     # getDrcResult() exposes the violation count and completion state independently.
+    if (isinstance(result, dict) and result.get("state") == "passed"
+            and result.get("totalCount") == 0 and result.get("violations") is None):
+        result = {**result, "violations": []}
     if (not isinstance(result, dict) or result.get("state") not in ("passed", "failed")
             or result.get("failedItems") != 0 or not isinstance(result.get("violations"), list)
             or len(result["violations"]) != result.get("totalCount")
@@ -149,6 +155,48 @@ return await eda.pcb_Drc.getDrcResult();
         return
 
 
+def _run_headless(cli: LcedaCli, path: Path, pcb: Path, report: DrcReport, timeout_s: float) -> None:
+    if path.suffix.lower() == ".eprj3":
+        project = path
+    else:
+        parent = path.parent.parent if path.parent.name.lower() == "pcb" else path.parent
+        projects = list(parent.glob("*.eprj3"))
+        if len(projects) != 1:
+            report.native_drc_note = "Headless PCB_Drc requires one matching .eprj3 project for this PCB."
+            return
+        project = projects[0]
+    with TemporaryDirectory(prefix="cpco-drc-") as folder:
+        root = Path(folder)
+        staged, _ = stage_project(project, root, pcb)
+        with ready_session(cli, staged, root, timeout_s) as invoke:
+            result = invoke("""
+await eda.pcb_Drc.check(false, false, true);
+return await eda.pcb_Drc.getDrcResult();
+""")
+        report.violations.extend(_native_violations(result))
+    report.native_drc_available = True
+    report.native_drc_status = "executed"
+    report.native_drc_note = "Native PCB_Drc checked an isolated headless project copy."
+
+
+def summarize_native_drc(report: DrcReport) -> dict[str, Any]:
+    """Keep native findings separate from stream and geometry diagnostics."""
+    native = [v for v in report.violations if v.source == "native_pcb_drc"]
+    severity = Counter(v.severity for v in native)
+    return {
+        "native_drc_status": report.native_drc_status,
+        "native_drc_available": report.native_drc_available,
+        "native_drc_note": report.native_drc_note,
+        "error_count": severity["error"],
+        "warning_count": severity["warning"],
+        "counts_by_code": dict(Counter(v.code for v in native)),
+        "affected_refs": sorted({ref for v in native for ref in v.refs}),
+        "error_refs": sorted({ref for v in native if v.severity == "error" for ref in v.refs}),
+        "sample_messages": list(dict.fromkeys(f"{v.code}: {v.message}" for v in native))[:10],
+        "passed": report.native_drc_available and report.native_drc_status == "executed" and not severity["error"],
+    }
+
+
 def run_pcb_drc(
     project_or_pcb_path: str | Path,
     *,
@@ -156,10 +204,20 @@ def run_pcb_drc(
     cli: LcedaCli | None = None,
     attempt_native: bool = True,
     strict: bool = False,
+    allow_headless: bool = False,
+    headless_timeout_s: float = 90.0,
+    pcb_override: str | Path | None = None,
 ) -> DrcReport:
     """Run format validation and a geometric precheck, plus native DRC when available."""
     path = Path(project_or_pcb_path).resolve()
     pcb = resolve_project_files(path)["pcb_path"] if path.suffix.lower() == ".eprj3" else path
+    if pcb_override is not None:
+        pcb = Path(pcb_override).resolve(strict=True)
+        if pcb.suffix.lower() != ".epcb2":
+            raise ValueError("Expected an .epcb2 override")
+        default_contract = path.with_name("cpco_constraints.json")
+        if contract_path is None and default_contract.is_file():
+            contract_path = default_contract
     report = DrcReport(
         project_path=str(path), pcb_path=str(pcb), native_drc_available=False,
         native_drc_status="editor_disconnected", passed=False,
@@ -167,13 +225,14 @@ def run_pcb_drc(
             "Open the matching .eprj3 project in JLCEDA Pro and focus its PCB tab to run native PCB_Drc."
             if attempt_native else "Native PCB_Drc was disabled for this run."
         ),
-        pre_drc_summary=_geometric_check(path, contract_path),
+        pre_drc_summary=_geometric_check(pcb if pcb_override is not None else path, contract_path),
     )
     report.violations.extend(
         DrcViolation(source="geometric_pre_drc", severity="error", code=key.upper(), message=f"{message} ({count})")
         for key, message in _GEOMETRIC_CHECKS if (count := report.pre_drc_summary[key])
     )
-    cli = cli if cli is not None else LcedaCli()
+    if cli is None:
+        cli = LcedaCli(timeout=headless_timeout_s) if allow_headless else LcedaCli()
     if not cli.executable:
         report.native_drc_status = "cli_unavailable"
         report.native_drc_note = "Install the JLCEDA Pro desktop CLI for stream validation and native PCB_Drc."
@@ -184,7 +243,13 @@ def run_pcb_drc(
         report.violations.extend(_format_violations(validation))
         if attempt_native:
             try:
-                _run_native(cli, path, pcb, report)
+                # A visible source tab never represents an override, even with the same UUID.
+                if pcb_override is None:
+                    _run_native(cli, path, pcb, report)
+                elif not allow_headless:
+                    report.native_drc_note = "An isolated PCB override requires allow_headless=True."
+                if allow_headless and report.native_drc_status == "editor_disconnected":
+                    _run_headless(cli, path, pcb, report, headless_timeout_s)
             except (LcedaCliError, OSError, ValueError) as exc:
                 report.native_drc_status = "error"
                 report.native_drc_note = str(exc)

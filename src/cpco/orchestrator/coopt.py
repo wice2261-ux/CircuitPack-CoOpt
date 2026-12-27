@@ -55,6 +55,14 @@ class CoOptReport(BaseModel):
     endpoint_connectivity_ratio: float | None = None
     repour_summary: dict[str, Any] | None = None
     agent_loop: dict[str, Any] | None = None
+    native_drc_summary: dict[str, Any] | None = None
+
+
+def _check_written_pcb(project: Path, pcb: Path) -> dict[str, Any]:
+    from cpco.eprj3.drc_bridge import run_pcb_drc, summarize_native_drc
+
+    report = run_pcb_drc(project, pcb_override=pcb, attempt_native=True, allow_headless=True)
+    return summarize_native_drc(report)
 
 
 def _update_poses(board: BoardIR, placement: PlacementPlan, contract: ConstraintContract) -> None:
@@ -215,6 +223,7 @@ def _run_coopt_v2_pipeline(
     llm_responder: Any,
     started: float,
     derived_contract: bool = False,
+    run_native_drc: bool = False,
 ) -> CoOptReport:
     """Execute the full CoOpt-v2 Python/Rust engine + native re-pour + 3-stage Agent loop."""
     from cpco.engines.coopt_v2_bridge import (
@@ -459,6 +468,7 @@ def _run_coopt_v2_pipeline(
     final_audit, repour_info, val_summary, written_path = _materialize_and_audit(
         winner, pcb_dest, contract_v2,
     )
+    native_summary = _check_written_pcb(project_path, pcb_dest) if run_native_drc and pcb_dest else None
 
     if agent_summary is not None:
         mid_stages, mid_waivers = summarize_midstream_advisor(advisor, agent_mode)
@@ -481,8 +491,10 @@ def _run_coopt_v2_pipeline(
     for _ in range(review_rounds):
         if agent_summary is None or shared_client is None:
             break
+        review_routes = _published_routes(winner.routing.result) if native_summary else winner.routing.result
         decision, rev_rec, revised_contract = review_downstream_audit(
-            working_v2, winner.placement, winner.routing.result, contract_v2, final_audit,
+            working_v2, winner.placement, review_routes,
+            contract_v2, final_audit, native_drc_summary=native_summary,
             mode=agent_mode, client=shared_client, repour_summary=repour_info,
             validation_errors=val_summary["error"] if val_summary is not None else None,
             harness_dir=agent_harness_dir,
@@ -490,7 +502,8 @@ def _run_coopt_v2_pipeline(
         agent_summary.stages.append(rev_rec)
         agent_summary.downstream_verdict = decision.verdict
         agent_summary.downstream_rationale = decision.rationale
-        if revised_contract is not None and final_audit.unconnected_endpoints:
+        native_errors = (native_summary or {}).get("error_count", 0)
+        if revised_contract is not None and (final_audit.unconnected_endpoints or native_errors):
             agent_summary.downstream_revision_applied = True
             iter2_start = perf_counter()
             rev_budget = max(6.0, min(35.0, time_budget_s * 0.45))
@@ -504,6 +517,13 @@ def _run_coopt_v2_pipeline(
                             or not rev_audit.pin_net_invariant
                             or rev_audit.preserved_feature_violations or rev_audit.locked_copper_violations)
             rev_better = rev_safe and rev_audit.lexicographic_key() < final_audit.lexicographic_key()
+            # Only spend a native check on a revision that passed the physical gate.
+            if rev_better and native_summary is not None and rev_dest is not None:
+                rev_native = _check_written_pcb(project_path, rev_dest)
+                rev_better = (rev_native["native_drc_available"]
+                              and rev_native["error_count"] <= native_summary["error_count"])
+                if rev_better:
+                    native_summary = rev_native
             if rev_better:
                 agent_summary.downstream_revision_improved = True
                 winner = rev_winner
@@ -538,6 +558,7 @@ def _run_coopt_v2_pipeline(
         total_endpoints=final_audit.total_endpoints,
         endpoint_connectivity_ratio=final_audit.endpoint_connectivity_ratio,
         repour_summary=repour_info,
+        native_drc_summary=native_summary,
         agent_loop=agent_summary.model_dump(mode="json") if agent_summary is not None else None,
     )
     if output_dir is not None:
@@ -564,6 +585,7 @@ def run_coopt_project(
     review_rounds: int = 1,
     agent_harness_dir: str | Path | None = None,
     llm_responder: Any = None,
+    run_native_drc: bool = False,
 ) -> CoOptReport:
     started = perf_counter()
     if max_iterations < 1:
@@ -595,7 +617,7 @@ def run_coopt_project(
             placement_engine_spec=placement_engine_spec, routing_engine_spec=routing_engine_spec,
             max_iterations=max_iterations, out_dir=Path(out_dir) if out_dir is not None else None,
             write_back=write_back, replace_unlocked_routes=replace_unlocked_routes,
-            emit_report_html=emit_report_html, run_validate=run_validate,
+            emit_report_html=emit_report_html, run_validate=run_validate, run_native_drc=run_native_drc,
             time_budget_s=time_budget_s, placer_mode=placer_mode, repour_mode=repour_mode,
             agent_mode=agent_mode, agent_intents=tuple(agent_intents),
             review_rounds=review_rounds,
@@ -620,6 +642,8 @@ def run_coopt_project(
         report.writeback_pcb_path = str(destination)
         if run_validate:
             report.validation_summary = LcedaCli().validate_file(destination, lenient=True)["summary"]
+        if run_native_drc:
+            report.native_drc_summary = _check_written_pcb(project, destination)
     report.total_elapsed_ms = (perf_counter() - started) * 1000
 
     if output is not None:

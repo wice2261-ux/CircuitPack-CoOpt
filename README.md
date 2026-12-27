@@ -1,151 +1,177 @@
 # CircuitPack-CoOpt · 电路包与摆布协同引擎
 
-> 面向 **嘉立创 EDA 专业版（`.eprj3` + `lceda-pro` CLI）** 的双向标准化硬件包生态与可插拔多因素摆布协同优化引擎。  
+> 面向 **嘉立创 EDA 专业版（`.eprj3` + `lceda-pro` CLI）** 的双向标准化硬件包生态、Python/Rust 双核跨学科摆布协同求解引擎，以及开放 Engine SPI 插件框架。  
 > 参赛话题：`#嘉立创EDA AI生态热身赛`
 
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB.svg)](pyproject.toml)
-[![JLCEDA Pro](https://img.shields.io/badge/JLCEDA_Pro-4.1.118%2B-1D5EFF.svg)](https://lceda.cn/page/download)
+[![Rust](https://img.shields.io/badge/Rust-CoOpt_Router_RS-DEA584.svg)](nextgen_engine/rust/coopt-router-rs)
+[![JLCEDA Pro](https://img.shields.io/badge/JLCEDA_Pro-4.1.126%2B-1D5EFF.svg)](https://lceda.cn/page/download)
 
 ---
 
-## 一、项目背景与设计理念
+## 一、项目背景与核心架构
 
-在基于嘉立创 EDA 专业版的硬件研发中，开源工程复用与 PCB 摆布之间长期存在断层：
+在基于嘉立创 EDA 专业版的硬件研发中，开源工程复用与 PCB 摆布之间长期存在两大断层：
 
-1. **开源参考难以标准化流转**：现有 AI 工具阅读参考工程后多停留于文字总结，难以把电源、USB、传感器等成熟子电路连同其隐含物理约束（去耦电容距离、差分对穿通顺序、禁布区、刚性紧凑排布）提取为自包含模块；作者在开源发布时也缺少主动打包标准模块的工具。
-2. **PCB 摆放与布线割裂**：传统自动布局/布线缺少电路语义与多维约束；纯大模型逐点生成版图则 Token 开销高且几何可靠性不足。
+1. **开源参考难以标准化流转**：现有 AI 工具阅读参考工程后多停留于文字总结，难以把电源、USB、传感器等成熟子电路连同其隐含物理约束（去耦电容距离、差分对穿通顺序、禁布区、刚性紧凑排布）提取为自包含模块；开源作者发布时也缺少一键勾选并打包标准模块的工具。
+2. **PCB 摆放与布线割裂**：传统自动布局/布线缺乏电路语义与多维约束；而纯靠大模型逐点“许愿式”画板则 Token 开销极高、几何合法性难以保证。
 
-**CircuitPack-CoOpt** 采用 **「AI 语义提取与约束编译 + 确定性可插拔摆布协同求解」** 架构，在不擅自篡改原原理图引脚连接的前提下，以统一 **中间表示（`BoardIR`）** 和 **多维约束契约（`ConstraintContract`）** 贯通模块复用与 2/4 层 PCB 摆布双向协同闭环。
+**CircuitPack-CoOpt** 采用 **「纯 0-Token 确定性 Python/Rust 双核求解托底 + 低 Token 三段式 Agent 语义编译与冲突仲裁 + 独立物理审计与原生重铺门禁」** 架构，全程严守原原理图引脚网络、绝不擅自改引脚：
 
 ```mermaid
 flowchart LR
-    A[".epro2 / .eprj3<br/>+ 自然语言约束"] --> B["双向硬件包 (.hwpack)<br/>导入反编译 ↔ 导出主动打包"]
-    B --> C["BoardIR +<br/>ConstraintContract"]
-    C --> D["CoOpt 协同调度器"]
-    D <-->|"PlacementEngine SPI"| E["多因素摆放引擎<br/>(rigid/elastic 宏块)"]
-    D <-->|"RoutingEngine SPI"| F["2/4 层分层布线引擎<br/>+ RoutingFeedback"]
-    D --> G[".epcb2 无损回写 +<br/>lceda-pro format validate"]
+    A[".epro2 / .eprj3<br/>+ 自然语言约束"] --> B["双向硬件包 (.hwpack)<br/>反编译 ↔ 无冲突装包 ↔ 勾选发布"]
+    B --> C["BoardIRv2 +<br/>ConstraintContract"]
+    C -->|"Stage 1 上游语义编译<br/>(off / rule / api / harness)"| D["CoOpt-v2 双向协同调度器<br/>(OR-Tools CP-SAT + 反事实局部联立)"]
+    D <-->|"PlacementEngine / RoutingEngine SPI"| E["Rust 核心路由器 (coopt-router-rs)<br/>软重叠协商 PathFinder · 影子定价<br/>连续推挤 · 负空间密度场 · 原子交换链"]
+    D <-->|"Stage 2 中游冲突仲裁<br/>(两级 Advisor)"| F["物理证据边界 (U/L 双层近似)"]
+    D --> G[".epcb2 无损回写 +<br/>lceda-pro 原生重铺 / format validate / PCB_Drc"]
+    G -->|"Stage 3 下游审计与单调防退化修订"| D
 ```
 
----
-
-## 二、核心特性与里程碑路线图
-
-| 里程碑 | 状态 | 核心交付内容 |
-| :--- | :---: | :--- |
-| **M0 · 底座与协议层** | ✅ 已完成 | `BoardIR`、`ConstraintContract`（6 类约束原语 + `rigid`/`elastic` 模式）、开放 `Engine SPI`（Python + 跨语言 JSON CLI）、`.eprj3` 无损读写器、`lceda-pro` CLI 桥接与 `pytest` 回归套件 |
-| **M1 · 双向硬件包 `#4`** | ✅ 已完成 | 子电路图聚类反编译、自包含 `.hwpack`（`slice.esch2` 零错误校验）、无冲突 SCH/PCB 同步装包（位号/ID/内部网络隔离）、导出主动勾选打包、单文件交互式 HTML 勾选器与双模自然语言约束编译器 |
-| **M2 · 多因素摆放引擎（最小可插拔闭环）** | ✅ 已跑通（基线） | 纯标准库 `MinimalPlacementEngine`（`rigid`/`elastic` 宏块、禁布区/板边/单面约束、去耦贴近与 `RoutingFeedback` 推力/边缘微调响应），已接入 `Engine SPI` 随时可热插拔升级满血引擎 |
-| **M3 · 摆布双向协同 `#1`（最小可插拔闭环）** | ✅ 已跑通（基线） | 2/4 层极简 `MinimalRoutingEngine` + 完整 `CoOptOrchestrator` 双向闭环 + `.epcb2` 替换回写（清理旧泪滴，`lceda-pro` 0 错误）+ 单文件交互式 HTML 迭代看板 `report.html` |
-| **M4 · 插件生态与四大案例** | ✅ 已完成 | Python 与跨语言 JSON CLI 示例插件、`cpco benchmark` 横向评测与交互式 `benchmark.html`、`cpco drc` 原生 DRC/预检桥接、3 块全 0 错误真实基准板 × 4 个一键验收测试案例 |
-| **M5 · 多模型横向实测** | ⏳ 规划中 | Harness 模式（Codex / Google Antigravity / Trae）与 OpenAI 兼容 API / Ollama 多厂商横向实测报告 |
+### 核心技术亮点（Route A 跨学科状态空间联合求解）
+- **双层近似与物理证据边界（U/L 纪律）**：严格区分放宽近似层 U 与受限搜索层 L，仅基于可靠放宽证据做剪枝，绝不错误拉黑可行解。
+- **稀缺通道影子定价 + 真·软重叠协商 PathFinder**：先通再好（Phase 1 物理可行性与 Phase 2 线长/过孔拉紧严格分离），在 Rust 内核中用拉格朗日稀缺度价格驱动多网络拥塞协商。
+- **力学连续推障与器件反推**：布线阶段连续推挤冲突铜皮并回传结构化 2D 最小范数推力（`force_pushes`），由摆放端自动微移/旋转让出通道。
+- **负空间连续密度场 + 原子有界交换链 + 局部精确联立**：CP-SAT 软走廊预留、Rust 事务级多网资源交换链（`swap.rs`）与局部多块联合精确求解（`local_exact.py`），全部 5 项机制均通过 ON/OFF 消融实验实证准入。
+- **独立物理审计 + 原生无头门禁**：所有成果均经独立 `audit_board_v2` 几何物理审计、`lceda-pro --headless` 原生铺铜重建（`rebuildAllCopperRegions`）、`format validate`（0 error）及可选原生 `PCB_Drc` 复验。
 
 ---
 
-## 三、目标验收表
+## 二、目标验收表与真实完成状态（G1–G6）
 
-| 编号 | 级别 | 权重 | 核心目标 | 量化验收标准 |
+| 编号 | 级别 | 权重 | 核心目标 | 当前状态与实测佐证 |
 | :--- | :---: | :---: | :--- | :--- |
-| **G1** | P0 核心 | 20% | `.eprj3` 读写底座与 CLI 桥接 | 支持 `.epro2` 导入转 `.eprj3`、完整解析 `.esch2`/`.epcb2` 为 `BoardIR`、回写后通过 `lceda-pro format validate`（0 error） |
-| **G2** | P0 核心 | 20% | 双向标准化硬件包与约束契约 | 支持反编译 ≥ 2 类子电路为带约束契约的硬件包、无冲突装包进新工程、自然语言追加约束，且支持导出时主动勾选模块生成开源发布包 |
-| **G3** | P0 核心 | 25% | 多因素摆放 + 摆布双向协同默认引擎 | 严守原原理图引脚；满足背面禁放/禁布区/固定件硬约束，量化优化差分对齐、去耦距离与布通率，展示“布线反馈触发重新摆放”的闭环 |
-| **G4** | P0 核心 | 15% | 开放引擎插件接口（Engine SPI）与评测基准 | 提供标准化 `PlacementEngine` / `RoutingEngine` 接口（Python SPI + JSON CLI 协议）、插件模板及示例插件 Benchmark 对比报告 |
-| **G5** | P0 核心 | 10% | 测试案例与多模型兼容实测 | 仓库含 ≥ 4 个一键可运行测试案例（含正常/异常场景），同一版本实测通过 ≥ 3 家主流大模型厂商并附可复现运行记录 |
-| **G6** | P1 进阶 | 10% | 原生 DRC 闭环与外部布线引擎桥接 | 自动汇总嘉立创原生 `PCB_Drc` 违例辅助二轮修复；可选桥接 1 个外部开源布线引擎作为 SPI 扩展后端 |
+| **G1** | P0 核心 | 20% | `.eprj3` 读写底座与 CLI 桥接 | ✅ **已完成**：`.epro2` 导入、`BoardIRv2` 无损读写、`lceda-pro --headless` 原生重铺与 `format validate` 0 error 全通 |
+| **G2** | P0 核心 | 20% | 双向标准化硬件包与约束契约 | ✅ **已完成**：`case2_hwpack_roundtrip` 全链路通过（反编译 2 包 → 3 次刚/弹性安装 18 SCH/PCB 器件、38 库段、0 警告 → 协同优化 → 勾选导出 4 包 + HTML 选型页） |
+| **G3** | P0 核心 | 25% | 多因素摆放 + 摆布双向协同默认引擎 | ✅ **超额完成**：Python/Rust 双核 CoOpt-v2（M1–M6 + Route A A1–A4），纯 0-Token 在 BoardA/B/C 三板 L5/L7 全部达到 **100% 满连通 + 0 Tier-0 硬违例 + 原生重铺一致** |
+| **G4** | P0 核心 | 15% | 开放引擎插件接口（Engine SPI）与评测基准 | ✅ **已完成**：Python SPI + 跨语言 JSON CLI 协议、`case4_spi_plugin_benchmark` 全绿、L0–L7 阶梯验收与外部公平对照框架 |
+| **G5** | P0 核心 | 10% | 测试案例与多模型兼容实测 | 🔄 **4/4 案例全绿 + 1 家云端实测通过**：4 个官方验收案例 4/4 PASS；已完成 DeepSeek（`deepseek-flash`）真实非估算 Token 三板闭环（18,024 tokens）；支持一键切换 OpenAI 兼容多厂商补充横向记录 |
+| **G6** | P1 进阶 | 10% | 原生 `PCB_Drc` 闭环与外部布线引擎桥接 | ✅ **已完成**：支持 `cpco drc --headless` 与 `cpco coopt --native-drc` 自动汇总原生 `PCB_Drc` 违例驱动二轮修复（实测将 BoardB 原生 DRC 错误 `6 → 4`）；已将 FreeRouting CLI v2.6.0（DSN/SES）封装为标准 SPI 后端（`freerouting`） |
 
 ---
 
-## 四、快速上手（M0 – M4 全流程验收已跑通）
+## 三、真实基准实测数据（无手工夹具、全零格式校验错误）
+
+完整结构化实测归档见 [outputs/route-a-final-report/ROUTE_A_FINAL_REPORT.md](outputs/route-a-final-report/ROUTE_A_FINAL_REPORT.md)（本机测试环境：JLCEDA Pro `4.1.126`、FreeRouting CLI `v2.6.0`、Rust release 单核 vs FreeRouting 20 核多线程）。
+
+### 1. 外部公平对照（L5 纯布线：同清线起点 SHA-256、同规则、同 `audit_board_v2`）
+
+| 基准板 | 引擎 | 状态 | 连通端点 | Tier-0 硬违例 | 真短路 / 最小间距 | 过孔数 | 线长 (mm) | 纯布线耗时 (s) |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **BoardA_USB_Power** | **CoOpt-v2 (0-Token)** | ok | **51/51 (100%)** | **0** | 0 | 12 | **155.7** | **0.34** |
+| **BoardA_USB_Power** | FreeRouting v2.6.0 | ok | 51/51 (100%) | 54 | 0 / 0.1024mm | **4** | 198.1 | 5.16 |
+| **BoardA_USB_Power** | JLCEDA Pro 原生 | timeout | — | — | — | — | — | 30.1（10% 取消） |
+| **BoardB_MCU_Base** | **CoOpt-v2 (0-Token)** | ok | **52/52 (100%)** | **0** | 0 | 13 | **188.1** | **0.59** |
+| **BoardB_MCU_Base** | FreeRouting v2.6.0 | ok | 52/52 (100%) | 108 | 0 / 0.1014mm | **5** | 236.5 | 4.78 |
+| **BoardB_MCU_Base** | JLCEDA Pro 原生 | timeout | — | — | — | — | — | 30.1（93% 取消） |
+| **BoardC_IMU_4L** (4层) | 原板人工设计参考 | ok | 244/244 (100%) | 46 | 0 / 0.1020mm | 149 | 1184.4 | — |
+| **BoardC_IMU_4L** (4层) | **CoOpt-v2 (0-Token)** | ok | **244/244 (100%)** | **0** | 0 | 109 | **891.5–893.3** | 37.39（睿频） |
+| **BoardC_IMU_4L** (4层) | FreeRouting v2.6.0 | ok | 244/244 (100%) | 162 | 0 / 0.1014mm | **76** | 1299.2 | **29.08**（20 核） |
+| **BoardC_IMU_4L** (4层) | JLCEDA Pro 原生 | timeout | — | — | — | — | — | 180.2（3% 取消） |
+
+> **客观说明**：CoOpt-v2 在三板 L5 上均实现 **100% 满连通 + 0 硬/软违例**，总走线长度比 FreeRouting 短 **21%–31%**、比 BoardC 原板人工设计短 **24.6%**（少 40 个过孔）；FreeRouting 在过孔数和 20 核并行纯布线速度上占优（其 Tier-0 均为零真短路的间距/线宽规则差，因导出的 `.dsn` 仅带默认 `10mil/6mil` 规则且实测最小间距约 `0.102mm < 0.15mm`）。在 **L7 摆布协同**中（含 BoardA 原位重叠解叠），CoOpt-v2 三板均达 **100% 满连通 + 0 Tier-0**，JLCEDA Pro 原生布局+布线在同预算内均超时取消。
+
+### 2. 三臂 Agent 闭环实测（`off` 0-Token vs `rule` 确定性 vs 真实云端 `api` DeepSeek）
+
+全部 9 组运行 **`Tier-0 = 0`、`ValErr = 0`**，BoardC 全部通过 **`lceda-pro` 原生重铺一致性验证（`verified(True)`）**：
+
+| 基准板 | 模式 | 连通端点 | 过孔 | 走线长度 (mm) | 调用次数 | 真实 / 估算 Token | 终审裁决 |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
+| **BoardA** | `off` / `rule` | 51/51 (100%) | 11 / 11 | 153.6 / 151.9 | 0 / 2 | 0 / 1,519 (est) | — / approve |
+| **BoardA** | **`api` (deepseek-flash)** | **51/51 (100%)** | **9** | **150.4** | 2 | **3,392 (真实)** | approve |
+| **BoardB** | `off` / **`rule`** | **52/52 (100%)** | 13 → **11** | 187.8 → **145.3 (-22.6%)** | 0 / 4 | 0 / 1,892 (est) | — / approve |
+| **BoardB** | `api` (deepseek-flash) | 52/52 (100%) | 13 | 198.8 | 2 | **4,278 (真实)** | approve |
+| **BoardC** | **`off` / `rule`** | **244/244 (100%)** | 109 / 109 | **891.5 / 891.5** | 0 / 2 | 0 / 3,126 (est) | — / approve |
+| **BoardC** | `api` (deepseek-flash) | 240/244 (98.36%) | 120 | 888.7 | 2 | **10,354 (真实)** | revise_constraints |
+
+### 3. 四大官方验收案例（`benchmarks/run_acceptance.py`）
+- `case1_imu_coopt`：**PASS**（61 器件 4 层 IMU 板，综合分 `0.00 → 58.95`，0 底层器件，0 验证错误）
+- `case2_hwpack_roundtrip`：**PASS**（CircuitPack 反编译 2 包 → 3 次安装 → 协同优化 → 回写校验 → 导出 4 包 + HTML 选型器）
+- `case3_congestion_recovery`：**PASS**（禁布区冲突 `2 → 0`，综合分 `62.36 → 99.21`，0 验证错误）
+- `case4_spi_plugin_benchmark`：**PASS**（3 组 SPI 插件同场评测，`builtin-mvp` 得分 `99.55` 胜出，0 验证错误）
+
+---
+
+## 四、快速上手
 
 ### 1. 环境准备
 - **Python**：`3.11+`
-- **嘉立创 EDA 专业版桌面客户端**：推荐 `v4.1.118+`（建议使用半离线或离线模式读写本地 `.eprj3` 工程，确保 `lceda-pro` 或 `easyeda-pro` 可被检测到）
+- **Rust 工具链**（构建高性能 `coopt-router-rs` 路由内核，零额外在线依赖）：`cargo` `1.75+`
+- **嘉立创 EDA 专业版桌面客户端**：推荐 `v4.1.126+`（半离线/离线模式，确保 `lceda-pro` 可被检测到）
 
-```bash
+```powershell
 python -m venv .venv
-# Windows PowerShell
 .\.venv\Scripts\Activate.ps1
 pip install -e ".[dev]"
+pip install -e ./nextgen_engine
+
+# 编译 Rust 路由内核（离线零警告）
+cargo build --manifest-path nextgen_engine/rust/coopt-router-rs/Cargo.toml --release --offline
 ```
 
 ### 2. 常用 CLI 命令（`cpco`）
 
 ```bash
-# === M0 · 底座解析与格式校验 ===
-# 1. 检测本机嘉立创 EDA 专业版 CLI 状态与运行模式
+# === 1. 底座解析、格式校验与原生 DRC（含 G6 无头模式） ===
 cpco doctor
-
-# 2. 将开源 .epro2 工程自动导入转换为本地 .eprj3 文件夹工程
 cpco import-epro2 path/to/project.epro2 --out-dir ./workspace_projects
+cpco inspect benchmarks/boards/BoardC_IMU_4L/BoardC_IMU_4L.eprj3 --json
+cpco validate benchmarks/boards/BoardC_IMU_4L/pcb/PCB1.epcb2 --lenient
+cpco drc benchmarks/boards/BoardB_MCU_Base/BoardB_MCU_Base.eprj3 --headless --json
 
-# 3. 解析 .eprj3 工程并输出 BoardIR 统计摘要（器件、层数、网络、差分对、禁布区）
-cpco inspect path/to/Project/Project.eprj3 --json
-
-# 4. 调用官方 lceda-pro format validate 对 .esch2 / .epcb2 执行格式与引用校验
-cpco validate path/to/Project/pcb/PCB1.epcb2 --lenient
-
-# === M1 · 双向标准化硬件包 (.hwpack) 与约束编译 ===
-# 5. 自动聚类发现子电路并反编译为自包含 .hwpack（含 slice.esch2、layout_template.json、constraints.json 与中文 PACK_README.md）
-cpco decompile path/to/Project/Project.eprj3 --out-dir ./hwpacks --mode rigid
-
-# 6. 生成单文件交互式 HTML 开源模块导出勾选器（双击打开即可在 2D PCB 视图勾选模块、切换 rigid/elastic 并下载 selection.json）
-cpco pack-selector path/to/Project/Project.eprj3 --out ./selector.html
-
-# 7. 开源发布时按勾选配置一键打包「原工程 + hwpacks/ + HWPACK_INDEX.json + HWPACK_CATALOG.md + selector.html」
-cpco pack-export path/to/Project/Project.eprj3 --out-dir ./release_bundle --select-file ./selection.json
-
-# 8. 将 .hwpack 无冲突装入目标工程（同步更新 .esch2 + .epcb2 + cpco_constraints.json，自动重排位号/ID 并隔离包内私有网络，支持同包多次安装）
-cpco pack-install path/to/Target/Target.eprj3 ./hwpacks/power-ldo-tps7a2033pdbvr-u2.hwpack --mode rigid --net-map 3V3_SENS=3V3_AUX
-
-# 9. 自然语言编译为 ConstraintContract（离线规则 / OpenAI 兼容 API / Agent Harness 三模支持）
-cpco compile-constraints path/to/Project/Project.eprj3 \
-  --text "单面贴片，背面禁放；USB1 锁定在板底边；3V3_SENS 去耦电容距离不超过 2.0mm；USB_DP/USB_DM 差分对按 USB1 -> D1 -> U9 顺序，最多 1 个过孔" \
+# === 2. 双向标准化硬件包 (.hwpack) 与自然语言约束编译 ===
+cpco decompile benchmarks/boards/BoardC_IMU_4L/BoardC_IMU_4L.eprj3 --out-dir ./hwpacks --mode rigid
+cpco pack-selector benchmarks/boards/BoardC_IMU_4L/BoardC_IMU_4L.eprj3 --out ./selector.html
+cpco pack-export benchmarks/boards/BoardC_IMU_4L/BoardC_IMU_4L.eprj3 --out-dir ./release_bundle --select-file ./selection.json
+cpco pack-install path/to/Target.eprj3 ./hwpacks/power-ldo-tps7a2033pdbvr-u2.hwpack --mode rigid --net-map 3V3_SENS=3V3_AUX
+cpco compile-constraints benchmarks/boards/BoardC_IMU_4L/BoardC_IMU_4L.eprj3 \
+  --text "单面贴片，背面禁放；USB1 锁定在板底边；3V3_SENS 去耦电容距离不超过 2.0mm" \
   --out ./cpco_constraints.json
 
-# 10. Harness 模式（零额外 API Key，供 Codex / Google Antigravity / Trae 宿主直接驱动）
-cpco compile-constraints path/to/Project/Project.eprj3 --text "电源模块改为 elastic" --emit-prompt
-cpco compile-constraints path/to/Project/Project.eprj3 --apply-json ./agent_patch.json --out ./cpco_constraints.json
+# === 3. 2/4 层摆布双向协同（0-Token / rule / 云端 api + 原生重铺 + 原生 DRC 二轮闭环） ===
+cpco coopt benchmarks/boards/BoardC_IMU_4L/BoardC_IMU_4L.eprj3 \
+  --agent-mode off --repour auto --time-budget 180 --out-dir ./outputs/demo_boardc --validate
 
-# 11. 运行 2/4 层摆布双向协同闭环（支持默认基线引擎或任意 Engine SPI 插件，自动生成 report.html 并回写校验）
-cpco coopt path/to/Project/Project.eprj3 --iterations 3 --out-dir ./coopt_out --validate
+# 开启三段式 Agent 闭环与 G6 原生 PCB_Drc 违例汇总二轮修复
+cpco coopt benchmarks/boards/BoardB_MCU_Base/BoardB_MCU_Base.eprj3 \
+  --agent-mode rule --native-drc --out-dir ./outputs/demo_boardb_drc --validate
 
-# 12. 通过开放 Engine SPI 热插拔自定义 / 第三方 / 满血引擎（Python 模块或跨语言子进程 JSON CLI）
+# === 4. 开放 Engine SPI 热插拔（含 G6 FreeRouting DSN/SES 扩展后端） ===
+# 挂载内置 Python / JSON CLI 示例插件
 cpco coopt benchmarks/boards/BoardA_USB_Power/BoardA_USB_Power.eprj3 \
   --placement-engine plugins_examples.python_spread_placer:SpreadPlacementEngine \
   --routing-engine "cmd:python plugins_examples/cli_json_router.py --input {input} --output {output}" \
-  --iterations 3 --out-dir ./coopt_custom --validate
+  --iterations 3 --out-dir ./outputs/coopt_custom --validate
 
-# === M4 · 引擎横向评测、DRC 桥接与四大官方验收案例 ===
-# 13. 运行统一 Benchmark 榜单（生成 BENCHMARK_SUMMARY.md、benchmark_results.json 与交互式 benchmark.html）
-cpco benchmark benchmarks/boards/BoardA_USB_Power/BoardA_USB_Power.eprj3 \
-  --candidate "identity-baseline|identity|builtin" \
-  --candidate "builtin-mvp|builtin|builtin" \
-  --candidate "custom-spi|plugins_examples.python_spread_placer:SpreadPlacementEngine|cmd:python plugins_examples/cli_json_router.py --input {input} --output {output}" \
-  --iterations 3 --out-dir ./bench_out --validate
+# 挂载 G6 FreeRouting SPI 后端（需配置 CPCO_FREEROUTING_EXE 或 PATH 中的 freerouting-cli）
+cpco coopt benchmarks/boards/BoardB_MCU_Base/BoardB_MCU_Base.eprj3 \
+  --placement-engine identity --routing-engine freerouting \
+  --iterations 1 --out-dir ./outputs/coopt_freerouting --validate
 
-# 14. 执行原生 PCB_Drc（桌面编辑器已连接时）或离线几何预检 + 官方格式校验
-cpco drc benchmarks/boards/BoardC_IMU_4L/BoardC_IMU_4L.eprj3
-
-# 15. 一键运行全部 4 个官方验收测试案例（覆盖 2/4 层、双向硬件包、异常冲突自恢复与插件热插拔）
+# === 5. 官方验收套件、L0–L7 阶梯验收、外部对照与回归测试 ===
 python benchmarks/run_acceptance.py --out-dir ./work_temp/acceptance_run
+python benchmarks/run_ladder_acceptance.py --levels 0,1,2,3,4,5,6,7 --out-dir ./work_temp/ladder_run
+python benchmarks/run_external_comparison.py --out ./work_temp/external_run
+python benchmarks/run_agent_closed_loop_benchmark.py --modes off,rule --out-dir ./work_temp/agent_bench
 
-# 16. 运行全量自动化单元测试回归套件
+# 全量自动化回归测试（Rust 140+ 项 & Python 450+ 项）
+cargo test --manifest-path nextgen_engine/rust/coopt-router-rs/Cargo.toml --offline
 pytest -q -p no:cacheprovider
 ```
 
-> **多模型配置说明**：默认离线确定性 `rule` 模式无需 API Key；如需对接外部大模型（DeepSeek / Qwen / GLM / Kimi / 豆包 / MiniMax / OpenAI / 本地 Ollama），只需设置环境变量 `CPCO_LLM_PROVIDER`、`CPCO_LLM_MODEL`、`CPCO_LLM_API_KEY`（Ollama 可留空）及可选 `CPCO_LLM_BASE_URL`。
+> **多模型配置说明**：默认 `off`（0-Token 纯引擎）和 `rule`（离线确定性三段闭环）无需 API Key；如需对接外部 OpenAI 兼容云端大模型（DeepSeek / Qwen / GLM / Kimi / 豆包 / MiniMax / OpenAI / 本地 Ollama），设置环境变量 `CPCO_LLM_PROVIDER`、`CPCO_LLM_MODEL`、`CPCO_LLM_API_KEY`（Ollama 可留空）及可选 `CPCO_LLM_BASE_URL`（留空自动回退厂商默认端点）。
 
 ---
 
-## 五、开放引擎插件接口（Engine SPI）概览
+## 五、开放引擎插件接口（Engine SPI）与文档导航
 
-第三方或后续自制引擎可通过 **Python 类继承** 或 **跨语言子进程 JSON 协议（C++ / Rust / Go / Python）** 接入协同调度器：
+第三方引擎可通过 **Python 类继承**（`module.path:ClassName`）或 **跨语言子进程 JSON 协议**（`cmd:<command>`）零侵入接入调度器与 `cpco benchmark`：
 
-- **`PlacementEngine`**：输入 `(BoardIR, ConstraintContract, RoutingFeedback | None)` → 输出 `PlacementPlan`
-- **`RoutingEngine`**：输入 `(BoardIR, PlacementPlan, ConstraintContract)` → 输出 `(RoutingResult, RoutingFeedback)`
-
-详见架构与接口规范文档：[docs/architecture.md](docs/architecture.md)、插件开发指南：[plugins_examples/README.md](plugins_examples/README.md) 与基准验收说明：[benchmarks/README.md](benchmarks/README.md)。
+- 架构与协议规范：[docs/architecture.md](docs/architecture.md) · [nextgen_engine/PROTOCOL_V2.md](nextgen_engine/PROTOCOL_V2.md)
+- 插件开发指南（含 FreeRouting SPI）：[plugins_examples/README.md](plugins_examples/README.md)
+- 基准与阶梯验收说明：[benchmarks/README.md](benchmarks/README.md)
 
 ---
 
