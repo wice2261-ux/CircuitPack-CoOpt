@@ -11,6 +11,12 @@ pub fn shortcuts(a: Pt, b: Pt) -> [Pt; 2] {
         (b.0 - x.signum() * d, b.1 - y.signum() * d),
     ]
 }
+
+fn acute(a: Pt, b: Pt, c: Pt) -> bool {
+    let dot = (a.0 - b.0) * (c.0 - b.0) + (a.1 - b.1) * (c.1 - b.1);
+    dot > 0. && dot > 89_f64.to_radians().cos() * distance(a, b) * distance(b, c)
+}
+
 /// Shortest path through a bounded DAG of octilinear shortcuts. Each protected
 /// index terminates a span. Layer changes can only use original via edges.
 pub fn smooth_protected(
@@ -29,12 +35,20 @@ pub fn smooth_protected(
     }
     let mut cost = vec![0.; n];
     let mut next = vec![(0, None); n];
+    // First distinct point of the selected suffix, stopping at layer changes.
+    let mut onward = vec![None; n];
     let mut stop = n - 1;
     for i in (0..n - 1).rev() {
         let (a, l) = path[i];
         let (b, k) = path[i + 1];
         cost[i] = cost[i + 1] + if l == k { distance(a, b) } else { via_cost };
         next[i] = (i + 1, None);
+        let prev = path[..i]
+            .iter()
+            .rev()
+            .take_while(|v| v.1 == l)
+            .find(|v| distance(v.0, a) > 1e-8)
+            .map(|v| v.0);
         for j in (i + 2..=stop.min(i + 16)).rev() {
             let (b, k) = path[j];
             if l != k {
@@ -46,12 +60,32 @@ pub fn smooth_protected(
                 if price > cost[i] + 1e-10 || (price >= cost[i] - 1e-10 && next[i].0 >= j) {
                     continue;
                 }
+                // A later shortcut into i must also check its join against
+                // this suffix. Check the original incoming edge for fallback.
+                let bend = (u > 1e-8 && v > 1e-8).then_some(c);
+                let first = bend
+                    .or_else(|| (distance(a, b) > 1e-8).then_some(b))
+                    .or(onward[j]);
+                if prev.zip(first).is_some_and(|(p, q)| acute(p, a, q))
+                    || onward[j].is_some_and(|q| acute(bend.unwrap_or(a), b, q))
+                {
+                    continue;
+                }
                 if legal(l, a, c) && legal(l, c, b) {
                     cost[i] = price;
-                    next[i] = (j, (u > 1e-8 && v > 1e-8).then_some((c, l)));
+                    next[i] = (j, bend.map(|p| (p, l)));
                     break;
                 }
             }
+        }
+        let (j, bend) = next[i];
+        let (p, layer) = bend.unwrap_or(path[j]);
+        if layer == l {
+            onward[i] = if distance(a, p) > 1e-8 {
+                Some(p)
+            } else {
+                onward[j]
+            };
         }
         if protected[i] {
             stop = i;
@@ -70,6 +104,14 @@ pub fn smooth_protected(
         i = j;
     }
     crate::length_budget::coalesce(out, &keep)
+}
+
+#[test]
+fn shortcut_cannot_make_either_end_acute() {
+    let path = [(-1., 0.), (0., 0.), (0., 1.), (-1., 1.)].map(|p| (p, 1));
+    for joint in [1, 2] {
+        assert_eq!(smooth_protected(&path, &[joint], |_, _, _| true, 1.), path);
+    }
 }
 
 #[test]

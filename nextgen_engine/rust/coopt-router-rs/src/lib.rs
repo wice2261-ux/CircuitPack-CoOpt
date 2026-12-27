@@ -1,4 +1,5 @@
 pub mod boundary;
+mod cleanup;
 mod clearance;
 mod congestion;
 mod connectivity;
@@ -21,9 +22,9 @@ mod pour;
 pub mod protocol;
 pub mod ripup;
 mod shove;
-mod swap;
 mod signature;
 mod smooth;
+mod swap;
 mod tighten;
 pub mod transaction;
 pub mod views;
@@ -773,6 +774,20 @@ pub fn route(request: Request) -> Result<Value, &'static str> {
     let mut telemetry = base.telemetry.clone();
     loop {
         passes += 1;
+        // Keep completed pairs together while repricing other nets.
+        if let Some(old) = &previous {
+            for p in pairs {
+                let names = [s(&p["positive_net"]), s(&p["negative_net"])];
+                if names
+                    .iter()
+                    .all(|n| !priority.contains(n) && old.tracks.iter().any(|v| v["net"] == *n))
+                {
+                    for n in names {
+                        retry.remove(n);
+                    }
+                }
+            }
+        }
         couple(&mut retry);
         let mut run = previous
             .take()
@@ -803,6 +818,42 @@ pub fn route(request: Request) -> Result<Value, &'static str> {
         // Retrying it must reproduce the intent diagnostics in the new session.
         let mut paired = paired.clone();
         if order.iter().any(|n| paired.contains(n)) {
+            // Redundant, interleaved pair lands can close both exits of
+            // neighbouring wide pads. Reserve constrained escapes first.
+            let mut adjacent = vec![];
+            let mut local = dense.clone();
+            let launches: Vec<_> = pads
+                .iter()
+                .filter(|q| {
+                    paired.contains(q.net.as_str())
+                        && pads
+                            .iter()
+                            .any(|r| r.comp == q.comp && r.net == q.net && r.p != q.p)
+                })
+                .collect();
+            for &n in &order {
+                if paired.contains(n) || nets[n].len() < 2 {
+                    continue;
+                }
+                let r = rule(&req, n);
+                for &p in &nets[n] {
+                    if p.layers.len() != 1
+                        || adjacent
+                            .iter()
+                            .any(|q: &&Pad| q.net == p.net && smooth::distance(q.p, p.p) < r.width)
+                    {
+                        continue;
+                    }
+                    if launches.iter().any(|q| {
+                        smooth::distance(q.p, p.p) < 3. * r.diameter
+                            && r.width > rule(&req, &q.net).width
+                    }) {
+                        local.insert(escape::key(p));
+                        adjacent.push(p);
+                    }
+                }
+            }
+            run.allocate(&adjacent, None, &local, pass_deadline);
             let dp_start = Instant::now();
             let slice = if order.iter().all(|n| paired.contains(n)) {
                 remaining
@@ -1173,6 +1224,9 @@ pub fn route(request: Request) -> Result<Value, &'static str> {
     } else {
         (0, 0.)
     };
+    if !preserve_all && window.is_none() && refs.is_empty() {
+        cleanup::optimize(&mut run, &targets);
+    }
     if Instant::now() >= deadline {
         for &net in errors.keys() {
             if !run

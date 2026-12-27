@@ -27,7 +27,164 @@ const DIR: [(i32, i32); 8] = [
 ];
 type Lanes = [[Pt; 3]; 2];
 type Ports<'a> = [&'a Pad; 2];
+const MIN_TRACK: f64 = 1e-4;
 
+#[derive(Clone, Copy)]
+enum Escape {
+    Launch(usize),
+    Arrival(usize),
+    Direct,
+}
+
+fn delta(a: Pt, b: Pt) -> Pt {
+    (b.0 - a.0, b.1 - a.1)
+}
+
+fn turn_ok(u: Pt, v: Pt, min_cos: f64) -> bool {
+    u.0 * v.0 + u.1 * v.1 >= min_cos * u.0.hypot(u.1) * v.0.hypot(v.1)
+}
+
+impl Escape {
+    fn accepts(self, path: [Pt; 3], min_cos: f64, gap: f64) -> bool {
+        let [a, p, b] = path;
+        let u = (dist(a, p) >= MIN_TRACK).then(|| delta(a, p));
+        let v = (dist(p, b) >= MIN_TRACK).then(|| delta(p, b));
+        if u.zip(v).is_some_and(|(x, y)| !turn_ok(x, y, min_cos)) {
+            return false;
+        }
+        let (leg, h) = match self {
+            Self::Launch(h) => (v.or(u), h),
+            Self::Arrival(h) => (u.or(v), h),
+            Self::Direct => return true,
+        };
+        let Some(leg) = leg else {
+            return true;
+        };
+        // A short transverse leg between two corners is already too close
+        // to the trunk at the tip. Try the other elbow before consuming
+        // one of the bounded launch slots with a dead end.
+        turn_ok(leg, dir(h), min_cos)
+            && (leg.0.hypot(leg.1) + 1e-6 >= gap
+                || turn_ok(leg, dir(h), 1. - 1e-12)
+                || u.zip(v).is_none_or(|(x, y)| turn_ok(x, y, 1. - 1e-12)))
+    }
+}
+
+// Keep the same coalesced geometry for search, final validation and emission.
+// Extending a straight run must recheck its full length against older spans.
+#[derive(Clone, Default)]
+struct Lane(Vec<(i64, Pt, Pt)>);
+
+impl Lane {
+    fn push(&mut self, layer: i64, mut a: Pt, b: Pt, gap: f64) -> bool {
+        if dist(a, b) < MIN_TRACK {
+            return true;
+        }
+        let mut prior = self.0.len();
+        if let Some(&(l, x, y)) = self.0.last() {
+            if layer == l && dist(y, a) < MIN_TRACK {
+                let (u, v) = (delta(x, y), delta(a, b));
+                if !turn_ok(u, v, 91f64.to_radians().cos()) {
+                    return false;
+                }
+                if turn_ok(u, v, 1. - 1e-12) && dist(y, a) < 1e-9 {
+                    self.0.pop();
+                    a = x;
+                    prior = self.0.len();
+                }
+                prior = prior.saturating_sub(1);
+            }
+        }
+        if self.0[..prior]
+            .iter()
+            .any(|&(l, x, y)| layer == l && segment_distance(x, y, a, b) + 1e-6 < gap)
+        {
+            return false;
+        }
+        self.0.push((layer, a, b));
+        true
+    }
+
+    fn extend(&mut self, a: i64, b: i64, path: [Pt; 3], gap: f64) -> bool {
+        self.push(a, path[0], path[1], gap)
+            && self.push(a, path[1], path[2], gap)
+            && (a == b || self.push(b, path[2], path[0], gap))
+    }
+}
+
+// A single-ended grid search can bevel a corner with a one-cell diagonal.
+// Enlarge that bevel along its incident lines, or replace the local dogleg
+// with an octilinear shortcut. Keep layer changes and contact points fixed.
+fn fit_join(
+    path: &[crate::smooth::Vertex],
+    gap: f64,
+    legal: &impl Fn(i64, Pt, Pt) -> bool,
+    remaining: &mut usize,
+) -> Option<Lane> {
+    if *remaining == 0 {
+        return None;
+    }
+    *remaining -= 1;
+    let mut lane = Lane::default();
+    for (i, edge) in path.windows(2).enumerate() {
+        let ((a, l), (b, k)) = (edge[0], edge[1]);
+        if l != k || lane.push(l, a, b, gap) {
+            continue;
+        }
+        for start in (i.saturating_sub(3)..i).rev() {
+            if path[start..=i].iter().any(|v| v.1 != l) {
+                break;
+            }
+            let u = path[start].0;
+            let mut options = vec![];
+            if i - start == 2 {
+                let v = path[i - 1].0;
+                let (x, y) = (delta(v, u), delta(a, b));
+                let (r, s) = (dist(v, u), dist(a, b));
+                if r > MIN_TRACK && s > MIN_TRACK && (x.0 * y.0 + x.1 * y.1).abs() < 1e-8 * r * s {
+                    let t = (gap + 0.001 - dist(v, a)) / 2f64.sqrt();
+                    if t > 0.
+                        && t < r
+                        && t < s
+                        && turn_ok(delta(v, a), add(mul(y, 1. / s), mul(x, -1. / r)), 1. - 1e-9)
+                    {
+                        options.push(vec![add(v, mul(x, t / r)), add(a, mul(y, t / s))]);
+                        options.push(vec![add(v, mul(x, -dist(v, a) / (r * 2f64.sqrt())))]);
+                    }
+                }
+            }
+            for p in crate::smooth::shortcuts(u, b) {
+                options.push(if dist(u, p).min(dist(p, b)) < MIN_TRACK {
+                    vec![]
+                } else {
+                    vec![p]
+                });
+            }
+            for mid in options {
+                let mut trial = path[..=start].to_vec();
+                trial.extend(mid.iter().map(|&p| (p, l)));
+                trial.extend_from_slice(&path[i + 1..]);
+                if trial[start..=start + mid.len() + 1]
+                    .windows(2)
+                    .all(|e| legal(l, e[0].0, e[1].0))
+                {
+                    let mut prefix = Lane::default();
+                    if !trial[..=start + mid.len() + 1]
+                        .windows(2)
+                        .all(|e| e[0].1 != e[1].1 || prefix.push(e[0].1, e[0].0, e[1].0, gap))
+                    {
+                        continue;
+                    }
+                    if let Some(ok) = fit_join(&trial, gap, legal, remaining) {
+                        return Some(ok);
+                    }
+                }
+            }
+        }
+        return None;
+    }
+    Some(lane)
+}
 #[derive(Clone, Copy, Hash, Eq, PartialEq, Ord, PartialOrd)]
 struct State {
     x: i32,
@@ -292,24 +449,37 @@ impl Pair<'_> {
     }
     // Try diagonal-first and axial-first approaches independently, then
     // reject their combination if the stubs cross or lose mutual clearance.
-    fn escape(&self, w: &World, l: i64, a: [Pt; 2], b: [Pt; 2]) -> Option<Lanes> {
+    fn escape(&self, w: &World, l: i64, a: [Pt; 2], b: [Pt; 2], kind: Escape) -> Option<Lanes> {
         let choices = [0, 1].map(|i| {
             let (dx, dy) = (b[i].0 - a[i].0, b[i].1 - a[i].1);
             let d = dx.abs().min(dy.abs());
             let v = (d * dx.signum(), d * dy.signum());
             [add(a[i], v), add(b[i], mul(v, -1.))]
         });
-        for p in choices[0] {
-            for n in choices[1] {
-                let lanes = [[a[0], p, b[0]], [a[1], n, b[1]]];
-                if lanes[0].windows(2).all(|u| {
-                    lanes[1].windows(2).all(|v| {
-                        segment_distance(u[0], u[1], v[0], v[1]) + 1e-9
-                            >= self.width + self.clearance
-                    })
-                }) && self.clear(w, l, lanes)
-                {
-                    return Some(lanes);
+        // Limit the change in heading to 46 degrees (134 interior) first.
+        // Only relax to 91 degrees after trying all four smooth combinations.
+        for max_turn in [46f64, 91.] {
+            for p in choices[0] {
+                for n in choices[1] {
+                    let lanes = [[a[0], p, b[0]], [a[1], n, b[1]]];
+                    if !lanes.iter().all(|&path| {
+                        kind.accepts(
+                            path,
+                            max_turn.to_radians().cos(),
+                            self.width + self.clearance,
+                        )
+                    }) {
+                        continue;
+                    }
+                    if lanes[0].windows(2).all(|u| {
+                        lanes[1].windows(2).all(|v| {
+                            segment_distance(u[0], u[1], v[0], v[1]) + 1e-9
+                                >= self.width + self.clearance
+                        })
+                    }) && self.clear(w, l, lanes)
+                    {
+                        return Some(lanes);
+                    }
                 }
             }
         }
@@ -416,8 +586,20 @@ impl Pair<'_> {
                      lanes: Lanes,
                      queue: &mut BinaryHeap<_>,
                      best: &mut HashMap<State, f64>,
-                     nodes: &mut Vec<Node>| {
+                     nodes: &mut Vec<Node>,
+                     stats: &mut Stats| {
             if best.get(&s).is_some_and(|&v| v <= g + 1e-8) {
+                return;
+            }
+            // Do not let a cheaper invalid prefix close a state needed by
+            // a legal path, particularly on successive inside miters.
+            let mut spans = parent.map(|p| nodes[p].spans.clone()).unwrap_or_default();
+            let layer = parent.map_or(s.layer, |p| nodes[p].s.layer);
+            if ![0, 1]
+                .into_iter()
+                .all(|i| spans[i].extend(layer, s.layer, lanes[i], self.width + self.clearance))
+            {
+                stats.reject("self_clearance");
                 return;
             }
             best.insert(s, g);
@@ -429,6 +611,7 @@ impl Pair<'_> {
                 g,
                 parent,
                 lanes,
+                spans,
             });
         };
         let gx = (src.0 / self.step).round() as i32;
@@ -455,8 +638,13 @@ impl Pair<'_> {
                                     vias: 0,
                                 };
                                 let tips = self.tips(s, self.radius);
-                                if let Some(paths) = self.escape(w, layer, start.map(|p| p.p), tips)
-                                {
+                                if let Some(paths) = self.escape(
+                                    w,
+                                    layer,
+                                    start.map(|p| p.p),
+                                    tips,
+                                    Escape::Launch(h),
+                                ) {
                                     visit(
                                         s,
                                         (dist(start[0].p, tips[0]) + dist(start[1].p, tips[1]))
@@ -467,6 +655,7 @@ impl Pair<'_> {
                                         &mut queue,
                                         &mut best,
                                         &mut nodes,
+                                        stats,
                                     );
                                     count += 1;
                                     if count == 8 {
@@ -511,9 +700,13 @@ impl Pair<'_> {
                 && dist(c, dst) < arrival_radius
                 && dx * dir(s.h).0 + dy * dir(s.h).1 >= -1e-9
             {
-                if let Some(paths) =
-                    self.escape(w, s.layer, self.tips(s, self.radius), end.map(|p| p.p))
-                {
+                if let Some(paths) = self.escape(
+                    w,
+                    s.layer,
+                    self.tips(s, self.radius),
+                    end.map(|p| p.p),
+                    Escape::Arrival(s.h),
+                ) {
                     let mut moves = vec![Move(s.layer, s.layer, paths)];
                     let mut link = Some(idx);
                     while let Some(j) = link {
@@ -566,6 +759,7 @@ impl Pair<'_> {
                         &mut queue,
                         &mut best,
                         &mut nodes,
+                        stats,
                     )
                 } else {
                     stats.reject("track_clearance");
@@ -590,6 +784,7 @@ impl Pair<'_> {
                             &mut queue,
                             &mut best,
                             &mut nodes,
+                            stats,
                         );
                     } else {
                         stats.reject("via_clearance");
@@ -612,6 +807,9 @@ impl Pair<'_> {
     // Locally valid sweeps may meet an earlier bend or a via. Check all
     // opposing spans, including paired vias on every traversed layer.
     fn separated(&self, moves: &[Move], world: &World) -> bool {
+        if ![0, 1].into_iter().all(|i| self.lane(moves, i).is_some()) {
+            return false;
+        }
         let mut holes = vec![];
         for Move(a, b, paths) in moves {
             if a == b {
@@ -655,12 +853,22 @@ impl Pair<'_> {
             })
         })
     }
+    fn lane(&self, moves: &[Move], i: usize) -> Option<Lane> {
+        let mut lane = Lane::default();
+        for Move(a, b, paths) in moves {
+            if !lane.extend(*a, *b, paths[i], self.width + self.clearance) {
+                return None;
+            }
+        }
+        Some(lane)
+    }
 }
 struct Node {
     s: State,
     g: f64,
     parent: Option<usize>,
     lanes: Lanes,
+    spans: [Lane; 2],
 }
 #[derive(PartialEq)]
 struct Move(i64, i64, Lanes);
@@ -758,34 +966,19 @@ fn stage(tx: &mut Transaction, world: &mut World, kind: ObjectKind, data: Value)
 
 fn emit(pair: &Pair, moves: &[Move], world: &mut World, tx: &mut Transaction) -> bool {
     for (i, net) in pair.nets.iter().enumerate() {
-        let mut lines: Vec<(i64, Pt, Pt)> = Vec::new();
+        let Some(lines) = pair.lane(moves, i) else {
+            return false;
+        };
         for Move(a, b, paths) in moves {
-            for edge in paths[i].windows(2) {
-                let (u, v) = (edge[0], edge[1]);
-                if dist(u, v) < 1e-9 {
-                    continue;
-                }
-                if let Some((l, x, y)) = lines.last_mut() {
-                    if *l == *a
-                        && dist(*y, u) < 1e-9
-                        && (dist(*x, v) - dist(*x, u) - dist(u, v)).abs() < 1e-10
-                    {
-                        *y = v;
-                        continue;
-                    }
-                }
-                lines.push((*a, u, v));
-            }
             if a != b {
                 let p = paths[i][2];
                 let via = json!({"net":net,"x_mm":p.0,"y_mm":p.1,"drill_mm":pair.drill,"diameter_mm":pair.diameter});
                 if !stage(tx, world, ObjectKind::Via, via) {
                     return false;
                 }
-                lines.push((*b, p, paths[i][0]));
             }
         }
-        for (l, a, b) in lines {
+        for (l, a, b) in lines.0 {
             let t = json!({"net":net,"layer_id":l,"start_x_mm":a.0,"start_y_mm":a.1,"end_x_mm":b.0,"end_y_mm":b.1,"width_mm":pair.width});
             if !stage(tx, world, ObjectKind::Track, t) {
                 return false;
@@ -808,6 +1001,7 @@ struct Template<'a> {
     first: usize,
     planar_first: bool,
     extras_first: bool,
+    split_breakout: bool,
 }
 
 impl<'a> TopologyIntent<'a> {
@@ -881,6 +1075,7 @@ impl<'a> TopologyIntent<'a> {
                     first,
                     planar_first: mask == 0,
                     extras_first: false,
+                    split_breakout: false,
                 });
             }
         }
@@ -895,6 +1090,7 @@ impl<'a> TopologyIntent<'a> {
                         first,
                         planar_first: false,
                         extras_first: true,
+                        split_breakout: false,
                     },
                 );
             }
@@ -903,7 +1099,24 @@ impl<'a> TopologyIntent<'a> {
                 first: 0,
                 planar_first: false,
                 extras_first: false,
+                split_breakout: false,
             });
+        }
+        // Interleaved lands can force a split breakout. Reserve short
+        // through-stage bridges before either lane can cross their exits.
+        if self.ports.len() > 2 && !self.extras.is_empty() {
+            for first in 0..2 {
+                result.insert(
+                    0,
+                    Template {
+                        ports: self.ports.clone(),
+                        first,
+                        planar_first: false,
+                        extras_first: true,
+                        split_breakout: true,
+                    },
+                );
+            }
         }
         result
     }
@@ -1023,7 +1236,7 @@ impl Pair<'_> {
                         .copied()
                         .filter(|&l| common(start, l) && common(end, l))
                         .find_map(|l| {
-                            self.escape(w, l, start.map(|p| p.p), end.map(|p| p.p))
+                            self.escape(w, l, start.map(|p| p.p), end.map(|p| p.p), Escape::Direct)
                                 .map(|paths| vec![Move(l, l, paths)])
                         })
                 } else {
@@ -1032,16 +1245,20 @@ impl Pair<'_> {
                 let budget = remaining[0].min(remaining[1]);
                 let path = match direct {
                     Some(path) => path,
-                    None => match self.search(
-                        w,
-                        start,
-                        end,
-                        budget,
-                        deadline,
-                        &mut stats,
-                        &candidate.ports[j + 2..],
-                        avoid,
-                    ) {
+                    None => match if candidate.split_breakout {
+                        Err("no_legal_launch")
+                    } else {
+                        self.search(
+                            w,
+                            start,
+                            end,
+                            budget,
+                            deadline,
+                            &mut stats,
+                            &candidate.ports[j + 2..],
+                            avoid,
+                        )
+                    } {
                         Ok(path) => path,
                         Err(reason) => {
                             // A rigid paired heading can be impossible at a
@@ -1387,7 +1604,7 @@ impl Pair<'_> {
             net,
             rule,
             layers: &self.layers,
-            pitch: 0.1,
+            pitch: if dist(a.p, b.p) > 10. { 0.15 } else { 0.1 },
             deadline: deadline.min(Instant::now() + Duration::from_secs(2)),
             prices: &[],
             hint: None,
@@ -1434,23 +1651,29 @@ impl Pair<'_> {
             }
         };
         stats.expanded += path.metrics.expanded_nodes;
+        let vertices = crate::length_budget::coalesce(path.vertices.clone(), &[]);
+        let Some(spans) = fit_join(
+            &vertices,
+            self.width + self.clearance,
+            &|l, a, b| w.validate_track(self.bound[lane], l, a, b, self.width),
+            &mut 100,
+        ) else {
+            stats.reject("self_clearance");
+            return false;
+        };
         for edge in path.vertices.windows(2) {
-            let ((a, l), (b, k)) = (edge[0], edge[1]);
-            let (kind, data) = if l != k {
+            let ((a, l), (_, k)) = (edge[0], edge[1]);
+            if l != k {
                 *remaining -= 1;
-                (
-                    ObjectKind::Via,
-                    json!({"net":net,"x_mm":a.0,"y_mm":a.1,"drill_mm":rule.drill,"diameter_mm":rule.diameter}),
-                )
-            } else if dist(a, b) > 1e-8 {
-                (
-                    ObjectKind::Track,
-                    json!({"net":net,"layer_id":l,"start_x_mm":a.0,"start_y_mm":a.1,"end_x_mm":b.0,"end_y_mm":b.1,"width_mm":rule.width}),
-                )
-            } else {
-                continue;
-            };
-            if !stage(tx, w, kind, data) {
+                let via = json!({"net":net,"x_mm":a.0,"y_mm":a.1,"drill_mm":rule.drill,"diameter_mm":rule.diameter});
+                if !stage(tx, w, ObjectKind::Via, via) {
+                    return false;
+                }
+            }
+        }
+        for (l, a, b) in spans.0 {
+            let track = json!({"net":net,"layer_id":l,"start_x_mm":a.0,"start_y_mm":a.1,"end_x_mm":b.0,"end_y_mm":b.1,"width_mm":rule.width});
+            if !stage(tx, w, ObjectKind::Track, track) {
                 return false;
             }
         }
@@ -1651,11 +1874,19 @@ pub fn route(
                             pair_deadline,
                         );
                     }
-                    let failed = (0..candidate.ports.len() - 1).find(|&j| {
+                    let mut links: Vec<_> = (0..candidate.ports.len() - 1).collect();
+                    if candidate.split_breakout {
+                        links.sort_by_key(|j| j % 2 == 0 && candidate.first == 0);
+                    }
+                    let failed = links.into_iter().find(|j| {
+                        let j = *j;
+                        let live = candidate
+                            .split_breakout
+                            .then(|| ElectricalConnectivityView::new(&tx.view()));
                         !pair.connect(
                             &mut tx,
                             &mut trial,
-                            &before,
+                            live.as_ref().unwrap_or(&before),
                             j,
                             &mut vec![],
                             &candidate,
@@ -1806,6 +2037,44 @@ pub fn route(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn coalesced_lane_rejects_self_touching_u() {
+        let mut lane = Lane::default();
+        assert!(lane.extend(1, 1, [(0., 0.), (0.5, 0.), (1., 0.)], 0.3));
+        assert_eq!(lane.0.len(), 1);
+        assert!(lane.push(1, (1., 0.), (1., 0.14), 0.3));
+        assert!(!lane.push(1, (1., 0.14), (0., 0.14), 0.3));
+        assert!(lane.push(2, (1., 0.14), (0., 0.14), 0.3));
+    }
+
+    #[test]
+    fn escape_checks_trunk_at_both_ends_even_with_a_zero_stub() {
+        let req = fixture();
+        let w = World::new(&req);
+        let nets = ["P", "N"];
+        let pair = Pair {
+            nets,
+            bound: nets.map(|n| w.bind(n)),
+            width: 0.15,
+            clearance: 0.15,
+            radius: 0.151,
+            step: 0.125,
+            diameter: 0.6,
+            drill: 0.3,
+            layers: vec![1],
+        };
+        let a = [(1., 5.), (1., 6.)];
+        let b = [(2., 5.), (2., 6.)];
+        for kind in [Escape::Launch(3), Escape::Arrival(5)] {
+            assert!(pair.escape(&w, 1, a, b, kind).is_none());
+        }
+        assert!(pair.escape(&w, 1, a, b, Escape::Launch(2)).is_some());
+        let paths = pair
+            .escape(&w, 1, a, [(2., 5.5), (2., 6.5)], Escape::Launch(2))
+            .unwrap();
+        assert_eq!(paths[0][1], (1.5, 5.));
+    }
 
     #[test]
     fn transaction_width_matches_every_applicable_class() {

@@ -62,6 +62,19 @@ const S2_NODE_LIMIT: usize = 4_000;
 const S2_LABEL_LIMIT: usize = 24_000;
 const S2_TIME_LIMIT: Duration = Duration::from_secs(5);
 
+fn turn_cost(incoming: u8, outgoing: u8) -> Option<f64> {
+    if incoming == NONE || outgoing == NONE {
+        return Some(0.);
+    }
+    let d = (i32::from(outgoing) - i32::from(incoming)).rem_euclid(8);
+    match d.min(8 - d) {
+        0 => Some(0.),
+        1 => Some(TURN_COST),
+        2 => Some(6. * TURN_COST),
+        _ => None,
+    }
+}
+
 pub type Price = ([f64; 4], Option<i64>, f64);
 pub struct Search<'a> {
     pub world: &'a World,
@@ -790,6 +803,11 @@ impl Search<'_> {
                     length_pruned = true;
                     continue;
                 }
+                // All modes reject acute turns. Shortest must still rank
+                // feasible labels by physical length alone for dominance.
+                let Some(turn) = turn_cost(label.heading, edge.start) else {
+                    continue;
+                };
                 let cost = if mode == Mode::Shortest {
                     edge.length
                 } else if via {
@@ -799,21 +817,13 @@ impl Search<'_> {
                             .as_ref()
                             .map_or(0., |map| map.penalty_fast(a, None)))
                 } else {
-                    let turn = if label.heading != NONE
-                        && edge.start != NONE
-                        && edge.start != label.heading
-                    {
-                        TURN_COST
-                    } else {
-                        0.
-                    };
                     let cost = |p, q| self.world.cost(net, l, p, q, self.rule.width);
                     turn + if let Some(c) = edge.bend {
                         distance(a, c) * prices.passage_bias(a, c, l, bias) * cost(a, c)
                             + distance(c, b)
                                 * prices.passage_bias(c, b, l, prices.bias(c, l))
                                 * cost(c, b)
-                            + 0.07
+                            + TURN_COST
                     } else {
                         edge.length * prices.passage_bias(a, b, l, bias) * cost(a, b)
                     }
@@ -938,6 +948,25 @@ fn detours() {
 mod regressions {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn turns_wrap_and_reject_acute_or_reversed_edges() {
+        for h in 0..8 {
+            assert_eq!(turn_cost(h, NONE), Some(0.));
+            assert_eq!(turn_cost(NONE, h), Some(0.));
+            assert_eq!(turn_cost(h, h), Some(0.));
+            for d in [1, 7] {
+                assert_eq!(turn_cost(h, (h + d) % 8), Some(TURN_COST));
+            }
+            for d in [2, 6] {
+                assert_eq!(turn_cost(h, (h + d) % 8), Some(6. * TURN_COST));
+            }
+            for d in 3..=5 {
+                assert_eq!(turn_cost(h, (h + d) % 8), None);
+            }
+        }
+    }
+
     fn search(w: &World) -> Search<'_> {
         Search {
             world: w,

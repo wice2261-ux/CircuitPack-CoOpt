@@ -1062,6 +1062,10 @@ impl<'a> Transaction<'_, 'a> {
         Ok(())
     }
     pub fn validate(&self) -> Result<(), Rejection> {
+        self.validate_changes(false)
+    }
+
+    fn validate_changes(&self, cleanup: bool) -> Result<(), Rejection> {
         let view = self.view();
         if self.delta.added.is_empty() && self.delta.tombstones.is_empty() {
             return Ok(());
@@ -1096,7 +1100,31 @@ impl<'a> Transaction<'_, 'a> {
                 return Err(Rejection::Constraint(key.clone()));
             }
         }
-        if let Some(i) = crate::length_budget::regression(&before.measured, &after.measured) {
+        if cleanup {
+            // Removing overlapping end caps changes the measured centerline
+            // even for identical copper. Require every edited budget to pass
+            // on the final representation, including previously missing ones.
+            if before.partition != after.partition
+                || before.compat_partition != after.compat_partition
+            {
+                return Err(Rejection::Constraint("cleanup_connectivity".into()));
+            }
+            for (i, cap) in arr(&view.request()["contract"]["decoupling"])
+                .iter()
+                .enumerate()
+            {
+                let key = format!("decoupling:{i}");
+                if self
+                    .delta
+                    .dirty_nets
+                    .contains(s(&cap["cap_endpoint"]["net"]))
+                    && after.constraints.get(&key).is_none_or(|v| v != "ok")
+                {
+                    return Err(Rejection::Constraint(key));
+                }
+            }
+        } else if let Some(i) = crate::length_budget::regression(&before.measured, &after.measured)
+        {
             return Err(Rejection::Constraint(format!("decoupling:{i}")));
         }
         // An incomplete net can still lose a previously connected group.
@@ -1168,6 +1196,17 @@ impl<'a> Transaction<'_, 'a> {
         self.publish();
         true
     }
+    pub(crate) fn commit_cleanup(self, deadline: std::time::Instant) -> bool {
+        if std::time::Instant::now() >= deadline
+            || self.validate_changes(true).is_err()
+            || std::time::Instant::now() >= deadline
+        {
+            return false;
+        }
+        self.publish();
+        true
+    }
+
     fn publish(mut self) -> WorldRevision {
         if let Some(parent) = self.parent {
             self.delta.txn_id = parent.txn_id;

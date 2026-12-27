@@ -20,11 +20,11 @@ struct Edge {
     ends: [Vertex; 2],
     width: f64,
 }
-struct Edit {
-    cut: Vec<ObjectId>,
-    add: Vec<Value>,
-    vias: usize,
-    saved: f64,
+pub(crate) struct Edit {
+    pub cut: Vec<ObjectId>,
+    pub add: Vec<Value>,
+    pub vias: usize,
+    pub saved: f64,
 }
 
 fn length(path: &[Pt]) -> f64 {
@@ -242,8 +242,10 @@ fn candidates(world: &World, net: &str, edges: &[Edge], deadline: Instant, edits
     }
 }
 
-fn replace(base: &mut ImmutableBase, edits: &[Edit], deadline: Instant) -> Result<bool, Rejection> {
-    let mut tx = base.begin();
+pub(crate) fn stage(
+    tx: &mut crate::transaction::Transaction,
+    edits: &[Edit],
+) -> Result<(), Rejection> {
     let cut: BTreeSet<_> = edits.iter().flat_map(|e| e.cut.iter().copied()).collect();
     tx.preserve_islands(&cut);
     tx.authorize_deletion(cut.clone());
@@ -253,6 +255,12 @@ fn replace(base: &mut ImmutableBase, edits: &[Edit], deadline: Instant) -> Resul
     for track in edits.iter().flat_map(|e| &e.add) {
         tx.stage_add(ObjectKind::Track, track.clone())?;
     }
+    Ok(())
+}
+
+fn replace(base: &mut ImmutableBase, edits: &[Edit], deadline: Instant) -> Result<bool, Rejection> {
+    let mut tx = base.begin();
+    stage(&mut tx, edits)?;
     Ok(tx.commit_before(deadline))
 }
 
