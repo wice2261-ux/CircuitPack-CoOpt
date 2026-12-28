@@ -412,6 +412,7 @@ def build_channel_graph(board: BoardIRv2, placement: PlacementPlanV2, contract: 
                         target_nets=None, layer_hints=None, *, target_endpoints=(), window: BBox2D | None = None,
                         pitch_mm=2.0) -> ChannelGraph:
     """Measure layered corridor apertures and attach only clearance-checked pad portals."""
+    board = board.with_placed_regions(placement)
     if pitch_mm <= 0:
         raise ValueError("Channel pitch must be positive")
     target = None if target_nets is None else frozenset(target_nets)

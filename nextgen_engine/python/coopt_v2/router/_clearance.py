@@ -7,7 +7,7 @@ from shapely.geometry import LineString, Point, box
 from shapely.ops import unary_union
 
 from ..eval.auditor import _outline
-from ..eval.copper import Copper, copper_primitives
+from ..eval.copper import ARC_ERROR_MM, Copper, _track_points, copper_primitives
 from ..protocol import RoutingResultV2
 
 MARGIN = 0.00005
@@ -139,10 +139,10 @@ class ClearanceIndex:
 
     def add(self, tracks, vias):
         for track in tracks:
-            points = [(track.start_x_mm, track.start_y_mm), (track.end_x_mm, track.end_y_mm)]
-            core = path_shape(points)
+            core = path_shape(_track_points(track))
+            radius = track.width_mm / 2 + (ARC_ERROR_MM if track.arc_angle_deg else 0)
             self.items[track.layer_id].append(Copper(
-                track.id, "TRACK", track.net, (track.layer_id,), core.buffer(track.width_mm / 2, quad_segs=32),
+                track.id, "TRACK", track.net, (track.layer_id,), core.buffer(radius, quad_segs=32),
                 centerline=core))
         for via in vias:
             center = Point(via.x_mm, via.y_mm)

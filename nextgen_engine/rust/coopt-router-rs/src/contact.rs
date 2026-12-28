@@ -7,7 +7,7 @@ use crate::{
     views::{classify, uncertainty},
 };
 
-fn gap(p: &Pad, q: Pt) -> f64 {
+pub(crate) fn gap(p: &Pad, q: Pt) -> f64 {
     let d = match &p.shape {
         Shape::Segment(a, b) => segment_distance(*a, *b, q, q),
         Shape::Area(poly) => poly.signed_distance(q),
@@ -22,9 +22,21 @@ pub(crate) fn quality_hard(p: &Pad, q: Pt, width: f64) -> bool {
         && classify(gap(p, q) - r, bound) == PhysicalState::CertainContact
 }
 
+// The signed distance at the centre equals half the narrow dimension for
+// rotated rectangles, rounded rectangles and capsules. On irregular lands
+// without a usable nominal centre, target the full inset where possible.
+pub(crate) fn inset(p: &Pad) -> f64 {
+    let depth = -gap(p, p.p);
+    if depth > 0. {
+        (depth * 0.5).min(0.05)
+    } else {
+        0.05
+    }
+}
+
 // Rank only after hard contact and clearance validation.
-fn quality_preferred(p: &Pad, q: Pt, width: f64) -> bool {
-    width * 0.5 - gap(p, q) >= (0.45 * width).min(0.08)
+fn quality_preferred(p: &Pad, q: Pt) -> bool {
+    gap(p, q) <= -inset(p) + 1e-9
 }
 
 pub(crate) fn contacts(p: &Pad, w: &World, rule: Rule) -> Vec<Pt> {
@@ -124,8 +136,8 @@ pub(crate) fn contacts_with_clearance(p: &Pad, w: &World, rule: Rule, gap: f64) 
         }
     }
     points.sort_by(|&a, &b| {
-        quality_preferred(p, b, rule.width)
-            .cmp(&quality_preferred(p, a, rule.width))
+        quality_preferred(p, b)
+            .cmp(&quality_preferred(p, a))
             .then_with(|| distance(p.p, a).total_cmp(&distance(p.p, b)))
     });
     points
@@ -184,9 +196,11 @@ mod tests {
         let req = json!({"board":{"components":[{"pads":[{"width_mm":1.,"height_mm":1.}]}]}});
         let p = &crate::geometry::pads(&req)[0];
         assert!(quality_hard(p, (0.519, 0.), 0.2));
-        assert!(quality_preferred(p, (0.519, 0.), 0.2));
+        assert!(!quality_preferred(p, (0.519, 0.)));
+        assert!(!quality_preferred(p, (0.451, 0.)));
+        assert!(quality_preferred(p, (0.45, 0.)));
         assert!(quality_hard(p, (0.5987, 0.), 0.2));
-        assert!(!quality_preferred(p, (0.5987, 0.), 0.2));
+        assert!(!quality_preferred(p, (0.5987, 0.)));
         assert!(!quality_hard(p, (0.5995, 0.), 0.2));
         assert!(!quality_hard(p, (0.61, 0.), 0.2));
         assert!(!quality_hard(p, (0.6, 0.), 0.2));

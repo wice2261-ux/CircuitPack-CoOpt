@@ -307,6 +307,27 @@ def route_and_audit(router, board, contract, placement, target_nets=None, target
     audit = audit_board_v2(board, placement, output.result, contract, target_nets=target_nets,
                            target_endpoints=target_endpoints, rigid_edge_unlocks=unlocks,
                            pour_realization_mode=pour_realization_mode)
+    # A via near a through-stage can bridge incoming and outgoing copper
+    # outside the stage mask. Retry the same window with one mil more
+    # pad/via breathing room, retaining the original physical audit rules.
+    if (window is not None and board.native_rules and time_budget_s
+            and any(p.bypass_violations for p in audit.diff_pair_reports)):
+        remaining = min(started + time_budget_s, stop or float("inf")) - monotonic()
+        if remaining > monotonic() - started:
+            native = board.native_rules.model_copy(update={
+                "native_contact_mm": max(board.default_clearance_mm, board.native_rules.native_contact_mm) + .0254,
+            })
+            retry = request.model_copy(update={
+                "board": request.board.model_copy(update={"native_rules": native}),
+                "time_budget_s": remaining,
+            })
+            alternative = router.route(retry)
+            accumulate(alternative.result.metrics)
+            checked = audit_board_v2(board, placement, alternative.result, contract, target_nets=target_nets,
+                                     target_endpoints=target_endpoints, rigid_edge_unlocks=unlocks,
+                                     pour_realization_mode=pour_realization_mode)
+            if checked.lexicographic_key() < audit.lexicographic_key():
+                output, audit = alternative, checked
     _refresh_feedback(output, audit)
     feedback = output.feedback
     existing = {w.signature for w in feedback.witnesses}
@@ -633,11 +654,13 @@ class CounterfactualOrchestratorV2:
                         if token in tabu:
                             continue
                         tabu.add(token)
-                        # The last allowed trial has no later candidates to starve.
-                        # Keep the slice's audit reserve even on slow hosts.
-                        route_budget = remaining * .8
-                        if trial_budget is None or len(best.trials) + 1 < trial_budget:
-                            route_budget = min(cap, route_budget)
+                        # The repair cap also applies to the last candidate.
+                        # A wide preview may rebuild a whole coupled pair plus
+                        # several buses. Share the remaining slice by net count
+                        # while keeping the ordinary branch cap unchanged.
+                        paired = any({p.positive_net, p.negative_net} <= subset for p in contract.diff_pairs)
+                        route_cap = max(cap, min(10., 2. + len(subset))) if paired else cap
+                        route_budget = min(route_cap, remaining * .8)
                         routing, audit = route_and_audit(
                             self.router, board, contract, trial.placement, target_nets, target_endpoints,
                             ablation=self.ablation, pour_realization_mode=self.pour_realization_mode,

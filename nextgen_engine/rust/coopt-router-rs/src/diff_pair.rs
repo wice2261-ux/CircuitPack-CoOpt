@@ -1117,6 +1117,21 @@ impl<'a> TopologyIntent<'a> {
                     },
                 );
             }
+            // Reserve redundant lands first, but keep the paired lattice
+            // available for every trunk. Prefer a planar local breakout to
+            // one-sided vias if a rigid launch is boxed in.
+            for first in 0..2 {
+                result.insert(
+                    0,
+                    Template {
+                        ports: self.ports.clone(),
+                        first,
+                        planar_first: true,
+                        extras_first: true,
+                        split_breakout: true,
+                    },
+                );
+            }
         }
         result
     }
@@ -1245,7 +1260,7 @@ impl Pair<'_> {
                 let budget = remaining[0].min(remaining[1]);
                 let path = match direct {
                     Some(path) => path,
-                    None => match if candidate.split_breakout {
+                    None => match if candidate.split_breakout && !candidate.planar_first {
                         Err("no_legal_launch")
                     } else {
                         self.search(
@@ -1253,7 +1268,11 @@ impl Pair<'_> {
                             start,
                             end,
                             budget,
-                            deadline,
+                            if candidate.split_breakout {
+                                deadline.min(Instant::now() + Duration::from_millis(180))
+                            } else {
+                                deadline
+                            },
                             &mut stats,
                             &candidate.ports[j + 2..],
                             avoid,
@@ -1283,7 +1302,7 @@ impl Pair<'_> {
                                                     end[i],
                                                     i,
                                                     &mut budget[i],
-                                                    false,
+                                                    candidate.planar_first,
                                                     deadline,
                                                     &mut stats,
                                                 ) {
@@ -1526,7 +1545,8 @@ impl Pair<'_> {
                         target,
                         lane,
                         budget,
-                        candidate.planar_first && lane == candidate.first,
+                        candidate.planar_first
+                            && (candidate.split_breakout || lane == candidate.first),
                         deadline,
                         &mut stats,
                     )
@@ -1627,7 +1647,7 @@ impl Pair<'_> {
                     .filter(|v| self.layers.contains(&v.1)),
             );
             let reverse = Search {
-                via_limit: *remaining,
+                via_limit: if planar { 0 } else { *remaining },
                 deadline: deadline.min(Instant::now() + Duration::from_secs(2)),
                 pitch: self.step,
                 ..search
@@ -1808,7 +1828,13 @@ pub fn route(
         }
         let mut best = None;
         let mut fewest_missing = usize::MAX;
-        for (id, candidate) in intent.templates().into_iter().enumerate() {
+        let mut templates = intent.templates();
+        // A rigid search can consume an entire short solve. Try the fast
+        // independent breakout under the same joint topology audit first.
+        if pair_deadline.saturating_duration_since(now) < Duration::from_millis(500) {
+            templates.sort_by_key(|t| !(t.split_breakout && !t.planar_first));
+        }
+        for (id, candidate) in templates.into_iter().enumerate() {
             trace.template = Some(id);
             if Instant::now() >= pair_deadline {
                 trace.record(
@@ -2032,6 +2058,232 @@ pub fn route(
         trace.finish(&mut output, winner, fewest_missing == 0);
     }
     output
+}
+
+// Tune the final copper, after terminal extension and filleting. Replacing
+// an interior interval keeps both headings, and leaves every tap intact.
+fn compensation(
+    base: &ImmutableBase,
+    net: &str,
+    skew: f64,
+    trim: bool,
+    deadline: Instant,
+) -> Option<crate::tighten::Edit> {
+    use crate::{
+        geometry::{track_points, Bounds},
+        protocol::{f, xy},
+        transaction::MutationPolicy,
+    };
+    let view = base.view();
+    let world = view.routing_world();
+    let bound = world.bind(net);
+    let objects: Vec<_> = view
+        .visible_objects()
+        .into_iter()
+        .filter(|o| o.data["net"] == net)
+        .collect();
+    let mut lines: Vec<_> = objects
+        .iter()
+        .copied()
+        .filter(|o| {
+            o.kind == ObjectKind::Track
+                && o.policy == MutationPolicy::Replaceable
+                && o.data["ownership"] == "router_generated"
+                && f(&o.data["arc_angle_deg"]) == 0.
+                && view.explicit_users(o.id).is_empty()
+        })
+        .collect();
+    let length = |t: &Value| {
+        let (a, b) = crate::protocol::ends(t);
+        dist(a, b)
+    };
+    lines.sort_by(|x, y| length(&y.data).total_cmp(&length(&x.data)));
+    // A trapezoid with two 45-degree ramps adds 2(sqrt(2)-1)h.
+    // Split a large correction over several free spans when necessary.
+    for divisor in 1..=if trim { 1 } else { 8 } {
+        let h = skew / (2. * (2f64.sqrt() - 1.) * divisor as f64);
+        for o in &lines {
+            if Instant::now() >= deadline {
+                return None;
+            }
+            let layer = o.layers[0];
+            let width = f(&o.data["width_mm"]);
+            let gap = width + world.clearance(net);
+            let (a, b) = crate::protocol::ends(&o.data);
+            let length = dist(a, b);
+            if trim {
+                // Reduce excess penetration on a free terminal of the
+                // longer lane. Keep the landing inset and every tap intact.
+                if length - skew < gap {
+                    continue;
+                }
+                for (tip, tail) in [(a, b), (b, a)] {
+                    let end = add(tip, mul(delta(tip, tail), skew / length));
+                    let mut landed = false;
+                    let isolated = objects.iter().all(|other| {
+                        if other.id == o.id || !other.layers.contains(&layer) {
+                            return true;
+                        }
+                        match other.kind {
+                            ObjectKind::Pad => {
+                                let Some(pad) = &other.pad else {
+                                    return false;
+                                };
+                                if crate::contact::gap(pad, tip) <= 0. {
+                                    landed = pad.drill.is_none()
+                                        && crate::contact::gap(pad, end)
+                                            <= -crate::contact::inset(pad);
+                                    landed
+                                } else {
+                                    true
+                                }
+                            }
+                            ObjectKind::Track => track_points(&other.data).windows(2).all(|e| {
+                                segment_distance(tip, end, e[0], e[1])
+                                    > (width + f(&other.data["width_mm"])) / 2.
+                            }),
+                            ObjectKind::Via => {
+                                let c = xy(&other.data);
+                                segment_distance(tip, end, c, c)
+                                    > (width + f(&other.data["diameter_mm"])) / 2.
+                            }
+                            ObjectKind::Zone => true,
+                        }
+                    });
+                    if landed && isolated && world.validate_track(bound, layer, end, tail, width) {
+                        return Some(crate::tighten::Edit {
+                            cut: vec![o.id],
+                            add: vec![json!({"net":net,"layer_id":layer,"width_mm":width,
+                                "start_x_mm":end.0,"start_y_mm":end.1,"end_x_mm":tail.0,"end_y_mm":tail.1})],
+                            vias: 0,
+                            saved: skew,
+                        });
+                    }
+                }
+                continue;
+            }
+            let slack = length - 2. * h - 3. * gap;
+            if slack < 0. || h * 2f64.sqrt() < width {
+                continue;
+            }
+            let u = mul(delta(a, b), 1. / length);
+            let v = (-u.1, u.0);
+            let steps = (slack / width.max(0.1)).ceil().max(1.) as usize;
+            for i in 0..=steps {
+                let t = gap + slack * i as f64 / steps as f64;
+                let start = add(a, mul(u, t));
+                let end = add(start, mul(u, 2. * h + gap));
+                for side in [-h, h] {
+                    let p = add(add(start, mul(u, h)), mul(v, side));
+                    let q = add(p, mul(u, gap));
+                    let path = [a, start, p, q, end, b];
+                    // A same-net pad/via, branch or adjacent meander can
+                    // short the detour without violating inter-net spacing.
+                    let free = |x, y| {
+                        objects.iter().all(|other| {
+                            if other.id == o.id || !other.layers.contains(&layer) {
+                                return true;
+                            }
+                            match other.kind {
+                                ObjectKind::Pad => {
+                                    !other.bounds.intersects(Bounds::around(x, y, width / 2.))
+                                }
+                                ObjectKind::Via => {
+                                    let c = xy(&other.data);
+                                    segment_distance(x, y, c, c)
+                                        > (width + f(&other.data["diameter_mm"])) / 2.
+                                }
+                                ObjectKind::Track => {
+                                    track_points(&other.data).windows(2).all(|e| {
+                                        segment_distance(x, y, e[0], e[1])
+                                            > (width + f(&other.data["width_mm"])) / 2.
+                                    })
+                                }
+                                ObjectKind::Zone => true,
+                            }
+                        })
+                    };
+                    if free(start, end)
+                        && path[1..5].windows(2).all(|e| {
+                            world.validate_track(bound, layer, e[0], e[1], width)
+                                && free(e[0], e[1])
+                        })
+                    {
+                        let add = path
+                            .windows(2)
+                            .map(|e| {
+                                json!({
+                                    "net":net,"width_mm":width,"layer_id":layer,
+                                    "start_x_mm":e[0].0,"start_y_mm":e[0].1,
+                                    "end_x_mm":e[1].0,"end_y_mm":e[1].1
+                                })
+                            })
+                            .collect();
+                        return Some(crate::tighten::Edit {
+                            cut: vec![o.id],
+                            add,
+                            vias: 0,
+                            saved: 0.,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn pair_lengths(base: &ImmutableBase, nets: [&str; 2]) -> [f64; 2] {
+    let mut lengths = [0.; 2];
+    for o in base.view().visible_objects() {
+        if o.kind != ObjectKind::Track {
+            continue;
+        }
+        if let Some(i) = nets.iter().position(|n| o.data["net"] == *n) {
+            lengths[i] += crate::geometry::track_points(&o.data)
+                .windows(2)
+                .map(|e| dist(e[0], e[1]))
+                .sum::<f64>();
+        }
+    }
+    lengths
+}
+
+pub(crate) fn match_lengths(
+    base: &mut ImmutableBase,
+    targets: &std::collections::BTreeSet<String>,
+    deadline: Instant,
+) {
+    let specs = base.view().request()["contract"]["diff_pairs"].clone();
+    for spec in list(&specs) {
+        let nets = [s(&spec["positive_net"]), s(&spec["negative_net"])];
+        if !nets.iter().all(|n| targets.contains(*n)) {
+            continue;
+        }
+        let Some(limit) = spec["max_skew_mm"].as_f64() else {
+            continue;
+        };
+        for _ in 0..8 {
+            if Instant::now() >= deadline {
+                return;
+            }
+            let [a, b] = pair_lengths(base, nets);
+            let skew = (a - b).abs();
+            if a.min(b) == 0. || skew <= limit * 0.9 {
+                break;
+            }
+            let short = nets[usize::from(b < a)];
+            let Some(edit) = compensation(base, short, skew, false, deadline)
+                .or_else(|| compensation(base, nets[usize::from(a < b)], skew, true, deadline))
+            else {
+                break;
+            };
+            let mut tx = base.begin();
+            if crate::tighten::stage(&mut tx, &[edit]).is_err() || !tx.commit_cleanup(deadline) {
+                break;
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2290,6 +2542,90 @@ mod tests {
             rejected.dp_failures[0]["failure_reason"],
             "topology_polarity_rejected"
         );
+    }
+
+    #[test]
+    fn straight_trunk_is_coupled_at_requested_pitch() {
+        let mut req = fixture();
+        req["board"]["geometry_regions"]
+            .as_array_mut()
+            .unwrap()
+            .pop();
+        req["contract"]["diff_pairs"][0]["width_mm"] = json!(0.254);
+        req["contract"]["diff_pairs"][0]["gap_mm"] = json!(0.20);
+        req["board"]["default_clearance_mm"] = json!(0.15);
+        let output = route(
+            &req,
+            &World::new(&req),
+            &crate::geometry::pads(&req),
+            &[],
+            &[],
+            Instant::now() + Duration::from_secs(5),
+        );
+        assert!(output.vias.is_empty());
+        assert!(output.dp_failures.is_empty());
+        let lines = ["P", "N"].map(|n| {
+            output
+                .tracks
+                .iter()
+                .filter(|t| t["net"] == n)
+                .map(crate::protocol::ends)
+                .max_by(|&(a, b), &(c, d)| dist(a, b).total_cmp(&dist(c, d)))
+                .unwrap()
+        });
+        let [(a, b), (c, d)] = lines;
+        assert!(dist(a, b).min(dist(c, d)) > 4.);
+        assert!((segment_distance(a, b, c, d) - 0.454).abs() < 0.003);
+    }
+
+    #[test]
+    fn trim_excess_terminal_overlap_keeps_inset() {
+        let mut req = fixture();
+        req["board"]["components"][1]["pads"][0]["width_mm"] = json!(1.6);
+        let track = json!({"net":"P","ownership":"router_generated","layer_id":1,"width_mm":0.2,
+            "start_x_mm":6.,"start_y_mm":2.65,"end_x_mm":8.,"end_y_mm":2.65});
+        let base = ImmutableBase::from_routing(&req, &[track], &[]);
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let edit = compensation(&base, "P", 0.5, true, deadline).unwrap();
+        let (a, b) = crate::protocol::ends(&edit.add[0]);
+        assert!((dist(a, b) - 1.5).abs() < 1e-6);
+        assert!(compensation(&base, "P", 0.9, true, deadline).is_none());
+    }
+
+    #[test]
+    fn tuning_keeps_endpoints_and_clearance() {
+        let mut req = fixture();
+        req["board"]["geometry_regions"]
+            .as_array_mut()
+            .unwrap()
+            .pop();
+        req["contract"]["diff_pairs"][0]["max_skew_mm"] = json!(0.254);
+        req["board"]["components"][1]["pads"][0]["rel_x_mm"] = json!(-0.6);
+        let tracks = [("P", 2.65, 7.4), ("N", 3.35, 8.)].map(|(net, y, x)| {
+            json!({
+                "net":net, "ownership":"router_generated", "layer_id":1, "width_mm":0.2,
+                "start_x_mm":1.,"start_y_mm":y,"end_x_mm":x,"end_y_mm":y
+            })
+        });
+        let mut base = ImmutableBase::from_routing(&req, &tracks, &[]);
+        let before = ElectricalConnectivityView::new(&base.view());
+        match_lengths(
+            &mut base,
+            &["P".into(), "N".into()].into(),
+            Instant::now() + Duration::from_secs(5),
+        );
+        let [a, b] = pair_lengths(&base, ["P", "N"]);
+        assert!((a - b).abs() < 1e-6, "{a} vs {b}");
+        assert_eq!(
+            before.partition,
+            ElectricalConnectivityView::new(&base.view()).partition
+        );
+        for line in base.view().visible_objects() {
+            if line.kind == ObjectKind::Track && line.data["net"] == "P" {
+                let (a, b) = crate::protocol::ends(&line.data);
+                assert!(a.0 < b.0 && a.1.max(b.1) <= 2.65);
+            }
+        }
     }
 
     #[test]

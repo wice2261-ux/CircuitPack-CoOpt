@@ -4,11 +4,13 @@ mod clearance;
 mod congestion;
 mod connectivity;
 mod contact;
+mod corners;
 mod density;
 mod diff_pair;
 mod escape;
 mod feedback;
 mod geometry;
+mod hygiene;
 #[cfg(test)]
 mod joint_pose_tests;
 mod length_budget;
@@ -26,6 +28,7 @@ mod signature;
 mod smooth;
 mod swap;
 mod tighten;
+mod topology;
 pub mod transaction;
 pub mod views;
 #[cfg(test)]
@@ -486,7 +489,7 @@ fn legal_incumbent(run: &Session) -> bool {
                     t["layer_id"].as_i64().unwrap_or(1),
                     p[0],
                     p[1],
-                    f(&t["width_mm"]),
+                    geometry::swept_width(t),
                     gap,
                 )
             })
@@ -611,6 +614,28 @@ pub fn route(request: Request) -> Result<Value, &'static str> {
         escapes: Default::default(),
     };
     let preserve_all = req["contract"]["run_policy"]["routing_retention"] == "preserve_existing";
+    // A local winner may never have received a whole-board cleanup. Resume
+    // the winning copper without asking negotiated routing to replace it.
+    if req["cleanup_only"] == true {
+        if !req["previous_routing"].is_object() || window.is_some() || !refs.is_empty() {
+            return Err("cleanup requires a complete routing snapshot");
+        }
+        for (name, via) in [("tracks", false), ("vias", true)] {
+            for item in arr(&prev[name]) {
+                base.add(item.clone(), via);
+            }
+        }
+        if !preserve_all {
+            if legal_incumbent(&base) {
+                tighten::optimize(&mut base, &targets);
+            }
+            cleanup::optimize(&mut base, &targets);
+        }
+        return Ok(
+            json!({"result":{"engine_name":"coopt-router-rs","tracks":base.tracks,
+            "vias":base.vias,"metrics":{}},"feedback":{}}),
+        );
+    }
     let total_budget = deadline.duration_since(started);
     let short_budget = total_budget <= Duration::from_secs(10);
     let strict_reserve = if short_budget {
@@ -665,7 +690,7 @@ pub fn route(request: Request) -> Result<Value, &'static str> {
             w.validate_via_global(net, xy(v), f(&v["diameter_mm"]), f(&v["drill_mm"]))
         } else {
             let layer = v["layer_id"].as_i64().unwrap_or(1);
-            let width = f(&v["width_mm"]);
+            let width = geometry::swept_width(v);
             geometry::track_points(v)
                 .windows(2)
                 .all(|e| w.validate_track_global(net, layer, e[0], e[1], width))

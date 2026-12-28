@@ -1026,7 +1026,7 @@ impl<'a> Transaction<'_, 'a> {
                             o.layers[0],
                             p[0],
                             p[1],
-                            f(&v["width_mm"]),
+                            crate::geometry::swept_width(v),
                             gap,
                         )
                     })
@@ -1196,8 +1196,12 @@ impl<'a> Transaction<'_, 'a> {
         self.publish();
         true
     }
+    pub(crate) fn preserves_centerlines(&self) -> bool {
+        crate::topology::preserved(&self.base.view(), &self.view(), &self.delta.dirty_nets)
+    }
     pub(crate) fn commit_cleanup(self, deadline: std::time::Instant) -> bool {
         if std::time::Instant::now() >= deadline
+            || !self.preserves_centerlines()
             || self.validate_changes(true).is_err()
             || std::time::Instant::now() >= deadline
         {

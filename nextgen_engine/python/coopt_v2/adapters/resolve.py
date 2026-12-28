@@ -125,6 +125,13 @@ def resolve_contract_v2(board: BoardIRv2, legacy_contract=None) -> tuple[Contrac
 
     endpoints = [check_typed(e) for e in contract.endpoint_refs]
     for pair in contract.diff_pairs:
+        if derived and board.native_rules:
+            native = board.native_rules
+            if native.pair_width_mm is not None:
+                pair.width_mm = native.pair_width_mm
+            if native.pair_gap_mm is not None:
+                pair.gap_mm = native.pair_gap_mm
+            pair.max_skew_mm = native.pair_skew_mm
         explicit = [check_typed(e) for e in pair.endpoint_refs]
         if pair.stages:
             if pair.flow_chain:

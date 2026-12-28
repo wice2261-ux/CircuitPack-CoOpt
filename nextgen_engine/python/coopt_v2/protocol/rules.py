@@ -8,6 +8,9 @@ from pydantic import Field, model_validator
 
 from .base import BBox2D, ProtocolModel
 
+# Baseline keepout around mechanical openings, including unassigned solid fills.
+MECHANICAL_GAP_MM = 0.254  # 10 mil
+
 
 class RuleValue(ProtocolModel):
     status: Literal["enforced", "disabled", "unknown"] = "unknown"
@@ -23,6 +26,12 @@ class RuleValue(ProtocolModel):
 
 
 class NativeRuleInventory(ProtocolModel):
+    native_contact_mm: float = Field(default=0, ge=0)
+    native_track_mm: float = Field(default=0, ge=0)
+    native_edge_mm: float = Field(default=0, ge=0)
+    pair_width_mm: float | None = Field(default=None, gt=0)
+    pair_gap_mm: float | None = Field(default=None, ge=0)
+    pair_skew_mm: float | None = Field(default=None, ge=0)
     edit_version: str = ""
     safe_matrix_status: Literal["resolved", "unknown_layout"] = "unknown_layout"
     safe_matrix_row_lengths: list[int] = []
@@ -150,6 +159,11 @@ class ManufacturingProfileV2(ProtocolModel):
 
 
 class ResolvedRuleSet(ManufacturingProfileV2):
+    # Primitive-specific routing floors. Keep distinct from blanket profile
+    # rules, which also apply to existing fills and fixed primitives.
+    native_contact_mm: float = Field(default=0, ge=0)
+    native_track_mm: float = Field(default=0, ge=0)
+    native_edge_mm: float = Field(default=0, ge=0)
     profile_name: str = "effective"
     hole_to_hole_plated_mm: float | None = None
     physical_drill_overlap_forbidden: Literal[True] = True
@@ -165,7 +179,13 @@ def _digest(value):
 
 def feature_fingerprint(item) -> str:
     """Exclude working-copy permissions, which can tighten under preserve_existing."""
-    return _digest(item.model_dump(mode="json", exclude={"mutation_policy", "ownership", "bbox"}))
+    excluded = {"mutation_policy", "ownership", "bbox"}
+    if getattr(item, "footprint", None):
+        # The local polygon and its owner are protected, world coordinates follow placement.
+        excluded.update(("outer_ring_mm", "holes_mm", "layer_ids"))
+    else:
+        excluded.add("footprint")
+    return _digest(item.model_dump(mode="json", exclude=excluded))
 
 
 def resolve_effective_rules(board, contract) -> ResolvedRuleSet:
@@ -173,6 +193,9 @@ def resolve_effective_rules(board, contract) -> ResolvedRuleSet:
     result = ResolvedRuleSet()
     bounds = [f"via_{limit}_{quantity}_mm" for quantity in ("diameter", "drill") for limit in ("min", "max")]
     if native:
+        result.native_contact_mm = native.native_contact_mm
+        result.native_track_mm = native.native_track_mm
+        result.native_edge_mm = native.native_edge_mm
         for name in ("hole_to_hole_plated", *bounds):
             rule = getattr(native, name)
             if rule.status == "unknown":

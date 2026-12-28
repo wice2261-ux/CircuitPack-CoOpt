@@ -2,9 +2,12 @@
 from collections import defaultdict
 from itertools import pairwise, product
 from math import cos, radians, sin
+import re
+
+from cpco.pack.clustering import classify_component, is_ground_net, is_power_net
 
 from ..protocol.rules import dedicated_plane_nets
-from .._geometry import courtyard_world
+from .._geometry import courtyard_world, pad_center_world
 from ..planner.placement import component_refs, pose_map
 from ..planner.topology import _port_map, _stage_chords, _tree_chords, count_inversions
 from ..planner.urban import derive_urban_zone_hints
@@ -112,6 +115,45 @@ def _orientation_terms(model, request, poses, rotations, xy, positions, offsets,
         yield (1000 if set(nets) & explicit else 20) * scale * cost
 
 
+def _functional_links(board, contract):
+    """Pin pairs whose proximity is lost in the bounding box of a shared rail."""
+    roles = {c.id: classify_component(c) for c in board.components}
+    targets = defaultdict(list)
+    for c in board.components:
+        if roles[c.id] not in {"IC", "MCU", "SENSOR", "USB_BRIDGE", "POWER_REGULATOR"} or len(c.pads) < 3:
+            continue
+        for p in c.pads:
+            if p.net:
+                targets[p.net].append((c, p))
+    constrained = {(d.cap_endpoint.comp_id, d.target_endpoint.comp_id)
+                   for d in contract.decoupling if d.cap_endpoint and d.target_endpoint}
+    for c in board.components:
+        clock = len(c.pads) in (2, 4) and (
+            roles[c.id] == "OSCILLATOR" or bool(re.search(r"crystal|xtal|\d\s*[kmg]?hz", c.value, re.I)))
+        bypass = (len(c.pads) == 2 and roles[c.id] == "CAPACITOR"
+                  and any(is_ground_net(p.net) for p in c.pads))
+        if not (clock or bypass):
+            continue
+        for pad in c.pads:
+            if not pad.net or is_ground_net(pad.net) or is_power_net(pad.net) != bool(bypass):
+                continue
+            # A crystal can have two separate point-to-point signal nets. A
+            # bypass can share its rail with several ICs. Prefer the original
+            # local group, then the closest supply pin within it.
+            candidates = [(t, p) for t, p in targets[pad.net] if t.id != c.id]
+            if not candidates or (clock and len(candidates) != 1):
+                continue
+
+            def rank(item):
+                t, p = item
+                same = c.group_id not in ("", "0") and c.group_id == t.group_id
+                return not same, pad_center_world(pad, c).distance(pad_center_world(p, t)), t.id, p.pad_number
+
+            t, p = min(candidates, key=rank)
+            if (c.id, t.id) not in constrained:
+                yield (c.id, pad.pad_number, pad.pad_id, pad.net), (t.id, p.pad_number, p.pad_id, p.net), clock
+
+
 def objective_terms(model, request, xy, rotations, bounds, scale, layers=None):
     """Return weighted terms. The caller owns hints and displacement regularization."""
     board, contract = request.board, request.contract
@@ -178,6 +220,13 @@ def objective_terms(model, request, xy, rotations, bounds, scale, layers=None):
             length = sum(span(axis) for axis in zip(a, b))
             terms.extend([12 * length, 500 * excess(length - round(pair.max_dist_mm * scale))])
 
+    if not request.target_nets:
+        for src, dst, clock in _functional_links(board, contract):
+            length = sum(span(axis) for axis in zip(positions[src], positions[dst]))
+            remote = model.new_bool_var("remote_clock" if clock else "remote_supply")
+            model.add(length <= (4 if clock else 6) * scale).only_enforce_if(remote.Not())
+            model.add_hint(remote, 0)
+            terms.extend([(48 if clock else 20) * length, 500 * scale * remote])
     terms.extend(_orientation_terms(model, request, poses, rotations, xy, positions, offsets, scale))
     hints = derive_urban_zone_hints(board, contract)
     packs = {g.pack_id: g.members for g in contract.module_groups}

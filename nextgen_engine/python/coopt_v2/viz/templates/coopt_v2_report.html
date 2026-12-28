@@ -528,7 +528,17 @@ tbody tr:last-child th, tbody tr:last-child td { border-bottom: none; }
       const isDiff = document.getElementById("chk-diff").checked && diffNets.has(t.net);
       ctx.beginPath();
       ctx.moveTo(x1, y1);
-      ctx.lineTo(x2, y2);
+      if (t.arc_angle_deg) {
+        // Y is inverted by toScreen, so reverse the PCB sweep.
+        const sweep = -t.arc_angle_deg * Math.PI / 180;
+        const k = 0.5 / Math.tan(sweep / 2);
+        const cx = (x1 + x2) / 2 - (y2 - y1) * k;
+        const cy = (y1 + y2) / 2 + (x2 - x1) * k;
+        const start = Math.atan2(y1 - cy, x1 - cx);
+        ctx.arc(cx, cy, Math.hypot(x1 - cx, y1 - cy), start, start + sweep, sweep < 0);
+      } else {
+        ctx.lineTo(x2, y2);
+      }
       ctx.strokeStyle = layerColor(t.layer_id, t.net);
       ctx.lineWidth = Math.max(isDiff ? 2.4 : 1.3, (t.width_mm || 0.2) * view.scale);
       ctx.stroke();

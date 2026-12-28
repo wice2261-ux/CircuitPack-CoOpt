@@ -25,7 +25,9 @@ from ..protocol import (
     BoardIRv2, ComponentV2, GeometryRegion, PadV2, PlacementPlanV2,
     RoutingResultV2, TrackV2, ViaV2,
 )
+from ..protocol.board import FootprintOutline
 from ..protocol.rules import (
+    MECHANICAL_GAP_MM,
     LayerOperationPolicyV2, LayerSpecV2, NativeRuleInventory, RuleValue, SourceSnapshotV2, feature_fingerprint,
 )
 from .paths import PathPolygon, contours_to_polygons, path_contours_mm, path_to_polygons_mm, polygon_parts
@@ -169,7 +171,44 @@ def _outline_regions(outlines):
         yield from _regions(region.region_id, "cutout", polygons)
 
 
-def _board_regions(records, outline_layers, active, legacy_cache):
+_MECHANICAL = {"MULTI", "MULTILAYER", "MULTI_LAYER", "MECHANICAL", "SLOT", "HOLE", "DRILL", "NPTH",
+               "CUTOUT", "BOARD_CUTOUT"}
+
+
+def _obstacles(record, active, through_layers, clearance, component=None):
+    data = record.payload
+    layer = data.get("layerId")
+    tags = {str(data.get(k, "")).upper() for k in ("regionType", "polyType", "fillType", "name")}
+    through = layer in through_layers or bool(tags & _MECHANICAL)
+    explicit = record.kind == "REGION" and (tags & {"PROHIBIT", "KEEPOUT"} or data.get("prohibitType"))
+    if "ROUTE_KEEPIN" in tags or not (through or layer in active or explicit):
+        return
+    if not explicit and not through and _text(data.get("netName")):
+        return
+    layers = [12] if through else [layer] if layer is not None else []
+    flags = _prohibitions(data) if explicit else ["TRACK", "VIA", "POUR"]
+    polygons = path_to_polygons_mm(data.get("path"), _COPPER_TOL)
+    if not explicit:
+        # Include contour and buffer chord errors. A narrow slot may be
+        # represented by an open path with a stroke rather than a closed ring.
+        shapes = [item.polygon for item in polygons]
+        if not shapes and data.get("width"):
+            shapes = [LineString(points).buffer(mil_to_mm(data["width"]) / 2, quad_segs=32)
+                      for points, _ in path_contours_mm(data.get("path"), _COPPER_TOL) if len(points) >= 2]
+        gap = (clearance + 2 * _COPPER_TOL) / cos(tau / 256)
+        polygons = [PathPolygon(p, False, _COPPER_TOL)
+                    for p in polygon_parts(unary_union(shapes).buffer(gap, quad_segs=32))]
+    ref = f"{component.id}:{record.id}" if component else record.id
+    for region in _regions(ref, "keepout", polygons, layers=layers, prohibit=flags,
+                           role="keepout" if explicit else "mechanical_obstacle", locked=bool(data.get("locked"))):
+        if component:
+            region.footprint = FootprintOutline(comp_id=component.id, outer=region.outer_ring_mm,
+                                                holes=region.holes_mm, layers=region.layer_ids)
+            region = region.projected(component)
+        yield region
+
+
+def _board_regions(records, outline_layers, active, legacy_cache, through_layers, clearance):
     outline_layers = {11, *outline_layers}
     outlines = []
     outline_lines = []
@@ -178,7 +217,7 @@ def _board_regions(records, outline_layers, active, legacy_cache):
         data = record.payload
         layer = data.get("layerId")
         layers = [] if layer is None else [int(layer)]
-        tags = {str(data.get(key, "")).upper() for key in ("polyType", "regionType", "name")}
+        tags = {str(data.get(key, "")).upper() for key in ("polyType", "regionType", "fillType", "name")}
         kind = record.kind
         if kind in {"POLY", "POLYLINE", "BOARD", "REGION", "LINE", *_ARC_RECORDS} and tags & {"CUTOUT", "BOARD_CUTOUT"}:
             yield from _regions(record.id, "cutout", _shape_polygons([record]))
@@ -194,6 +233,10 @@ def _board_regions(records, outline_layers, active, legacy_cache):
                                 layers=layers, prohibit=_prohibitions(data), locked=bool(data.get("locked")))
         elif kind == "REGION" and "ROUTE_KEEPIN" in tags:
             yield from _regions(record.id, "route_keepin", path_to_polygons_mm(data.get("path")), layers=layers)
+        elif kind in {"FILL", "REGION"} and (
+            layer in through_layers or tags & _MECHANICAL or not _text(data.get("netName"))
+        ):
+            yield from _obstacles(record, active, through_layers, clearance)
         elif kind == "POUR" and layer in active:
             pour_records[record.id] = record
             yield from _regions(record.id, "copper_zone", path_to_polygons_mm(data.get("path")),
@@ -302,7 +345,7 @@ def _pad_v2(pad, record, side):
     )
 
 
-def _board_components(stream, records, legacy):
+def _board_components(stream, records, legacy, geometry, active, through_layers, clearance):
     attrs = _child_attrs(records)
     footprints = _library(stream, "FOOTPRINT")
     devices = _library(stream, "DEVICE")
@@ -316,6 +359,9 @@ def _board_components(stream, records, legacy):
         footprint_id = _reference(fields.get("Footprint") or record.payload.get("footprintId")
                                   or _attrs(device.get("attributes")).get("Footprint"))
         _, shapes = footprints.get(footprint_id, ({}, []))
+        for shape in shapes:
+            if shape.kind in {"FILL", "REGION"}:
+                geometry.extend(_obstacles(shape, active, through_layers, clearance, comp))
         if footprint_id not in courtyard_cache:
             polygons = _shape_polygons(r for r in shapes if _courtyard_record(r))
             courtyard = unary_union([item.polygon for item in polygons])
@@ -355,6 +401,38 @@ _EPCB_32 = NativeRuleSchema("epcb2", ("3", "2"), tuple(
 ))
 
 
+def _routing_defaults(safe, pair):
+    """Read only the verified subset of the 3.2 all-layer triangular layout."""
+    fields = {}
+    scopes = safe.get("safeSpacing") or []
+    if safe.get("isForAll") == "ALL" and len(scopes) == 1:
+        scope = scopes[0]
+        cells = scope.get("content") or []
+        # Unlabelled primitive columns cannot distinguish customized pad/via
+        # variants. Use the strictest copper contact and outline entries.
+        if (scope.get("isOpen") and not scope.get("columnNames") and len(cells) == 13
+                and all(isinstance(row, list) and len(row) == size
+                        and all(type(v) in (int, float) and v >= 0 for v in row)
+                        for size, row in zip((*range(1, 12), 11, 12), cells))):
+            fields.update(native_track_mm=mil_to_mm(cells[0][0]),
+                          native_contact_mm=mil_to_mm(max(max(row) for row in cells[1:7])),
+                          native_edge_mm=mil_to_mm(max(cells[11][:7])))
+    for key, prefix, target in (("stroWidth", "stro", "pair_width_mm"),
+                                ("spacing", "spac", "pair_gap_mm")):
+        scope = pair.get(key) or {}
+        rows = scope.get("content") or []
+        if scope.get("isOpen") and len(rows) == 1 and isinstance(rows[0], dict):
+            row = rows[0]
+            value = row.get(prefix + "Def")
+            if (type(value) in (int, float) and value > 0
+                    and row.get(prefix + "Min", 0) <= value <= row.get(prefix + "Max", value)):
+                fields[target] = mil_to_mm(value)
+    skew = pair.get("differPairLenTolerMax")
+    if type(skew) in (int, float) and skew >= 0:
+        fields["pair_skew_mm"] = mil_to_mm(skew)
+    return fields
+
+
 def _native_rules(records, active, edit_version):
     # Legacy unversioned records support named scalar fields only, never positional cells.
     schema = _EPCB_32 if not edit_version or tuple(edit_version.split(".")[:2]) == _EPCB_32.version else None
@@ -371,8 +449,7 @@ def _native_rules(records, active, edit_version):
     layouts = [(s.get("layerId"), s.get("isOpen", True), s.get("columnNames") or [],
                 [len(row) if isinstance(row, list) else None for row in s.get("content") or []]) for s in scopes]
     rows = next((lengths for _, enabled, _, lengths in layouts if enabled and None not in lengths), [])
-    # No certified primitive-to-cell mapping exists yet, even for a triangular layout.
-    # Keep the complete scope, original labels and cells available for future decoders.
+    # Partial routing bounds do not certify the rest of the SAFE matrix.
     fingerprint = _digest((_EPCB_32.family, edit_version, layouts, safe.get("isForAll"), sorted(safe)))
     fields = dict(edit_version=edit_version, safe_matrix_status="unknown_layout",
                   safe_matrix_row_lengths=rows, safe_matrix_raw=safe, safe_layout_fingerprint=fingerprint,
@@ -382,6 +459,8 @@ def _native_rules(records, active, edit_version):
     fields.update(solder_mask_sentinels=sentinels,
                   solder_mask_status="unknown_sentinel" if sentinels else "resolved" if solder else "missing")
     if schema:
+        if edit_version:
+            fields.update(_routing_defaults(safe, contexts.get("DIFFER_ENTAIL", {})))
         other = contexts.get("OTHER", {})
         clearance = other.get("otherClearance", other).get("holeClearance")
         if clearance is not None and clearance >= 0:
@@ -450,7 +529,7 @@ def _routes(records, legacy, active, spans):
         layer = data.get("layerId")
         # cpco does not classify INNER_PLANE as copper. Keep its imported tracks too.
         arc = record.kind in _ARC_RECORDS
-        if (arc or record.kind == "LINE" and record.id not in track_ids) and layer in active:
+        if (arc or record.kind == "LINE") and record.id not in track_ids and layer in active:
             (x0, y0), (x1, y1) = [_xy_in_mm(p) for p in _line_points(data)]
             tracks.append(TrackV2(id=record.id, net=_text(data.get("netName")), layer_id=layer,
                                   start_x_mm=x0, start_y_mm=y0, end_x_mm=x1, end_y_mm=y1,
@@ -525,8 +604,11 @@ def load_board_v2(path: str | Path) -> BoardIRv2:
     version = str(next(stream.sections("PCB")).payload.get("editVersion") or "")
     major = version.partition(".")[0]
     legacy_cache = not major.isdigit() or int(major) < 4
-    geometry = list(_board_regions(records, outline_layers, active, legacy_cache))
     native = _native_rules(records, active, version)
+    through_layers = {0, 12, 14, *(layer for layer, kind in layer_types.items() if kind in _MECHANICAL)}
+    clearance = MECHANICAL_GAP_MM
+    geometry = list(_board_regions(records, outline_layers, active, legacy_cache, through_layers, clearance))
+    components = list(_board_components(stream, records, legacy, geometry, active, through_layers, clearance))
     tracks, vias = _routes(records, legacy, active, native.authorized_blind_spans)
     snapshot = _snapshot(active, tracks, vias, geometry, native)
     plane_nets = defaultdict(set)
@@ -557,7 +639,7 @@ def load_board_v2(path: str | Path) -> BoardIRv2:
         layer_operation_policies=infer_layer_operation_policies(stack, snapshot),
         authorized_via_spans=[active, *native.authorized_blind_spans.values()],
         plane_layer_nets={layer: next(iter(nets)) for layer, nets in plane_nets.items() if len(nets) == 1},
-        components=list(_board_components(stream, records, legacy)), tracks=tracks, vias=vias,
+        components=components, tracks=tracks, vias=vias,
         nets=[net.model_dump() for net in legacy.nets], diff_pairs=[pair.model_dump() for pair in legacy.diff_pairs],
     )
 
@@ -576,7 +658,7 @@ def _apply_routes(stream, index, records, board, routing, replace_unlocked, move
     by_id = {r.id: r for r in records if r.id}
     if "" in ids or len(ids) != len(requested):
         raise ValueError("Route IDs must be nonempty and unique")
-    changed_tracks, changed_vias, changed_arcs = [], [], []
+    changed_tracks, changed_vias = [], []
     via_fields = []
     retired = set()
     changed_ids = set()
@@ -587,7 +669,9 @@ def _apply_routes(stream, index, records, board, routing, replace_unlocked, move
             continue
         if existing is not None and (existing.locked or existing.mutation_policy == "preserve"):
             raise ValueError(f"Cannot change locked or protected copper {item.id!r}")
-        if existing is not None and isinstance(existing, ViaV2) != isinstance(item, ViaV2):
+        if existing is not None and (isinstance(existing, ViaV2) != isinstance(item, ViaV2)
+                                     or isinstance(item, TrackV2) and isinstance(existing, TrackV2)
+                                     and bool(existing.arc_angle_deg) != bool(item.arc_angle_deg)):
             # A cleared reroute can reuse a generated ID for a different
             # primitive. Retire all revisions of the old kind before insertion.
             if not replace_unlocked or item.ownership != "router_generated":
@@ -600,10 +684,7 @@ def _apply_routes(stream, index, records, board, routing, replace_unlocked, move
         if isinstance(item, TrackV2):
             if item.layer_id not in board.active_copper_layers:
                 raise ValueError(f"Track {item.id!r} must use an active copper layer")
-            if item.arc_angle_deg is None:
-                changed_tracks.append(item.model_dump())
-            else:
-                changed_arcs.append(item)
+            changed_tracks.append(item.model_dump())
         else:
             if item.span_kind == "unknown_span" or item.approved_structure_id:
                 raise ValueError(f"Via {item.id!r} has no verified process representation")
@@ -645,22 +726,6 @@ def _apply_routes(stream, index, records, board, routing, replace_unlocked, move
             r for r in stream.records if r.doc_index != index or (r.kind, r.id) not in retired
         ]
     apply_routing_to_epcb2(stream, RoutingResult(tracks=changed_tracks, vias=changed_vias, engine_name=routing.engine_name))
-    ticket = max((r.header.get("ticket", 0) for r in stream.section_records(index)), default=0)
-    new_arcs = []
-    for track in changed_arcs:
-        fields = dict(netName=track.net, layerId=track.layer_id, locked=track.locked, angle=track.arc_angle_deg,
-                      startX=mm_to_mil(track.start_x_mm), startY=mm_to_mil(track.start_y_mm),
-                      endX=mm_to_mil(track.end_x_mm), endY=mm_to_mil(track.end_y_mm), width=mm_to_mil(track.width_mm))
-        if track.id in by_id:
-            record = by_id[track.id]
-            if record.kind not in _ARC_RECORDS or track.id not in before:
-                raise ValueError(f"Arc {track.id!r} collides with a different PCB primitive")
-            record.update_payload(**fields)
-        else:
-            ticket += 1
-            new_arcs.append(({"type": "ARC", "ticket": ticket, "id": track.id},
-                             {"partitionId": "", "groupId": 0, "zIndex": -1, **fields}))
-    stream.insert_records(index, new_arcs)
     if via_fields:
         edited = {r.id: r for r in stream.active_records(index) if r.kind == "VIA"}
         for ref, fields in via_fields:

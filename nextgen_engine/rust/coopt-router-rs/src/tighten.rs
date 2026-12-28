@@ -261,6 +261,9 @@ pub(crate) fn stage(
 fn replace(base: &mut ImmutableBase, edits: &[Edit], deadline: Instant) -> Result<bool, Rejection> {
     let mut tx = base.begin();
     stage(&mut tx, edits)?;
+    if !tx.preserves_centerlines() {
+        return Ok(false);
+    }
     Ok(tx.commit_before(deadline))
 }
 

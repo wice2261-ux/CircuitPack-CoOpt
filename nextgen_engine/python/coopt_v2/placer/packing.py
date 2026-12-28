@@ -38,8 +38,8 @@ def rectangles(shape):
                 yield part.bounds
 
 
-def obstacles(board, contract, outline, cutouts, refs):
-    for shape, margin in ((outline.envelope.difference(outline), 0), (cutouts, .001)):
+def obstacles(board, contract, outline, cutouts, refs, *, edge_margin=0):
+    for shape, margin in ((outline.envelope.difference(outline), edge_margin), (cutouts, max(.001, edge_margin))):
         for rect in rectangles(shape):
             yield rect, None, None, margin
     for region in board.geometry_regions:

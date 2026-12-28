@@ -14,6 +14,7 @@ from ..protocol import (
     BBox2D, ComponentPoseV2, EngineCapabilities, PlacementEngineV2, PlacementPlanV2, resolve_mobility_policies,
 )
 from ..protocol.constraints import policy_fixed_ids
+from ..protocol.rules import resolve_effective_rules
 from ..waivers import effective_contract
 from .channel_graph import build_channel_graph, price_channel_congestion
 from .topology import evaluate_port_inversions, rotate_rigid_group
@@ -115,6 +116,14 @@ class PlacementScorer:
         self.board, self.contract = request.board, effective_contract(request.board, request.contract)
         self.mobility = resolve_mobility_policies(self.board, self.contract)
         self.outline, self.cutouts = _outline(self.board)
+        rules = resolve_effective_rules(self.board, self.contract)
+        # Synthetic IR with no fabrication metadata uses a 0.25 mm land
+        # envelope. Native jobs require at least the full 10 mil setback.
+        self.edge_gap = max(rules.copper_to_edge_mm, .254 if self.board.native_rules else .25,
+                            rules.native_edge_mm)
+        self.pad_gap = max(.20, self.board.default_clearance_mm, rules.native_contact_mm)
+        self._fixed = fixed_components(self.board, self.contract)
+        self._edge_boundary = self.outline.boundary if self.outline is not None else None
         self._pose_keys = {}
         self._courtyards = {}
         self._copper = {}
@@ -163,9 +172,25 @@ class PlacementScorer:
                 by_component[pad.endpoint[0]].append(pad)
             self._copper.update(by_component)
         pads = [pad for c in self.board.components for pad in self._copper[c.id]]
-        if any(pads[a].net != pads[b].net and (pads[a].net or pads[b].net)
-               and pads[a].geometry.intersects(pads[b].geometry) for a, b, _ in nearby_copper(pads, 0)):
-            return False
+        fixed = self._fixed.difference(unlocks)
+        for pad in pads:
+            if not pad.layers or pad.endpoint[0] in fixed:
+                continue
+            if self.outline is not None and (not self.outline.covers(pad.geometry)
+                    or pad.geometry.distance(self._edge_boundary) < self.edge_gap - 1e-8):
+                return False
+            if not self.cutouts.is_empty and pad.geometry.distance(self.cutouts) < self.edge_gap - 1e-8:
+                return False
+        for a, b, _ in nearby_copper(pads, self.pad_gap):
+            first, second = pads[a], pads[b]
+            if first.net == second.net:
+                continue
+            i, j = first.endpoint[0], second.endpoint[0]
+            if i != j and (i not in fixed or j not in fixed):
+                if first.geometry.distance(second.geometry) < self.pad_gap - 1e-8:
+                    return False
+            elif first.geometry.intersects(second.geometry):
+                return False
         for witness, blocked in cut_boxes(self.request):
             if blocked and all(abs(poses[i].x_mm - x) <= .25 and abs(poses[i].y_mm - y) <= .25
                                and abs((poses[i].angle_deg - a + 180) % 360 - 180) < 1e-6

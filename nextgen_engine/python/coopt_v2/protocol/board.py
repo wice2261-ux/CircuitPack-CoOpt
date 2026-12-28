@@ -22,7 +22,16 @@ class PhysicalFeature(ProtocolModel):
     mutation_policy: Literal["preserve", "replaceable", "derived_rebuildable"] = "replaceable"
 
 
+class FootprintOutline(ProtocolModel):
+    comp_id: str
+    outer: Ring
+    holes: list[Ring]
+    layers: list[int]
+
+
 class GeometryRegion(PhysicalFeature):
+    # Source frame is immutable. Routing and audit consume a world projection.
+    footprint: FootprintOutline | None = None
     ownership: Literal["imported", "router_generated", "conservative_preview"] = "imported"
     fill_validity: Literal["valid", "stale", "missing", "rebuilt"] | None = None
     input_geometry_digest: str = ""
@@ -57,6 +66,17 @@ class GeometryRegion(PhysicalFeature):
 
     def applies_to(self, layers) -> bool:
         return not self.layer_ids or 12 in self.layer_ids or bool(set(self.layer_ids).intersection(layers))
+
+    def projected(self, pose):
+        from .._geometry import footprint_to_world
+
+        local = self.footprint
+        shape = footprint_to_world(Polygon(local.outer, local.holes), pose)
+        layers = [3 - n if pose.layer == "BOTTOM" and n in (1, 2) else n for n in local.layers]
+        return self.model_copy(update={
+            "outer_ring_mm": list(shape.exterior.coords),
+            "holes_mm": [list(h.coords) for h in shape.interiors], "layer_ids": layers,
+        }).normalize_polygon()
 
 
 class PadV2(ProtocolModel):
@@ -277,3 +297,14 @@ class BoardIRv2(ProtocolModel):
     def pin_net_identity(self):
         """Stable pin-net multiset, including unnamed nets and duplicate pad numbers."""
         return sorted((c.id, c.designator, p.pad_number, p.net) for c in self.components for p in c.pads)
+
+    def with_placed_regions(self, placement):
+        """Reproject from the footprint, even after repeated moves or side flips."""
+        if placement is None or not any(r.footprint for r in self.geometry_regions):
+            return self
+        poses = {c.id: c for c in self.components}
+        poses.update((p.comp_id, p) for p in placement.poses)
+        return self.model_copy(update={"geometry_regions": [
+            region.projected(poses[region.footprint.comp_id]) if region.footprint else region
+            for region in self.geometry_regions
+        ]})

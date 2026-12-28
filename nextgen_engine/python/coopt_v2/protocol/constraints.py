@@ -57,6 +57,7 @@ class DiffPairV2Constraint(ProtocolModel):
     endpoint_refs: list[TypedEndpointRef] = Field(default_factory=list)
     width_mm: float = Field(default=0.15, gt=0)
     gap_mm: float = Field(default=0.15, ge=0)
+    max_skew_mm: float | None = Field(default=None, ge=0)
     max_vias: int = Field(default=2, ge=0)
 
 

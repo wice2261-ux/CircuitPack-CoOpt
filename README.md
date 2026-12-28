@@ -86,7 +86,17 @@ flowchart LR
 | **BoardC** | **`off` / `rule`** | **244/244 (100%)** | 109 / 109 | **891.5 / 891.5** | 0 / 2 | 0 / 3,126 (est) | — / approve |
 | **BoardC** | `api` (deepseek-flash) | 240/244 (98.36%) | 120 | 888.7 | 2 | **10,354 (真实)** | revise_constraints |
 
-### 3. 四大官方验收案例（`benchmarks/run_acceptance.py`）
+### 3. 制造级 DFM 与布线工艺治理（真实立创原生 `PCB_Drc` 清零实测）
+
+在 `lceda-pro --headless` 真实原生 `PCB_Drc` 下，通过通用封装多层机械特征导入、中心线拓扑连通守卫、焊盘内拉与过孔居中、原生 `ARC`（`arcType: "DOT"`）切线圆弧化、真实变换后焊盘板边/异网焊盘布局 DFM 约束及对称差分对升级，三板合计**可修复原生 DRC 报错从 `65 → 44 → 0` 全部清零**（每板剩余 1 条为已证实的未改动原板自带 `Netlist Error`）：
+
+| 基准板 | 原生 DRC 总计（可修项） | 连通端点 / Tier-0 / 格式错误 | 最小焊盘到板边 / 异网焊盘间距 | 原生 `ARC` | 差分对（误差 / P-N 过孔） |
+| :--- | :---: | :---: | :---: | :---: | :--- |
+| **BoardA_USB_Power** | `36 → 1` (**可修 `35 → 0`**) | `51/51` · `0` · `0` | `2.000 mm` / `0.218 mm` | 1 | `DP1`: `0.228 mm` (`2/2`) |
+| **BoardB_MCU_Base** | `22 → 1` (**可修 `21 → 0`**) | `52/52` · `0` · `0` | `2.690 mm` / `0.246 mm` | 0 | `U3-OSC1: 6.15 mm` |
+| **BoardC_IMU_4L** (4层) | `10 → 1` (**可修 `9 → 0`**) | `244/244` (重铺一致) · `0` · `0` | `0.636 mm` / `0.484 mm` | 9 | `DP1: 0.114 mm (0/0)` · `DP2/3: 0.00024 mm (0/0)` |
+
+### 4. 四大官方验收案例（`benchmarks/run_acceptance.py`）
 - `case1_imu_coopt`：**PASS**（61 器件 4 层 IMU 板，综合分 `0.00 → 58.95`，0 底层器件，0 验证错误）
 - `case2_hwpack_roundtrip`：**PASS**（CircuitPack 反编译 2 包 → 3 次安装 → 协同优化 → 回写校验 → 导出 4 包 + HTML 选型器）
 - `case3_congestion_recovery`：**PASS**（禁布区冲突 `2 → 0`，综合分 `62.36 → 99.21`，0 验证错误）
@@ -156,7 +166,7 @@ python benchmarks/run_ladder_acceptance.py --levels 0,1,2,3,4,5,6,7 --out-dir ./
 python benchmarks/run_external_comparison.py --out ./work_temp/external_run
 python benchmarks/run_agent_closed_loop_benchmark.py --modes off,rule --out-dir ./work_temp/agent_bench
 
-# 全量自动化回归测试（Rust 140+ 项 & Python 450+ 项）
+# 全量自动化回归测试（Rust 167 项 & Python 450+ 项）
 cargo test --manifest-path nextgen_engine/rust/coopt-router-rs/Cargo.toml --offline
 pytest -q -p no:cacheprovider
 ```

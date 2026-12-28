@@ -194,7 +194,7 @@ _COOPT_V2_ROUTERS = {"builtin", "default", "coopt_v2", "rust"}
 
 def _placement_region(region):
     flags = set(map(str.upper, region.prohibit_types))
-    if region.kind == "keepout" and "TRACK" in flags and "COMPONENT" not in flags:
+    if not region.footprint and region.kind == "keepout" and "TRACK" in flags and "COMPONENT" not in flags:
         return region.model_copy(update={"prohibit_types": [*region.prohibit_types, "COMPONENT"]})
     return region
 
@@ -243,7 +243,7 @@ def _run_coopt_v2_pipeline(
     from coopt_v2.adapters import load_board_v2, writeback_v2
     from coopt_v2.adapters.repour import can_native_repour, rebuild_pours_headless
     from coopt_v2.eval._benchmark import clear_unlocked_routing
-    from coopt_v2.eval.auditor import audit_board_v2
+    from coopt_v2.eval import audit_board_v2
     from coopt_v2.orchestrator.coopt_v2 import (
         CoOptResult, CounterfactualOrchestratorV2, _unsafe, complete as is_complete, large_preview,
     )
@@ -251,7 +251,7 @@ def _run_coopt_v2_pipeline(
     from coopt_v2.placer.cpsat_placer import CPSATPlacementEngineV2, NoLegalPlacement
     from coopt_v2.planner.placement import PlacementScorer, PortChannelPlacerV2
     from coopt_v2.protocol import PlacementPlanV2, PlacementRequestV2, RoutingRequestV2
-    from coopt_v2.router import resolve_routing_engine
+    from coopt_v2.router import RustRoutingEngineV2, resolve_routing_engine
 
     wall_start = monotonic()
     resolved_placer = placement_engine_spec if placement_engine_spec in ("cpsat", "port_channel") else placer_mode
@@ -392,6 +392,28 @@ def _run_coopt_v2_pipeline(
         })
 
     def _materialize_and_audit(winner_obj, final_dest: Path | None, active_contract):
+        # Local repair trials protect their exterior. Recheck the selected
+        # whole board once the window is gone, before native fill generation.
+        routes = winner_obj.routing.result
+        # A retained baseline in a read-only preview is already a full-board
+        # route. Re-polishing it would change the incumbent after comparison.
+        if ((final_dest is not None or winner_obj.routing is not base_route_out)
+                and isinstance(routing_engine, RustRoutingEngineV2) and routes.tracks
+                and not winner_obj.audit.unconnected_endpoints):
+            candidate = routing_engine.route(RoutingRequestV2(
+                board=working_v2, placement=winner_obj.placement, contract=active_contract,
+                previous_routing=routes, cleanup_only=True, time_budget_s=5.,
+                pour_realization_mode=pour_mode,
+            )).result
+            if candidate.tracks != routes.tracks:
+                polished = routes.model_copy(update={"tracks": candidate.tracks, "vias": candidate.vias})
+                checked = audit_board_v2(
+                    working_v2, winner_obj.placement, polished, active_contract,
+                    rigid_edge_unlocks=winner_obj.rigid_edge_unlocks, pour_realization_mode=pour_mode)
+                if (not _unsafe(checked, checked.compare_defects(winner_obj.audit))
+                        and checked.lexicographic_key()[:3] <= winner_obj.audit.lexicographic_key()[:3]):
+                    winner_obj.routing.result = polished
+                    winner_obj.audit = checked
         repour_info: dict[str, Any] = {"mode": repour_mode, "status": "off"}
         val_summary: dict[str, Any] | None = None
         written_path: str | None = None

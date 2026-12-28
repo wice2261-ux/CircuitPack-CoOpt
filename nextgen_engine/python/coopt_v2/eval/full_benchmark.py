@@ -37,7 +37,7 @@ def _placer(name):
 def _placement_region(region):
     """Avoid stranding terminals in track exclusions during placement only."""
     flags = set(map(str.upper, region.prohibit_types))
-    if region.kind == "keepout" and "TRACK" in flags and "COMPONENT" not in flags:
+    if not region.footprint and region.kind == "keepout" and "TRACK" in flags and "COMPONENT" not in flags:
         return region.model_copy(update={"prohibit_types": [*region.prohibit_types, "COMPONENT"]})
     return region
 

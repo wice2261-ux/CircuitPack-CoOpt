@@ -180,7 +180,8 @@ class _RouteSession:
                 if not any(terminal in group for group in self.groups[track.net]):
                     self.groups[track.net].append({terminal})
         self.ids = {item.id for item in (*self.tracks, *self.vias)}
-        self.index = ClearanceIndex(self.board, self.contract, self.poses, self.tracks, self.vias, request.local_window)
+        self.index = ClearanceIndex(request.routing_geometry(), self.contract, self.poses, self.tracks, self.vias,
+                                    request.local_window)
         self.search = Search(self.index, self.board, request, pitch, deadline)
         self.failures = []
         self.pair_nets = {}

@@ -63,6 +63,7 @@ class TrackSegment(BaseModel):
     end_x_mm: float
     end_y_mm: float
     width_mm: float
+    arc_angle_deg: float | None = Field(default=None, gt=-360, lt=360)
     locked: bool = False
 
 

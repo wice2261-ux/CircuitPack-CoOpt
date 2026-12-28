@@ -12,7 +12,7 @@ from shapely.geometry import box
 from shapely.ops import unary_union
 
 from .._geometry import courtyard_world, footprint_to_world
-from ..eval.auditor import audit_board_v2
+from ..eval import audit_board_v2
 from ..planner.density_field import escape_throats
 from ..planner.topology import evaluate_port_inversions, port_face_misalignments
 from ..waivers import bottom_exemptions, effective_contract
@@ -29,6 +29,11 @@ S = 1000
 
 def _turns(x, y):
     return ((x, y), (-y, x), (-x, -y), (y, -x))
+
+
+def _rotated_bounds(rect):
+    l, b, r, t = rect
+    return ((l,b,r,t),(-t,l,-b,r),(-r,-t,-l,-b),(b,-r,t,-l))
 
 
 def _select(bits, values):
@@ -319,21 +324,62 @@ class CPSATPlacementEngineV2(PlacementEngineV2):
             layers[i] = locked.get(i, "BOTTOM" if i in exempt else "TOP" if top else p.layer)
             if top and layers[i] != "TOP":
                 raise ValueError("Conflicting layer constraints")
-        local = {}
+        local, edge_bounds = {}, {}
+        # Reserve half the inter-component clearance on each part. Keep the
+        # larger board-edge allowance separate from component packing.
+        half_gap = scorer.pad_gap / 2 + .002
+        edge_gap = scorer.edge_gap + (.002 if board.native_rules else 0)
+        # A fresh placement beside mechanical openings needs an escape
+        # channel around the outer row of lands. Otherwise even a legal
+        # packing can trap a return pad between a slot and the outline.
+        if (not board.tracks and board.native_rules and board.native_rules.native_edge_mm
+                and any(r.feature_role == "mechanical_obstacle" for r in board.geometry_regions)):
+            edge_gap += board.default_track_width_mm + board.default_clearance_mm
         for i, c in components.items():
             if scope is not None and i not in scope.members:
                 continue
             pose = original[i].model_copy(update={"x_mm": 0, "y_mm": 0, "layer": layers[i]})
             # Land patterns can extend well beyond the mechanical courtyard.
             shapes = [courtyard_world(c, pose)]
-            shapes.extend(footprint_to_world(pad.local_copper(), pose).envelope.buffer(.005)
-                          for pad in c.pads)
+            lands = [footprint_to_world(pad.local_copper(), pose).envelope for pad in c.pads]
+            if lands:
+                copper = unary_union(lands).envelope
+                shapes.append(copper.buffer(half_gap).envelope)
+                edge_bounds[i] = _rotated_bounds(copper.buffer(edge_gap).bounds)
+            if fresh or not board.tracks:
+                # When a mechanical opening closes one end of a narrow land,
+                # leave space for a dog-bone at the other end. A neighbouring
+                # courtyard packed flush here can make the land unreachable.
+                openings = [r.projected(pose).polygon for r in board.geometry_regions
+                            if r.footprint and r.footprint.comp_id == i
+                            and r.feature_role == "mechanical_obstacle"]
+                if openings:
+                    reserve = board.default_via_diameter_mm + board.default_clearance_mm
+                    for pad in c.pads:
+                        if not pad.net or pad.is_through_hole:
+                            continue
+                        land = footprint_to_world(pad.local_copper(), pose)
+                        for opening in openings:
+                            if land.distance(opening) > board.default_via_diameter_mm / 2:
+                                continue
+                            x, y, u, v = land.bounds
+                            if min(u-x, v-y) >= board.default_via_diameter_mm:
+                                continue
+                            if v-y > u-x:
+                                dy = reserve if land.centroid.y > opening.centroid.y else -reserve
+                                shapes.append(box(x, y+dy, u, v+dy))
+                            elif u-x > v-y:
+                                dx = reserve if land.centroid.x > opening.centroid.x else -reserve
+                                shapes.append(box(x+dx, y, u+dx, v))
             local[i] = unary_union(shapes).bounds
         outline = scorer.outline
         if outline is None:
             extent = 10 + max((abs(v) for p in base.values() for v in (p.x_mm,p.y_mm)), default=0)
             outline = box(-extent, -extent, extent, extent)
-        avoid = list(obstacles(board, contract, outline, scorer.cutouts, refs))
+        # Already reserved half_gap in the packing boxes. Notches and internal
+        # cutouts need the remaining setback, as does the coarse seed.
+        margin = max(0., edge_gap - half_gap) if edge_bounds else 0.
+        avoid = list(obstacles(board, contract, outline, scorer.cutouts, refs, edge_margin=margin))
         if scope is not None:
             # Frozen footprints are obstacles, with no rotation, grid or objective variables.
             window = box(*request.local_window.bounds)
@@ -342,7 +388,7 @@ class CPSATPlacementEngineV2(PlacementEngineV2):
             for i in sorted(components.keys() - scope.members):
                 c, pose = components[i], base[i]
                 shapes = [courtyard_world(c, pose)]
-                shapes.extend(footprint_to_world(p.local_copper(), pose).buffer(.005) for p in c.pads)
+                shapes.extend(footprint_to_world(p.local_copper(), pose).buffer(half_gap) for p in c.pads)
                 rect = unary_union(shapes).envelope
                 if rect.intersects(window):
                     avoid.append((rect.bounds, pose.layer, None, 0))
@@ -409,8 +455,7 @@ class CPSATPlacementEngineV2(PlacementEngineV2):
                         model.add_multiplication_equality(square, [delta, delta])
                         squares.append(square)
                     model.add(sum(squares) <= radius**2)
-                l,b,r,t = local[i]
-                variants = ((l,b,r,t),(-t,l,-b,r),(-r,-t,-l,-b),(b,-r,t,-l))
+                variants = _rotated_bounds(local[i])
                 if block.fixed and i not in unlocks:
                     frozen[i] = box(*(round(v*S)+round((base[i].x_mm, base[i].y_mm)[j%2]*S)
                                       for j,v in enumerate(variants[turn])))
@@ -420,6 +465,10 @@ class CPSATPlacementEngineV2(PlacementEngineV2):
                     if not block.fixed or i in unlocks:
                         sign = 1 if j < 2 else -1
                         model.add(sign*edge >= sign*round(outline.bounds[j]*S))
+                        if i in edge_bounds and scorer.outline is not None:
+                            offsets = [round(v[j]*S) for v in edge_bounds[i]]
+                            model.add(sign*(xy[i][j%2] + _select(bits, offsets))
+                                      >= sign*round(outline.bounds[j]*S))
                         if scope is not None:
                             model.add(sign*edge >= ceil(sign*request.local_window.bounds[j]*S))
         _constrain_geometry(model, bounds, layers, avoid, limit, frozen)

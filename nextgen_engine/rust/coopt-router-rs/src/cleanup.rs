@@ -195,7 +195,7 @@ fn simplify(
         .flat_map(|e| [(e.a, e.layer), (e.b, e.layer)])
         .collect();
     for (p, l) in corners {
-        if centers.iter().any(|&q| distance(p, q) < 1e-8)
+        if centers.iter().any(|&q| distance(p, q) <= EPS)
             || fixed
                 .iter()
                 .any(|e| e.layer == l && segment_distance(p, p, e.a, e.b) < 1e-8)
@@ -227,6 +227,12 @@ fn simplify(
             (p.0 + t * (q.0 - p.0), p.1 + t * (q.1 - p.1))
         };
         let (x, y) = (trim(a), trim(b));
+        if centers
+            .iter()
+            .any(|&q| segment_distance(q, q, p, x).min(segment_distance(q, q, p, y)) <= EPS)
+        {
+            continue;
+        }
         let parts = [e.span(a, x), e.span(x, y), o.span(y, b)];
         if !parts.iter().copied().all(&legal) {
             continue;
@@ -305,6 +311,9 @@ fn proposals(base: &mut ImmutableBase, targets: &BTreeSet<String>, deadline: Ins
             if tighten::stage(&mut tx, std::slice::from_ref(&change)).is_err() {
                 return false;
             }
+            if !tx.preserves_centerlines() {
+                return false;
+            }
             let after = View::on_net(&tx.view(), &n);
             before.partition == after.partition
                 && before.compat_partition == after.compat_partition
@@ -336,7 +345,7 @@ fn proposals(base: &mut ImmutableBase, targets: &BTreeSet<String>, deadline: Ins
     edits
 }
 
-fn apply(base: &mut ImmutableBase, edits: &[Edit], deadline: Instant) {
+pub(crate) fn apply(base: &mut ImmutableBase, edits: &[Edit], deadline: Instant) {
     if edits.is_empty() || Instant::now() >= deadline {
         return;
     }
@@ -362,6 +371,16 @@ pub(crate) fn optimize(run: &mut Session, targets: &BTreeSet<String>) {
     let edits = proposals(&mut base, targets, run.deadline);
     let revision = base.view().version().0;
     apply(&mut base, &edits, run.deadline);
+    crate::topology::repair(&mut base, targets, run.deadline);
+    crate::hygiene::repair(&mut base, targets, run.deadline);
+    // Landing repairs may expose a bend or leave two collinear pieces.
+    // Re-evaluate these on the selected whole-board snapshot.
+    if run.req["cleanup_only"] == true {
+        let edits = proposals(&mut base, targets, run.deadline);
+        apply(&mut base, &edits, run.deadline);
+    }
+    crate::corners::round(&mut base, targets, run.deadline);
+    crate::diff_pair::match_lengths(&mut base, targets, run.deadline);
     if base.view().version().0 != revision {
         crate::ripup::publish(run, &base);
     }

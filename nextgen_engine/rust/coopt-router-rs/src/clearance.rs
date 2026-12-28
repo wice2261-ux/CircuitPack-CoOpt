@@ -196,6 +196,14 @@ impl Copper {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Primitive {
+    Pad,
+    Track,
+    Via,
+    Zone,
+}
+
 #[derive(Clone)]
 struct Copper {
     object_id: String,
@@ -417,6 +425,8 @@ impl World {
             .values()
             .copied()
             .fold(default_clearance, f64::max)
+            .max(rules.native_track)
+            .max(rules.native_contact)
             .max(rules.same)
             .max(rules.diff)
             .max(rules.plated)
@@ -489,7 +499,7 @@ impl World {
                 });
             }
             world.insert(
-                (&pad_id, false, false),
+                (&pad_id, Primitive::Pad, false),
                 &pad.net,
                 &pad.layers,
                 pad.shape,
@@ -529,7 +539,7 @@ impl World {
                             || matches!(label(&region["fill_validity"]), "valid" | "rebuilt")) =>
                 {
                     world.insert(
-                        (label(&region["region_id"]), false, false),
+                        (label(&region["region_id"]), Primitive::Zone, false),
                         label(&region["net"]),
                         &layers,
                         Shape::Area(shape),
@@ -628,6 +638,7 @@ impl World {
             .get(net)
             .copied()
             .unwrap_or(self.default_clearance)
+            .max(self.rules.native_track)
     }
 
     /// All filled regions intersecting a swept segment, including mid-span hits.
@@ -687,7 +698,10 @@ impl World {
         mut add: impl FnMut(Pt, Pt, f64),
     ) {
         let rules = &self.rules;
-        let own = self.clearance(name);
+        let mut own = self.clearance(name);
+        if bore.is_some() {
+            own = own.max(rules.native_contact);
+        }
         let query = envelope(area);
         for (l, plane) in &self.layers {
             if bore.is_none() && *l != layer {
@@ -760,7 +774,7 @@ impl World {
     }
     fn insert(
         &mut self,
-        (object_id, routed, mutable): (&str, bool, bool),
+        (object_id, kind, mutable): (&str, Primitive, bool),
         net: &str,
         layers: &[i64],
         shape: Shape,
@@ -768,12 +782,21 @@ impl World {
         zone: Option<usize>,
         smd: Option<Smd>,
     ) {
+        // Index the physical floor on both lands and pads, so even a neck
+        // with reduced class clearance cannot slip under the native SAFE rule.
+        let routed = matches!(kind, Primitive::Track | Primitive::Via);
+        let floor = match kind {
+            Primitive::Track => self.rules.native_track,
+            Primitive::Via | Primitive::Pad => self.rules.native_contact,
+            Primitive::Zone => 0.,
+        };
         let clearance = self
             .certified_necks
             .get(object_id)
             .copied()
-            .filter(|_| routed)
-            .unwrap_or_else(|| self.clearance(net));
+            .filter(|_| matches!(kind, Primitive::Track))
+            .unwrap_or_else(|| self.clearance(net))
+            .max(floor);
         let margin = clearance.max(smd.and_then(|pad| pad.expansion).unwrap_or_default());
         let bounds = match &shape {
             Shape::Segment(a, b) => Bounds::around(*a, *b, radius + margin),
@@ -801,11 +824,15 @@ impl World {
         self.record_demand(t, false);
         for edge in track_points(t).windows(2) {
             self.insert(
-                (label(&t["id"]), true, !crate::protocol::preserved(t)),
+                (
+                    label(&t["id"]),
+                    Primitive::Track,
+                    !crate::protocol::preserved(t),
+                ),
                 label(&t["net"]),
                 &[t["layer_id"].as_i64().unwrap_or(1)],
                 Shape::Segment(edge[0], edge[1]),
-                num(&t["width_mm"]) * 0.5,
+                crate::geometry::swept_width(t) * 0.5,
                 None,
                 None,
             );
@@ -841,7 +868,11 @@ impl World {
             })
         }
         self.insert(
-            (label(&v["id"]), true, !crate::protocol::preserved(v)),
+            (
+                label(&v["id"]),
+                Primitive::Via,
+                !crate::protocol::preserved(v),
+            ),
             if unknown { "" } else { label(&v["net"]) },
             &layers,
             Shape::Segment(p, p),
@@ -954,6 +985,7 @@ impl World {
         width: f64,
         clearance: f64,
     ) -> bool {
+        let clearance = clearance.max(self.rules.native_track);
         self.validate_track(Net { clearance, ..net }, l, a, b, width)
     }
     pub fn validate_track_global(&self, net: Net, l: i64, a: Pt, b: Pt, width: f64) -> bool {
@@ -1054,6 +1086,11 @@ impl World {
     ) -> bool {
         let (r, d) = (diameter * 0.5, drill * 0.5);
         let rules = &self.rules;
+        // The via can also be the new object, swept against an indexed track.
+        let net = Net {
+            clearance: net.clearance.max(rules.native_contact),
+            ..net
+        };
         let margin = (r + rules.copper_edge).max(d + rules.drill_edge);
         rules.expressible(diameter, drill)
             && self.in_board_ex(p, p, margin, margin, check_window)
@@ -1202,6 +1239,43 @@ mod tests {
     }
 
     #[test]
+    fn native_safe_is_order_independent_and_survives_neck_clearance() {
+        let mut w = World::new(&json!({
+            "board":{"default_clearance_mm":0.08,"components":[{"id":"device","pads":[
+                {"net":"land","width_mm":0.3,"height_mm":0.3,"layer_id":1}
+            ]}]},
+            "resolved_rules":{"native_contact_mm":0.15200122,"native_track_mm":0.102}
+        }));
+        let n = w.bind("signal");
+        assert!(w.clearance_bound() >= 0.15200122);
+        assert!(!w.validate_track_with_clearance(n, 1, (0.5, -1.), (0.5, 1.), 0.4, 0.05));
+        assert!(w.track("signal", 1, (0.503, -1.), (0.503, 1.), 0.4));
+        assert!(w.track("land", 1, (0., -1.), (0., 1.), 0.4));
+        w.add_track(&json!({"net":"trace","layer_id":1,"width_mm":0.4,
+            "start_x_mm":2,"start_y_mm":-1,"end_x_mm":2,"end_y_mm":1}));
+        assert!(!w.via("signal", (2.651, 0.), 0.6));
+        assert!(w.via("signal", (2.653, 0.), 0.6));
+        assert!(!w.validate_track_with_clearance(n, 1, (2.401, -1.), (2.401, 1.), 0.2, 0.05));
+        assert!(w.track("signal", 1, (2.403, -1.), (2.403, 1.), 0.2));
+        w.add_via(&json!({"net":"trace","x_mm":4,"y_mm":0,"diameter_mm":0.6}));
+        assert!(!w.track("signal", 1, (4.651, -1.), (4.651, 1.), 0.4));
+        assert!(w.track("signal", 1, (4.653, -1.), (4.653, 1.), 0.4));
+    }
+
+    #[test]
+    fn native_edge_applies_to_full_trace_and_via_land() {
+        let w = World::new(&json!({
+            "board":{"geometry_regions":[{"kind":"board_outline",
+                "outer_ring_mm":[[0,0],[5,0],[5,5],[0,5]]}]},
+            "resolved_rules":{"native_edge_mm":0.29972,"copper_to_edge_mm":0.254}
+        }));
+        assert!(!w.track("signal", 1, (1., 0.39), (3., 0.39), 0.2));
+        assert!(w.track("signal", 1, (1., 0.4), (3., 0.4), 0.2));
+        assert!(!w.via("signal", (1., 0.59), 0.6));
+        assert!(w.via("signal", (1., 0.6), 0.6));
+    }
+
+    #[test]
     fn class_clearance_on_indexed_tracks_and_vias() {
         let mut world = World::new(&json!({"board":{"active_copper_layers":[1,15,16,2]},
             "contract":{"net_classes":[{"nets":["power"],"clearance_mm":0.4}]}}));
@@ -1218,6 +1292,22 @@ mod tests {
         assert!(!world.via("power", (6.99, 6.), 0.6));
         assert!(!world.track("power", 16, (6., 5.), (6., 7.), 0.2));
         assert!(world.track("power", 15, (6., 5.), (6., 7.), 0.2));
+    }
+
+    #[test]
+    fn multilayer_mechanical_exclusion_rejects_swept_tracks_and_via_lands() {
+        let world = World::new(&json!({"board":{"active_copper_layers":[1,15,16,2],
+        "geometry_regions":[{"kind":"keepout","layer_ids":[12],
+        "prohibit_types":["TRACK","VIA","POUR"],"feature_role":"mechanical_obstacle",
+        "outer_ring_mm":[[1,1],[3,1],[3,3],[1,3],[1,1]]}]}}));
+        let net = world.bind("signal");
+        for layer in [1, 15, 16, 2] {
+            assert!(!world.validate_track(net, layer, (0., 3.09), (4., 3.09), 0.2));
+            assert!(world.validate_track(net, layer, (0., 3.2), (4., 3.2), 0.2));
+        }
+        assert!(!world.validate_via(net, (2., 2.), 0.6, 0.3));
+        assert!(!world.validate_via(net, (2., 3.25), 0.6, 0.3));
+        assert!(world.validate_via(net, (2., 3.4), 0.6, 0.3));
     }
 
     #[test]

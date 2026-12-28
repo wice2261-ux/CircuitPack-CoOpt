@@ -1,7 +1,6 @@
 """Engine-independent scoring of each placement and routing iteration."""
 
-from itertools import combinations
-from math import hypot
+from itertools import combinations, pairwise
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -59,6 +58,8 @@ def evaluate_iteration(
     audit: "AuditReportV2 | None" = None,
 ) -> IterationMetrics:
     """Measure geometry from the result and connectivity status from routing feedback."""
+    from coopt_v2.eval.copper import _track_points, track_length_mm
+
     poses = {pose.comp_id: pose for pose in placement.poses}
     for comp in board.components:
         if comp.id not in poses:
@@ -90,10 +91,9 @@ def evaluate_iteration(
     track_length = 0.0
     track_zones = {layer: track_keepouts(board.keepouts, layer) for layer in {t.layer_id for t in result.tracks}}
     for track in result.tracks:
-        start = (track.start_x_mm, track.start_y_mm)
-        end = (track.end_x_mm, track.end_y_mm)
-        track_length += hypot(end[0] - start[0], end[1] - start[1])
+        track_length += track_length_mm(track)
         keepouts += any(segment_intersects_bbox(start, end, zone, track.width_mm / 2)
+                        for start, end in pairwise(_track_points(track))
                         for zone in track_zones[track.layer_id])
 
     detours = {(detour.cap_ref, detour.target) for detour in feedback.decoupling_detours

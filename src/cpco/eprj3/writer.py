@@ -106,7 +106,12 @@ def apply_routing_to_epcb2(
         if (layer in outlines or not _is_copper_layer(layer, copper)
                 or ((layers or active_copper) and layer not in active_copper)):
             raise ValueError(f"Track {track.id!r} must use an active copper layer")
-        routes.append(("LINE", track.id, {
+        kind = "LINE"
+        if track.arc_angle_deg:
+            kind = "CARC" if track.id in by_id and by_id[track.id].kind == "CARC" else "ARC"
+        routes.append((kind, track.id, {
+            **({"arcType": "DOT"} if kind == "ARC" else {}),
+            **({"angle": track.arc_angle_deg} if track.arc_angle_deg else {}),
             "netName": track.net, "layerId": track.layer_id, "locked": track.locked,
             "startX": _mil(track.start_x_mm), "startY": _mil(track.start_y_mm),
             "endX": _mil(track.end_x_mm), "endY": _mil(track.end_y_mm), "width": _mil(track.width_mm),
@@ -123,7 +128,7 @@ def apply_routing_to_epcb2(
         if current is None:
             continue
         layer = int(current.payload.get("layerId") or 1)
-        if current.kind != kind or (kind == "LINE" and (
+        if current.kind != kind or (kind != "VIA" and (
             layer in outlines or not _is_copper_layer(layer, copper)
         )):
             raise ValueError(f"Route ID {ref!r} is already used by a nonmatching PCB primitive")
@@ -137,7 +142,7 @@ def apply_routing_to_epcb2(
                 continue
             if record.kind == "VIA":
                 removed.add((record.kind, record.id))
-            elif record.kind == "LINE":
+            elif record.kind in {"LINE", "ARC", "CARC"}:
                 layer = int(record.payload.get("layerId") or 1)
                 if layer not in outlines and _is_copper_layer(layer, copper):
                     removed.add((record.kind, record.id))
@@ -160,7 +165,7 @@ def apply_routing_to_epcb2(
             continue
         ticket += 1
         defaults = {"partitionId": "", "groupId": 0}
-        if kind == "LINE":
+        if kind != "VIA":
             defaults["zIndex"] = -1
         else:
             defaults.update(ruleName="", topSolderExpansion=None, bottomSolderExpansion=None, unusedInnerLayers=[])

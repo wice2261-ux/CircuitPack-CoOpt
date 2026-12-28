@@ -983,14 +983,25 @@
         }
 
         /* Copper Tracks (Bottom first, then Top) */
+        function trackElement(t, style) {
+          const x1 = t.start_x_mm, y1 = -t.start_y_mm, x2 = t.end_x_mm, y2 = -t.end_y_mm;
+          const angle = t.arc_angle_deg;
+          if (!angle) return svgEl("line", { x1, y1, x2, y2, ...style });
+          const r = Math.hypot(x2 - x1, y2 - y1) / (2 * Math.sin(Math.abs(angle) * Math.PI / 360));
+          // PCB Y points up, so a positive sweep becomes SVG counterclockwise.
+          const flags = (Math.abs(angle) > 180 ? "1 " : "0 ") + (angle > 0 ? "0" : "1");
+          return svgEl("path", {
+            d: `M ${x1} ${y1} A ${r} ${r} 0 ${flags} ${x2} ${y2}`,
+            fill: "none", ...style,
+          });
+        }
         const tracks = snap.routing?.tracks || [];
         if (state.overlays.bot) {
           const botG = svgEl("g", { "stroke-linecap": "round", "pointer-events": "none" });
           for (const t of tracks) {
             if (t.layer_id === 1) continue;
             const isDiff = state.overlays.diff && diffNets.has(t.net);
-            botG.appendChild(svgEl("line", {
-              x1: t.start_x_mm, y1: -t.start_y_mm, x2: t.end_x_mm, y2: -t.end_y_mm,
+            botG.appendChild(trackElement(t, {
               stroke: isDiff ? "#fbbf24" : "#38bdf8",
               "stroke-width": Math.max(0.16, t.width_mm || 0.2),
               "stroke-opacity": isDiff ? 0.95 : 0.78,
@@ -1004,8 +1015,7 @@
           for (const t of tracks) {
             if (t.layer_id !== 1) continue;
             const isDiff = state.overlays.diff && diffNets.has(t.net);
-            topG.appendChild(svgEl("line", {
-              x1: t.start_x_mm, y1: -t.start_y_mm, x2: t.end_x_mm, y2: -t.end_y_mm,
+            topG.appendChild(trackElement(t, {
               stroke: isDiff ? "#fbbf24" : "#f43f5e",
               "stroke-width": Math.max(0.16, t.width_mm || 0.2),
               "stroke-opacity": isDiff ? 0.98 : 0.84,

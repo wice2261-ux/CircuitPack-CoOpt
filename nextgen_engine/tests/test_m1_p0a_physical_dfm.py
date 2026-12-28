@@ -7,7 +7,7 @@ import pytest
 from shapely.geometry import Point
 
 from coopt_v2._geometry import footprint_to_world
-from coopt_v2.adapters import load_board_v2, writeback_v2
+from coopt_v2.adapters import load_board_v2, resolve_contract_v2, writeback_v2
 from coopt_v2.adapters.eprj3_v2 import _native_rules, infer_layer_operation_policies
 from coopt_v2.eval import audit_board_v2
 from coopt_v2.eval._benchmark import clear_unlocked_routing
@@ -27,6 +27,29 @@ BOARDS = sorted((Path(__file__).resolve().parents[2] / "benchmarks/boards").glob
 @pytest.fixture(scope="module")
 def four_layer():
     return load_board_v2(next(path for path in BOARDS if "4L" in path.parents[1].name))
+
+
+def test_partial_safe_and_pair_bounds(four_layer):
+    contract, _ = resolve_contract_v2(four_layer)
+    rules = resolve_effective_rules(four_layer, contract)
+    assert rules.native_track_mm == pytest.approx(4.0157 * .0254)
+    assert rules.native_contact_mm == pytest.approx(5.9843 * .0254)
+    assert rules.native_edge_mm == pytest.approx(11.8 * .0254)
+    assert contract.diff_pairs
+    for pair in contract.diff_pairs:
+        assert (pair.width_mm, pair.gap_mm, pair.max_skew_mm) == pytest.approx((.254, .1524, .254))
+    contract.diff_pairs[0].width_mm = .18
+    assert resolve_contract_v2(four_layer, contract)[0].diff_pairs[0].width_mm == .18
+
+
+def test_safe_partial_decoder_rejects_unknown_layouts(four_layer):
+    context = four_layer.native_rules.model_copy(deep=True).safe_matrix_raw
+    record = SimpleNamespace(kind="RULE", keyed_id=["RULE", "SAFE", "test"],
+                             payload={"ruleContext": context})
+    for version in ("", "4.0"):
+        assert not _native_rules([record], [1, 2], version).native_contact_mm
+    context["safeSpacing"][0]["content"].pop()
+    assert not _native_rules([record], [1, 2], "3.2").native_edge_mm
 
 
 def via(key, x, **kwargs):

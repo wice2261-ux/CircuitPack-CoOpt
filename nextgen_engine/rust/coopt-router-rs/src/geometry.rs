@@ -421,6 +421,19 @@ pub(crate) fn transform_pads(req: &Value, terminals: bool) -> Vec<Pad> {
     result
 }
 
+/// Maximum sagitta of an arc chord. Expand the swept radius by this amount
+/// for clearance (including the physical board edge), never for connectivity.
+pub(crate) const ARC_ERROR_MM: f64 = 0.0005;
+
+pub(crate) fn swept_width(t: &Value) -> f64 {
+    let width = num(&t["width_mm"]);
+    if num(&t["arc_angle_deg"]) == 0. {
+        width
+    } else {
+        width + 2. * ARC_ERROR_MM
+    }
+}
+
 /// Match the auditor's signed circular arc sampling, including axis extrema.
 pub fn track_points(t: &Value) -> Vec<Pt> {
     let a = (num(&t["start_x_mm"]), num(&t["start_y_mm"]));
@@ -436,7 +449,7 @@ pub fn track_points(t: &Value) -> Vec<Pt> {
     );
     let start = (a.1 - center.1).atan2(a.0 - center.0);
     let r = (a.0 - center.0).hypot(a.1 - center.1);
-    let step = FRAC_PI_2.min(4.0 * (0.00025 / r).min(0.5).sqrt().asin());
+    let step = FRAC_PI_2.min(4.0 * (ARC_ERROR_MM / (2.0 * r)).min(0.5).sqrt().asin());
     let n = (sweep.abs() / step).ceil() as usize;
     let mut offsets: Vec<_> = (1..n).map(|i| sweep.abs() * i as f64 / n as f64).collect();
     for i in 0..4 {

@@ -119,7 +119,6 @@ pub fn bbox(v: &Value) -> [f64; 4] {
 pub fn inside(p: Pt, b: [f64; 4]) -> bool {
     p.0 >= b[0] && p.1 >= b[1] && p.0 <= b[2] && p.1 <= b[3]
 }
-#[cfg(test)]
 pub fn ends(t: &Value) -> (Pt, Pt) {
     (
         (f(&t["start_x_mm"]), f(&t["start_y_mm"])),
@@ -199,6 +198,8 @@ pub struct ResolvedRule {
     pub hole_copper: f64,
     pub drill_edge: f64,
     pub copper_edge: f64,
+    pub native_track: f64,
+    pub native_contact: f64,
     pub ring: f64,
     pub mask_bridge: f64,
     pub mask: [Option<f64>; 2],
@@ -232,7 +233,9 @@ impl ResolvedRule {
             plated: f(&r["hole_to_hole_plated_mm"]),
             hole_copper: f(&r["hole_to_copper_clearance_mm"]),
             drill_edge: f(&r["drill_to_edge_mm"]),
-            copper_edge: f(&r["copper_to_edge_mm"]),
+            copper_edge: f(&r["copper_to_edge_mm"]).max(f(&r["native_edge_mm"])),
+            native_track: f(&r["native_track_mm"]),
+            native_contact: f(&r["native_contact_mm"]),
             ring: f(&r["min_annular_ring_mm"]),
             mask_bridge: f(&r["min_solder_mask_bridge_mm"]),
             mask: [

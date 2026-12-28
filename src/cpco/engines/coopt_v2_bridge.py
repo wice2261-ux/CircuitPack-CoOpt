@@ -32,7 +32,7 @@ from cpco.spi.models import (
     RoutingResult,
 )
 
-from coopt_v2.eval.auditor import AuditReportV2, audit_board_v2
+from coopt_v2.eval import AuditReportV2, audit_board_v2
 from coopt_v2.placer.alignment import apply_tex_box_glue_alignment
 from coopt_v2.placer.cpsat_placer import CPSATPlacementEngineV2, NoLegalPlacement
 from coopt_v2.planner.placement import PlacementScorer, PortChannelPlacerV2, translate
@@ -249,7 +249,7 @@ def routing_v2_to_v1(result: RoutingResultV2, *, engine_name: str | None = None)
                 id=t.id, net=t.net, layer_id=t.layer_id,
                 start_x_mm=t.start_x_mm, start_y_mm=t.start_y_mm,
                 end_x_mm=t.end_x_mm, end_y_mm=t.end_y_mm,
-                width_mm=t.width_mm, locked=t.locked,
+                width_mm=t.width_mm, locked=t.locked, arc_angle_deg=t.arc_angle_deg,
             )
             for t in result.tracks
         ],

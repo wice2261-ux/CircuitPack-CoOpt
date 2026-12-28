@@ -67,6 +67,8 @@ def _within(point: XY, bounds: BBox2D, margin: float = 0) -> bool:
 
 class _Grid:
     def __init__(self, board: BoardIR, layers: tuple[int, ...]):
+        from coopt_v2.eval.copper import _track_points
+
         self.bounds = board.board_outline_bbox
         self.layers = layers
         self.track_zones = {layer: track_keepouts(board.keepouts, layer) for layer in layers}
@@ -79,9 +81,8 @@ class _Grid:
         self.failures: Counter[Cell] = Counter()
         for track in board.tracks:
             if track.locked:
-                self.occupied.update(set(_cells(
-                    track.layer_id, (track.start_x_mm, track.start_y_mm), (track.end_x_mm, track.end_y_mm),
-                )))
+                self.occupied.update({cell for a, b in pairwise(_track_points(track))
+                                      for cell in _cells(track.layer_id, a, b)})
 
     def via_blocks(self, point: XY, radius: float) -> set[Cell]:
         failures = {
@@ -400,14 +401,14 @@ class MinimalRoutingEngine(RoutingEngine):
                     cap_ref=rule.cap_ref, target=rule.target_ic, routed_len_mm=distance, limit_mm=rule.max_dist_mm,
                 ))
 
+        from coopt_v2.eval.copper import track_length_mm
+
         return RoutingOutput(
             result=RoutingResult(
                 engine_name=self.name, tracks=tracks, vias=vias,
                 metrics={
                     "routed_ratio": ratio, "unrouted_net_count": len(unrouted), "via_count": len(vias),
-                    "total_track_length_mm": sum(hypot(
-                        track.end_x_mm - track.start_x_mm, track.end_y_mm - track.start_y_mm,
-                    ) for track in tracks),
+                    "total_track_length_mm": sum(track_length_mm(track) for track in tracks),
                 },
             ),
             feedback=RoutingFeedback(

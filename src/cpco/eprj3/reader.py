@@ -328,11 +328,12 @@ def _extract(
             kind == "BOARD" or layer in outline_layers or data.get("polyType") == "BOARD_OUTLINE"
         ):
             outline.extend(path_points(data.get("path") or []))
-        elif kind == "LINE" and _is_copper_layer(layer, copper):
+        elif kind in {"LINE", "ARC", "CARC"} and _is_copper_layer(layer, copper):
             board.tracks.append(TrackSegment(
                 id=record.id, net=_text(data.get("netName")), layer_id=layer,
                 start_x_mm=_mm(data, "startX"), start_y_mm=_mm(data, "startY"),
                 end_x_mm=_mm(data, "endX"), end_y_mm=_mm(data, "endY"), width_mm=_mm(data, "width"),
+                arc_angle_deg=data.get("angle") if kind != "LINE" else None,
                 locked=bool(data.get("locked")),
             ))
         elif kind == "VIA":

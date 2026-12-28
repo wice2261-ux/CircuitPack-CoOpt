@@ -21,9 +21,9 @@ from tempfile import TemporaryDirectory
 from typing import Literal
 from time import monotonic, perf_counter
 
-from .rules import ResolvedRuleSet, dedicated_plane_layers, resolve_effective_rules
+from .rules import MECHANICAL_GAP_MM, ResolvedRuleSet, dedicated_plane_layers, resolve_effective_rules
 
-from pydantic import Field, ValidationError, field_validator
+from pydantic import Field, ValidationError, field_validator, model_validator
 
 from .board import BBox2D, BoardIRv2, ComponentV2, ProtocolModel, Side
 from .constraints import Contractv2, TypedEndpointRef
@@ -117,6 +117,7 @@ class PlacementRequestV2(ProtocolModel):
 
 
 class RoutingRequestV2(ProtocolModel):
+    cleanup_only: bool = False
     ablation: dict[str, bool] = Field(default_factory=dict)
     pour_realization_mode: PourRealizationMode = "disabled"
     board: BoardIRv2
@@ -134,6 +135,36 @@ class RoutingRequestV2(ProtocolModel):
     channel_regions: dict[str, BBox2D] = Field(default_factory=dict)
     channel_region_layers: dict[str, int] = Field(default_factory=dict)
     time_budget_s: float | None = Field(default=None, gt=0)
+
+    @model_validator(mode="after")
+    def project_footprint_regions(self):
+        self.board = self.board.with_placed_regions(self.placement)
+        return self
+
+    def routing_geometry(self):
+        """Apply a conservative SAFE bound only to new routing, without altering source evidence."""
+        from cpco.ir import mil_to_mm
+
+        board = self.board
+        if not any(r.feature_role == "mechanical_obstacle" for r in board.geometry_regions):
+            return board
+        safe = board.native_rules.safe_matrix_raw if board.native_rules else {}
+        # SAFE cells have no reliable primitive labels on some editor versions.
+        gaps = [board.default_clearance_mm, *(c.clearance_mm for c in self.contract.net_classes)]
+        gaps.extend(mil_to_mm(v) for scope in safe.get("safeSpacing") or [] if scope.get("isOpen", True)
+                    for row in scope.get("content") or [] if isinstance(row, list)
+                    for v in row if type(v) in (float, int) and v > 0)
+        extra = max(gaps) - MECHANICAL_GAP_MM
+        if extra <= 0:
+            return board
+        regions = []
+        for r in board.geometry_regions:
+            if r.feature_role == "mechanical_obstacle":
+                shape = r.polygon.buffer(extra, quad_segs=16)
+                r = r.model_copy(update={"outer_ring_mm": list(shape.exterior.coords),
+                                         "holes_mm": [list(h.coords) for h in shape.interiors]}).normalize_polygon()
+            regions.append(r)
+        return board.model_copy(update={"geometry_regions": regions})
 
 
 class _ResolvedRequest(RoutingRequestV2):
@@ -256,6 +287,7 @@ class SubprocessEngineV2(PlacementEngineV2, RoutingEngineV2):
             if rules.rule_conflicts:
                 raise ValueError(", ".join(rules.rule_conflicts))
             request = _ResolvedRequest(**dict(request), resolved_rules=rules)
+            request.board = request.routing_geometry()
         start = perf_counter()
         data = request.model_dump_json().encode("utf-8")
         self.last_metrics.update(request_bytes=len(data), python_encode_ms=(perf_counter() - start) * 1000)
