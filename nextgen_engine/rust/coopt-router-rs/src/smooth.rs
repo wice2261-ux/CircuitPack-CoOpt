@@ -12,7 +12,20 @@ pub fn shortcuts(a: Pt, b: Pt) -> [Pt; 2] {
     ]
 }
 
-fn acute(a: Pt, b: Pt, c: Pt) -> bool {
+/// Collapse an axis jog or a diagonal notch without leaving a short stub.
+/// Both orders matter: one may meet a neighboring segment at an acute angle.
+pub(crate) fn straightened(a: Pt, p: Pt, b: Pt) -> impl Iterator<Item = Vec<Pt>> {
+    let mut bends = shortcuts(a, b);
+    bends.sort_by(|x, y| distance(*x, p).total_cmp(&distance(*y, p)));
+    bends.into_iter().filter_map(move |bend| {
+        let mut path = vec![a, bend, b];
+        path.dedup_by(|u, v| distance(*u, *v) < 1e-9);
+        (path.len() >= 2 && path.windows(2).all(|e| distance(e[0], e[1]) >= 0.05 - 1e-9))
+            .then_some(path)
+    })
+}
+
+pub(crate) fn acute(a: Pt, b: Pt, c: Pt) -> bool {
     let dot = (a.0 - b.0) * (c.0 - b.0) + (a.1 - b.1) * (c.1 - b.1);
     dot > 0. && dot > 89_f64.to_radians().cos() * distance(a, b) * distance(b, c)
 }

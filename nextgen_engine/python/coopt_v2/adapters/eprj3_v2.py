@@ -749,7 +749,7 @@ def _apply_routes(stream, index, records, board, routing, replace_unlocked, move
 
 
 def writeback_v2(pcb_path, placement: PlacementPlanV2, routing: RoutingResultV2, output_path, *,
-                 replace_unlocked=True, clear_unlocked_fills=False):
+                 replace_unlocked=True, clear_unlocked_fills=False, enable_teardrops=True, contract=None):
     """Apply poses and copper atomically after checking the serialized pin-net identity."""
     pcb_path, output_path = Path(pcb_path), Path(output_path)
     if pcb_path.suffix.lower() != ".epcb2":
@@ -777,9 +777,14 @@ def writeback_v2(pcb_path, placement: PlacementPlanV2, routing: RoutingResultV2,
     if clear_unlocked_fills or changed:
         # A lock protects the pour boundary, never the validity of a computed island.
         # Drop every revision so a superseded cache cannot become active again.
-        remove = {(r.kind, r.id) for r in records if r.kind == "POURED" or
-                  (clear_unlocked_fills and r.kind == "TEARDROP" and not r.payload.get("locked"))}
+        remove = {(r.kind, r.id) for r in records if r.kind == "POURED"}
         stream.records[:] = [r for r in stream.records if r.doc_index != index or (r.kind, r.id) not in remove]
+    stream.records[:] = [r for r in stream.records if not (
+        r.doc_index == index and r.kind == "TEARDROP" and r.id.startswith("cpco_td_")
+        and not r.payload.get("locked"))]
+    if enable_teardrops and routing.tracks:
+        from .teardrops import insert_teardrops
+        insert_teardrops(stream, index, board, placement, routing, contract)
     written = RecordStream.parse(stream.to_bytes().decode("utf-8"))
     _, actual = _pcb_records(written)
     if _pin_map(written, actual) != baseline:

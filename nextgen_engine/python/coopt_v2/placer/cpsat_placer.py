@@ -14,6 +14,7 @@ from shapely.ops import unary_union
 from .._geometry import courtyard_world, footprint_to_world
 from ..eval import audit_board_v2
 from ..planner.density_field import escape_throats
+from ..planner.mating import EDGES, opening_edge
 from ..planner.topology import evaluate_port_inversions, port_face_misalignments
 from ..waivers import bottom_exemptions, effective_contract
 from ..planner.placement import (
@@ -50,8 +51,8 @@ class _Block:
     tolerance: float = 0
 
 
-def _blocks(request, refs, original, previous, unlocks):
-    fixed = fixed_components(request.board, request.contract)
+def _blocks(request, refs, original, previous, unlocks, *, movable_edges=()):
+    fixed = fixed_components(request.board, request.contract, movable_edges=movable_edges)
     policies = resolve_mobility_policies(request.board, request.contract)
     window = request.local_window if request.mode == "optimize" else None
     grouped = set()
@@ -291,14 +292,18 @@ class CPSATPlacementEngineV2(PlacementEngineV2):
             contract = effective_contract(board, contract)
             request = request.model_copy(update={"contract": contract})
         scorer = PlacementScorer(request)
+        contract = scorer.contract
+        request = request.model_copy(update={"contract": contract})
         refs = component_refs(board)
         components = {c.id: c for c in board.components}
         original = pose_map(board, None)
         previous = pose_map(board, request.previous_placement)
         fresh = request.mode == "fresh"
-        fixed = fixed_components(board, contract)
+        movable_edges = {i for i, lock in scorer.mating.items()
+                         if not lock.allow_courtyard_overhang and not request.local_window and scope is None}
+        fixed = fixed_components(board, contract, movable_edges=movable_edges)
         unlocks = {refs[r] for r in request.rigid_edge_unlocks if r in refs}
-        blocks = list(_blocks(request, refs, original, previous, unlocks))
+        blocks = list(_blocks(request, refs, original, previous, unlocks, movable_edges=movable_edges))
         authorized = unlocks.copy()
         if scope is not None:
             blocks = [b for b in blocks if not b.fixed and b.offsets.keys() <= scope.members]
@@ -324,7 +329,7 @@ class CPSATPlacementEngineV2(PlacementEngineV2):
             layers[i] = locked.get(i, "BOTTOM" if i in exempt else "TOP" if top else p.layer)
             if top and layers[i] != "TOP":
                 raise ValueError("Conflicting layer constraints")
-        local, edge_bounds = {}, {}
+        local, edge_bounds, shell = {}, {}, {}
         # Reserve half the inter-component clearance on each part. Keep the
         # larger board-edge allowance separate from component packing.
         half_gap = scorer.pad_gap / 2 + .002
@@ -341,11 +346,14 @@ class CPSATPlacementEngineV2(PlacementEngineV2):
             pose = original[i].model_copy(update={"x_mm": 0, "y_mm": 0, "layer": layers[i]})
             # Land patterns can extend well beyond the mechanical courtyard.
             shapes = [courtyard_world(c, pose)]
+            if i in scorer.mating:
+                shell[i] = _rotated_bounds(shapes[0].bounds)
             lands = [footprint_to_world(pad.local_copper(), pose).envelope for pad in c.pads]
             if lands:
                 copper = unary_union(lands).envelope
                 shapes.append(copper.buffer(half_gap).envelope)
-                edge_bounds[i] = _rotated_bounds(copper.buffer(edge_gap).bounds)
+                setback = scorer.edge_gap + .002 if i in shell else edge_gap
+                edge_bounds[i] = _rotated_bounds(copper.buffer(setback).bounds)
             if fresh or not board.tracks:
                 # When a mechanical opening closes one end of a narrow land,
                 # leave space for a dog-bone at the other end. A neighbouring
@@ -414,15 +422,17 @@ class CPSATPlacementEngineV2(PlacementEngineV2):
             for k, bit in enumerate(bits):
                 model.add_hint(bit, int(k == turn))
             coords = []
-            for value, hint in zip((a.x_mm,a.y_mm), seed.get(anchor,(a.x_mm,a.y_mm))):
+            normal_axes = {EDGES.index(scorer.mating[i].edge) % 2 for i in block.offsets if i in shell}
+            for axis, (value, hint) in enumerate(zip((a.x_mm,a.y_mm), seed.get(anchor,(a.x_mm,a.y_mm)))):
                 if block.fixed:
                     coords.append(round(value*S))
                 else:
-                    grid = model.new_int_var(-limit//pitch, limit//pitch, "grid")
+                    step = 1 if axis in normal_axes else pitch
+                    grid = model.new_int_var(-limit//step, limit//step, "grid")
                     decisions[anchor].append(grid)
-                    origin = 0 if fresh else round(value*S) % pitch
-                    model.add_hint(grid, round((hint*S-origin)/pitch))
-                    coords.append(grid*pitch+origin)
+                    origin = 0 if fresh else round(value*S) % step
+                    model.add_hint(grid, round((hint*S-origin)/step))
+                    coords.append(grid*step+origin)
             anchors[anchor] = coords
             for i, (dx,dy) in block.offsets.items():
                 rotations[i] = bits
@@ -456,6 +466,17 @@ class CPSATPlacementEngineV2(PlacementEngineV2):
                         squares.append(square)
                     model.add(sum(squares) <= radius**2)
                 variants = _rotated_bounds(local[i])
+                if i in shell:
+                    j = EDGES.index(scorer.mating[i].edge)
+                    sign = 1 if j < 2 else -1
+                    for k, bit in enumerate(bits):
+                        facing = opening_edge(components[i], original[i].angle_deg + k*90, layers[i])
+                        if (facing is not None and facing != j) or (facing is None and k):
+                            model.add(bit == 0)
+                        if not block.fixed:
+                            # Quantize toward the interior so the physical face never crosses the edge.
+                            target = ceil(sign * (outline.bounds[j] - shell[i][k][j]) * S)
+                            model.add(sign * xy[i][j%2] == target).only_enforce_if(bit)
                 if block.fixed and i not in unlocks:
                     frozen[i] = box(*(round(v*S)+round((base[i].x_mm, base[i].y_mm)[j%2]*S)
                                       for j,v in enumerate(variants[turn])))
@@ -471,7 +492,14 @@ class CPSATPlacementEngineV2(PlacementEngineV2):
                                       >= sign*round(outline.bounds[j]*S))
                         if scope is not None:
                             model.add(sign*edge >= ceil(sign*request.local_window.bounds[j]*S))
-        _constrain_geometry(model, bounds, layers, avoid, limit, frozen)
+        packing_bounds = dict(bounds)
+        for i in shell:
+            lock = scorer.mating[i]
+            j = EDGES.index(lock.edge)
+            rect = list(bounds[i])
+            rect[j] += (-1 if j < 2 else 1) * ceil(lock.mating_clearance_mm * S)
+            packing_bounds[i] = tuple(rect)
+        _constrain_geometry(model, packing_bounds, layers, avoid, limit, frozen)
         if corridor is not None:
             corridor.constrain(model, bounds)
             # Supply constant poses for frozen electrical partners.

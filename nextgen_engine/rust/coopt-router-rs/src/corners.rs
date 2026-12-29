@@ -1,4 +1,4 @@
-//! Tangent fillets for exposed right angles left by straight-line cleanup.
+//! Straight chamfers with a tangent fillet fallback for exposed right angles left by straight-line cleanup.
 use crate::{
     geometry::{segment_distance, swept_width, track_points, Pt},
     protocol::{f, s, xy},
@@ -34,6 +34,10 @@ fn touches(o: &PhysicalObject, a: Pt, b: Pt) -> bool {
     }
 }
 
+fn orthogonal(u: Pt, v: Pt) -> bool {
+    (u.0.abs() < 1e-8 && v.1.abs() < 1e-8) || (u.1.abs() < 1e-8 && v.0.abs() < 1e-8)
+}
+
 fn candidates(base: &ImmutableBase, net: &str, layer: i64, p: Pt) -> Vec<Edit> {
     let view = base.view();
     let same: Vec<_> = view
@@ -63,13 +67,13 @@ fn candidates(base: &ImmutableBase, net: &str, layer: i64, p: Pt) -> Vec<Edit> {
         return vec![];
     };
     let (u, v) = (distance(a, p), distance(b, p));
-    let max_radius = u.min(v) - 0.05;
+    let short = u.min(v);
     if (width - w).abs() > 1e-8 || u.min(v) < 0.05 {
         return vec![];
     }
     let incoming = ((p.0 - a.0) / u, (p.1 - a.1) / u);
     let outgoing = ((b.0 - p.0) / v, (b.1 - p.1) / v);
-    if (incoming.0 * outgoing.0 + incoming.1 * outgoing.1).abs() > 1e-7 {
+    if !orthogonal(incoming, outgoing) {
         return vec![];
     }
     let angle = 90. * (incoming.0 * outgoing.1 - incoming.1 * outgoing.0).signum();
@@ -81,46 +85,67 @@ fn candidates(base: &ImmutableBase, net: &str, layer: i64, p: Pt) -> Vec<Edit> {
     };
     let world = view.routing_world();
     let mut edits = vec![];
-    let mut last = f64::INFINITY;
-    // A tangent arc tighter than the trace radius folds the inside edge.
-    // On short legs use a straight 45-degree bevel with equal setbacks.
-    // Leave the endpoint of the short leg intact, including any tap there.
-    let bevel = max_radius < 0.12 || max_radius <= width * 0.5;
-    for r in [0.45_f64, 0.35, 0.25, 0.20, 0.15, 0.12] {
-        let r = if bevel {
-            u.min(v) * 0.5
-        } else {
-            r.min(max_radius)
-        };
-        if r >= last || (!bevel && r <= width * 0.5) {
-            continue;
-        }
-        last = r;
-        let x = (p.0 - incoming.0 * r, p.1 - incoming.1 * r);
-        let y = (p.0 + outgoing.0 * r, p.1 + outgoing.1 * r);
-        // Never trim through a tee or a landing anywhere along either setback.
-        if same
-            .iter()
-            .any(|o| o.id != i && o.id != j && (touches(o, x, p) || touches(o, p, y)))
-        {
-            continue;
-        }
-        let mut arc = segment(x, y);
-        if !bevel {
-            arc["arc_angle_deg"] = angle.into();
-        }
-        let add = vec![segment(a, x), arc, segment(y, b)];
-        if add.iter().all(|t| {
-            track_points(t)
-                .windows(2)
-                .all(|e| world.validate_track(world.bind(net), layer, e[0], e[1], swept_width(t)))
-        }) {
-            edits.push(Edit {
-                cut: vec![i, j],
-                add,
-                vias: 0,
-                saved: 0.,
-            });
+    // A clearance-legal chamfer can still fail the transaction's topology
+    // check. Try all chamfers before committing any tangent fillet.
+    for bevel in [true, false] {
+        let mut last = f64::INFINITY;
+        for setback in [0.45_f64, 0.35, 0.25, 0.20, 0.15, 0.12] {
+            let r = if bevel && short <= setback && last.is_infinite() {
+                short
+            } else {
+                setback.min(short - 0.05)
+            };
+            if r >= last || r < 0.05 || (!bevel && r <= width * 0.5) {
+                continue;
+            }
+            last = r;
+            if [u - r, v - r].iter().any(|&d| d > 1e-9 && d < 0.05 - 1e-9) {
+                continue;
+            }
+            let x = if u == r {
+                a
+            } else {
+                (p.0 - incoming.0 * r, p.1 - incoming.1 * r)
+            };
+            let y = if v == r {
+                b
+            } else {
+                (p.0 + outgoing.0 * r, p.1 + outgoing.1 * r)
+            };
+            // An unchanged endpoint may still land inside its pad or via.
+            // Never trim across a tap or change an adjoining track angle.
+            if same.iter().any(|o| {
+                o.id != i
+                    && o.id != j
+                    && ((touches(o, x, p) && (x != a || o.kind == ObjectKind::Track))
+                        || (touches(o, p, y) && (y != b || o.kind == ObjectKind::Track)))
+            }) {
+                continue;
+            }
+            let mut middle = segment(x, y);
+            if !bevel {
+                middle["arc_angle_deg"] = angle.into();
+            }
+            let mut add = Vec::with_capacity(3);
+            if a != x {
+                add.push(segment(a, x));
+            }
+            add.push(middle);
+            if y != b {
+                add.push(segment(y, b));
+            }
+            if add.iter().all(|t| {
+                track_points(t).windows(2).all(|e| {
+                    world.validate_track(world.bind(net), layer, e[0], e[1], swept_width(t))
+                })
+            }) {
+                edits.push(Edit {
+                    cut: vec![i, j],
+                    add,
+                    vias: 0,
+                    saved: 0.,
+                });
+            }
         }
     }
     edits
@@ -142,7 +167,7 @@ pub(crate) fn round(base: &mut ImmutableBase, targets: &BTreeSet<String>, deadli
         let [((net, layer, p), u), (_, v)] = incident else {
             continue;
         };
-        if (u.0 * v.0 + u.1 * v.1).abs() > 1e-7 * u.0.hypot(u.1) * v.0.hypot(v.1) {
+        if !orthogonal(*u, *v) {
             continue;
         }
         if Instant::now() >= deadline {
@@ -165,7 +190,7 @@ mod tests {
     use std::time::Duration;
 
     fn corner(direction: f64, vias: &[Value], extra: Vec<Value>) -> Vec<Value> {
-        let req = json!({"board":{"active_copper_layers":[1,2]}});
+        let req = json!({"board":{"active_copper_layers":[1,2],"default_clearance_mm":0.05}});
         let mut tracks = vec![];
         for (x, y) in [(-1., 0.), (0., direction)] {
             tracks.push(
@@ -191,15 +216,40 @@ mod tests {
     #[test]
     fn short_leg_uses_a_bevel_without_moving_the_endpoint() {
         let tracks = corner(0.12, &[], vec![]);
-        assert_eq!(tracks.len(), 3);
-        assert_eq!(track_points(&tracks[2])[1], (0., 0.12));
-        assert_eq!(track_points(&tracks[1]), vec![(-0.06, 0.), (0., 0.06)]);
+        assert_eq!(tracks.len(), 2);
+        assert_eq!(track_points(&tracks[1]), vec![(-0.12, 0.), (0., 0.12)]);
     }
 
     #[test]
-    fn native_quarters_are_tangent_and_signed() {
+    fn long_legs_prefer_straight_bevel() {
+        let tracks = corner(1., &[], vec![]);
+        assert_eq!(tracks.len(), 3);
+        assert_eq!(track_points(&tracks[1]), vec![(-0.45, 0.), (0., 0.45)]);
+        assert!(tracks.iter().all(|t| t["arc_angle_deg"].is_null()));
+    }
+
+    #[test]
+    fn diagonal_notch_never_gets_a_fillet() {
+        let req = json!({"board":{"active_copper_layers":[1,2]}});
+        let tracks = [-1., 1.].map(|x| {
+            json!({"net":"n","ownership":"router_generated","layer_id":1,
+            "width_mm":0.2,"start_x_mm":0.,"start_y_mm":0.,"end_x_mm":x,"end_y_mm":1.})
+        });
+        let base = ImmutableBase::from_routing(&req, &tracks, &[]);
+        assert!(candidates(&base, "n", 1, (0., 0.)).is_empty());
+    }
+
+    #[test]
+    fn blocked_bevels_fall_back_to_signed_tangent_quarters() {
         for dir in [-1., 1.] {
-            let tracks = corner(dir, &[], vec![]);
+            // Required separation 0.175. Both original legs clear, but even
+            // the smallest 0.12 chamfer passes within 0.169 of the obstacle.
+            let obstacle = json!({"net":"other","layer_id":1,"width_mm":0.05,
+                "start_x_mm":-0.179,"start_y_mm":0.179*dir,"end_x_mm":-0.25,"end_y_mm":0.25*dir});
+            let tracks: Vec<_> = corner(dir, &[], vec![obstacle])
+                .into_iter()
+                .filter(|t| t["net"] == "n")
+                .collect();
             assert_eq!(tracks.len(), 3);
             let arc = &tracks[1];
             assert_eq!(f(&arc["arc_angle_deg"]), dir * 90.);
@@ -207,22 +257,12 @@ mod tests {
             assert_eq!(pts[0], track_points(&tracks[0])[1]);
             assert_eq!(pts.last(), Some(&track_points(&tracks[2])[0]));
             assert!(pts.len() > 2);
+            let r = -pts[0].0;
+            assert!(r > 0.1);
             assert!(pts
                 .iter()
-                .all(|&p| (distance(p, (-0.45, dir * 0.45)) - 0.45).abs() < 1e-8));
+                .all(|&p| (distance(p, (-r, dir * r)) - r).abs() < 1e-8));
         }
-    }
-
-    #[test]
-    fn reduces_radius_to_clear_inside_obstacle() {
-        let obstacle = json!({"net":"other","layer_id":1,"width_mm":0.2,
-            "start_x_mm":-0.36,"start_y_mm":0.36,"end_x_mm":-0.4,"end_y_mm":0.4});
-        let tracks = corner(1., &[], vec![obstacle]);
-        let arc = tracks
-            .iter()
-            .find(|t| f(&t["arc_angle_deg"]) != 0.)
-            .unwrap();
-        assert_eq!(track_points(arc)[0], (-0.35, 0.));
     }
 
     #[test]

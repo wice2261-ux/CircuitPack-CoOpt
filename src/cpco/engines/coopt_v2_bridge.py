@@ -186,7 +186,7 @@ def contract_v1_to_v2(board_v2: BoardIRv2, contract: ConstraintContract, *, deri
 
     spatial_locks: list[SpatialLockV2] = []
     for lock in contract.spatial_locks:
-        overhang = False
+        overhang = lock.allow_courtyard_overhang
         if lock.lock_type == "board_edge" and outline is not None and lock.comp_ref in by_ref:
             comp = by_ref[lock.comp_ref]
             if comp.courtyard_bbox is not None:
@@ -200,13 +200,15 @@ def contract_v1_to_v2(board_v2: BoardIRv2, contract: ConstraintContract, *, deri
         spatial_locks.append(SpatialLockV2(
             comp_ref=lock.comp_ref, lock_type=lock.lock_type, edge=lock.edge,
             zone_bbox=_v2_box(lock.zone_bbox), allow_courtyard_overhang=overhang,
+            facing=lock.facing, mating_clearance_mm=lock.mating_clearance_mm,
         ))
 
     if derived:
         # Preserve inferred-rule provenance and let the resolver infer intermediate
         # pair stages only for defaults. Explicit contracts retain their intent.
         resolved, _ = resolve_contract_v2(board_v2)
-        resolved.spatial_locks = spatial_locks
+        from coopt_v2.planner.mating import resolve_edge_locks
+        resolved.spatial_locks = resolve_edge_locks(board_v2, spatial_locks)
         return resolved
 
     raw = Contractv2(

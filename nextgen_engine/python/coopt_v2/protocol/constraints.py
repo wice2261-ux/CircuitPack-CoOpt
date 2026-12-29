@@ -85,6 +85,8 @@ class SpatialLockV2(ProtocolModel):
     zone_bbox: BBox2D | None = None
     edge_tolerance_mm: float = Field(default=0.02, ge=0)
     allow_courtyard_overhang: bool = False
+    facing: Literal["OUTWARD", "ANY"] | None = None
+    mating_clearance_mm: float = Field(default=0.0, ge=0, allow_inf_nan=False)
 
 
 class MobilityPolicy(ProtocolModel):

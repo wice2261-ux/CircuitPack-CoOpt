@@ -199,6 +199,11 @@ def _parse_spatial(text: str) -> list[dict]:
     ):
         result.append({"comp_ref": match[1] or match[3], "lock_type": "board_edge",
                        "edge": edges[match[2]] if match[2] else match[4].upper()})
+    for match in re.finditer(
+        rf"({_REF})\s*(?:(?:锁定?在?|贴在?)\s*板?(?:左|右|顶|上|底|下|任意)(?:边|侧)[,， ]*)?"
+        r"(?:接口|开口)?\s*(?:朝(?:向)?(?:外|板边)|fac(?:e|ing)\s+outwards?\b)", text, re.I,
+    ):
+        result.append({"comp_ref": match[1], "lock_type": "board_edge", "facing": "OUTWARD"})
     for match in re.finditer(rf"({_REF})\s*(?:固定(?:不动)?|\bfixed\b)|\bfix\s+({_REF})", text, re.I):
         result.append({"comp_ref": match[1] or match[2], "lock_type": "fixed"})
     zone_pattern = r"\[\s*" + r"\s*[,、]\s*".join(f"({_NUMBER})" for _ in range(4)) + r"\s*\]"
@@ -366,6 +371,14 @@ class _Rules:
         spatial_locks = _parse_spatial(self.text)
         for lock in spatial_locks:
             lock["comp_ref"] = _canonical(lock["comp_ref"], self.components)
+            if lock["lock_type"] == "board_edge" and lock["comp_ref"] in self.components:
+                from cpco.pack.clustering import _edge_lock, classify_component
+                part = self.components[lock["comp_ref"]]
+                if classify_component(part) in {"CONNECTOR", "USB_CONNECTOR", "SWITCH"}:
+                    lock.setdefault("facing", "OUTWARD")
+                    if self.board.board_outline_bbox and (auto := _edge_lock(part, self.board.board_outline_bbox)):
+                        lock["mating_clearance_mm"] = auto.mating_clearance_mm
+                        lock["allow_courtyard_overhang"] = auto.allow_courtyard_overhang
         return apply_constraint_patch(self.board, {
             "layer_policy": layers, "spatial_locks": spatial_locks, "decoupling": self.decoupling(),
             "diff_pairs": self.diff_pairs(), "module_groups": self.module_groups(), "net_classes": self.net_classes(),

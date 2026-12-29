@@ -2163,7 +2163,7 @@ fn compensation(
                 continue;
             }
             let slack = length - 2. * h - 3. * gap;
-            if slack < 0. || h * 2f64.sqrt() < width {
+            if slack < 0. || h * 2f64.sqrt() < gap {
                 continue;
             }
             let u = mul(delta(a, b), 1. / length);

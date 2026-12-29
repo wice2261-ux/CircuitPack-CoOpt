@@ -77,6 +77,7 @@ impl Leg {
 
 #[derive(Default)]
 struct Layer<'a> {
+    pair_gap: Option<f64>,
     pads: Vec<&'a Pad>,
     vias: Vec<(Pt, f64)>,
     legs: Vec<Leg>,
@@ -135,7 +136,29 @@ impl Layer<'_> {
                 .map(|(_, l)| l)
                 .chain(&parts[..k])
             {
-                if segment_distance(t.a, t.b, l.a, l.b) >= EPS {
+                let separation = segment_distance(t.a, t.b, l.a, l.b);
+                if separation >= EPS {
+                    // Two nominally identical pad axes can differ by sub-micron
+                    // import rounding. Do not slide an exit onto a parallel run.
+                    if separation <= 1e-3 && cross(l.dir(), t.dir()).abs() < EPS {
+                        let (a, b) = (l.along(t.a), l.along(t.b));
+                        if a.max(b).min(l.len()) - a.min(b).max(0.) > EPS {
+                            return false;
+                        }
+                    }
+                    // A short dogleg can put non-adjacent legs of a
+                    // differential lane inside its own clearance envelope.
+                    if self.pair_gap.is_some_and(|gap| {
+                        separation + 1e-6 < (l.width + t.width) / 2. + gap
+                            && !cut.iter().any(|&j| {
+                                let old = self.legs[j];
+                                (old.opposite(l.a).is_some() || old.opposite(l.b).is_some())
+                                    && cross(old.dir(), l.dir()).abs() < EPS
+                                    && segment_distance(t.a, t.b, old.a, old.b) <= separation + 1e-6
+                            })
+                    }) {
+                        return false;
+                    }
                     continue;
                 }
                 let cos = dot(l.dir(), t.dir());
@@ -334,6 +357,86 @@ impl Layer<'_> {
         self.legs.retain(|l| l.len() >= EPS);
     }
 
+    // Consecutive short offsets on a differential lane cannot always be
+    // repaired one at a time: the other offset still violates self spacing.
+    fn pair_steps(&mut self, legal: &impl Fn(Leg) -> bool) {
+        let Some(gap) = self.pair_gap else { return };
+        'start: for i in 0..self.legs.len() {
+            let line = self.legs[i];
+            if !line.free || line.len() < EPS {
+                continue;
+            }
+            for (a, mut p) in [(line.a, line.b), (line.b, line.a)] {
+                let mut cut = vec![i];
+                while cut.len() < 5 {
+                    let mut next = self.legs.iter().enumerate().filter(|(j, l)| {
+                        !cut.contains(j) && l.len() >= EPS && l.opposite(p).is_some()
+                    });
+                    let (Some((j, &l)), None) = (next.next(), next.next()) else {
+                        break;
+                    };
+                    if !l.free || (line.width - l.width).abs() > EPS {
+                        break;
+                    }
+                    p = l.opposite(p).unwrap();
+                    cut.push(j);
+                    if cut.len() >= 3 {
+                        for q in shortcuts(a, p) {
+                            let parts: Vec<_> = [line.span(a, q), line.span(q, p)]
+                                .into_iter()
+                                .filter(|part| part.len() > 1e-9)
+                                .collect();
+                            if !parts.is_empty()
+                                && parts.iter().all(|part| part.len() >= SLIVER)
+                                && self.replace(&cut, &parts, legal)
+                            {
+                                continue 'start;
+                            }
+                        }
+                    }
+                    if l.len() >= line.width + gap {
+                        // Slide a long approach onto the parallel launch axis
+                        // and intersect the next leg instead of leaving a stub.
+                        if cut.len() >= 3 && cross(line.dir(), l.dir()).abs() < EPS {
+                            for k in 0..self.legs.len() {
+                                let tail = self.legs[k];
+                                let Some(end) = tail.opposite(p) else {
+                                    continue;
+                                };
+                                if cut.contains(&k)
+                                    || !tail.free
+                                    || tail.len() < EPS
+                                    || (tail.width - line.width).abs() > EPS
+                                {
+                                    continue;
+                                }
+                                let den = cross(line.dir(), tail.dir());
+                                if den.abs() < EPS {
+                                    continue;
+                                }
+                                let q = line.at(cross(delta(p, line.a), tail.dir()) / den);
+                                if distance(q, p) > line.width + gap
+                                    || distance(q, end) < SLIVER
+                                    || distance(q, a) < SLIVER
+                                {
+                                    continue;
+                                }
+                                cut.push(k);
+                                if self.replace(&cut, &[line.span(a, q), tail.span(q, end)], legal)
+                                {
+                                    continue 'start;
+                                }
+                                cut.pop();
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        self.legs.retain(|l| l.len() >= EPS);
+    }
+
     fn collapse(&mut self, legal: &impl Fn(Leg) -> bool) {
         for i in 0..self.legs.len() {
             let l = self.legs[i];
@@ -469,6 +572,248 @@ impl Layer<'_> {
         }
     }
 
+    fn landing(&self, p: Pt, width: f64) -> Pt {
+        if self.vias.iter().any(|&(v, _)| distance(v, p) <= 1e-3) {
+            return p;
+        }
+        self.pads
+            .iter()
+            .filter(|pad| {
+                gap(pad, p) <= 0. && gap(pad, pad.p) < 0. && quality_hard(pad, pad.p, width)
+            })
+            .map(|pad| pad.p)
+            .min_by(|&a, &b| distance(a, p).total_cmp(&distance(b, p)))
+            .filter(|&q| distance(q, p) > 1e-3)
+            .unwrap_or(p)
+    }
+
+    // Fit an octilinear route between two anchors. At a shared pad, keep
+    // its centre as an intermediate waypoint. Merge collinear pieces so a
+    // chain of aligned lands is served by one uninterrupted trunk.
+    fn fit(&mut self, cut: &[usize], anchors: &[Pt], legal: &impl Fn(Leg) -> bool) -> bool {
+        let line = self.legs[cut[0]];
+        let mut paths = Vec::new();
+        for first in 0..2 {
+            for last in 0..if anchors.len() > 2 { 2 } else { 1 } {
+                let mut parts: Vec<Leg> = Vec::new();
+                for (k, span) in anchors.windows(2).enumerate() {
+                    let [a, b] = [span[0], span[1]];
+                    let bend = shortcuts(a, b)[if k == 0 { first } else { last }];
+                    for pair in [a, bend, b].windows(2) {
+                        let part = line.span(pair[0], pair[1]);
+                        if part.len() < 1e-9 {
+                            continue;
+                        }
+                        if let Some(last) = parts.last_mut() {
+                            if dot(last.dir(), part.dir()) > 1. - 1e-9 {
+                                last.b = part.b;
+                                continue;
+                            }
+                        }
+                        parts.push(part);
+                    }
+                }
+                if parts.is_empty() || parts.iter().any(|l| l.len() < SLIVER) {
+                    continue;
+                }
+                // Rank the two elbows by centre error across *all* touched
+                // lands, including pads traversed in the middle of a bus.
+                let mut error = 0.;
+                for pad in &self.pads {
+                    let old = cut
+                        .iter()
+                        .map(|&i| self.legs[i].dist(pad.p))
+                        .fold(f64::INFINITY, f64::min);
+                    if old > -gap(pad, pad.p) {
+                        continue;
+                    }
+                    let new = parts
+                        .iter()
+                        .map(|l| l.dist(pad.p))
+                        .fold(f64::INFINITY, f64::min);
+                    if old <= EPS && new > EPS {
+                        error = f64::INFINITY;
+                        break;
+                    }
+                    error += new;
+                }
+                if error.is_finite() {
+                    paths.push((error, parts));
+                }
+            }
+        }
+        paths.sort_by(|(x, l), (y, r)| x.total_cmp(y).then(l.len().cmp(&r.len())));
+        paths
+            .into_iter()
+            .any(|(_, parts)| self.replace(cut, &parts, legal))
+    }
+
+    // A tap ending on a bus must move with the trunk. Otherwise the
+    // centreline guard correctly rejects a shift away from the branch.
+    fn tapped_bus(&mut self, i: usize, legal: &impl Fn(Leg) -> bool) -> bool {
+        let line = self.legs[i];
+        if line.dir().0.abs().min(line.dir().1.abs()) > EPS {
+            return false;
+        }
+        let land = |p| {
+            self.pads
+                .iter()
+                .copied()
+                .filter(|pad| gap(pad, p) <= 0. && quality_hard(pad, pad.p, line.width))
+                .min_by(|a, b| distance(p, a.p).total_cmp(&distance(p, b.p)))
+        };
+        let (Some(a), Some(b)) = (land(line.a), land(line.b)) else {
+            return false;
+        };
+        if a.p == b.p || (line.dist(a.p) <= EPS && line.dist(b.p) <= EPS) {
+            return false;
+        }
+        let mut choices = shortcuts(a.p, b.p);
+        let error = |bend| {
+            self.pads
+                .iter()
+                .filter(|p| gap(p, line.at(line.along(p.p).clamp(0., line.len()))) <= 0.)
+                .map(|p| {
+                    line.span(a.p, bend)
+                        .dist(p.p)
+                        .min(line.span(bend, b.p).dist(p.p))
+                })
+                .sum::<f64>()
+        };
+        choices.sort_by(|&x, &y| error(x).total_cmp(&error(y)));
+        for bend in choices {
+            let mut parts: Vec<_> = [line.span(a.p, bend), line.span(bend, b.p)]
+                .into_iter()
+                .filter(|l| l.len() > 1e-9)
+                .collect();
+            if parts.iter().any(|l| l.len() < SLIVER) {
+                continue;
+            }
+            let Some(&trunk) = parts
+                .iter()
+                .find(|l| cross(l.dir(), line.dir()).abs() < EPS)
+            else {
+                continue;
+            };
+            let mut cut = vec![i];
+            let mut taps = 0;
+            for (j, &branch) in self.legs.iter().enumerate() {
+                if i == j || !branch.free || branch.len() < EPS {
+                    continue;
+                }
+                for (p, q) in [(branch.a, branch.b), (branch.b, branch.a)] {
+                    if line.dist(p) > EPS {
+                        continue;
+                    }
+                    // The old terminal may already have an in-pad dogleg.
+                    if [a, b]
+                        .iter()
+                        .any(|pad| gap(pad, p) <= 0. && distance(pad.p, q) < EPS)
+                    {
+                        cut.push(j);
+                        break;
+                    }
+                    if dot(branch.dir(), line.dir()).abs() > EPS {
+                        continue;
+                    }
+                    let target = trunk.at(trunk.along(p));
+                    if trunk.dist(target) < EPS && distance(q, target) >= SLIVER {
+                        cut.push(j);
+                        parts.push(branch.span(q, target));
+                        taps += 1;
+                    }
+                    break;
+                }
+            }
+            if taps > 0 && self.replace(&cut, &parts, legal) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn center_pads(&mut self, legal: &impl Fn(Leg) -> bool) {
+        for i in 0..self.legs.len() {
+            if self.legs[i].free && self.legs[i].len() >= SLIVER {
+                self.tapped_bus(i, legal);
+            }
+        }
+        'next: for i in 0..self.legs.len() {
+            let l = self.legs[i];
+            if !l.free || l.len() < EPS {
+                continue;
+            }
+            let a = self.landing(l.a, l.width);
+            let b = self.landing(l.b, l.width);
+            // A trunk can traverse several pads without terminating in any
+            // of them. Keep external anchors and run between the outermost
+            // contacted centres, selecting the elbow by total centre error.
+            if l.dir().0.abs().min(l.dir().1.abs()) < EPS {
+                let mut hits: Vec<_> = self
+                    .pads
+                    .iter()
+                    .filter(|pad| {
+                        let t = l.along(pad.p);
+                        t > SLIVER
+                            && t < l.len() - SLIVER
+                            && gap(pad, l.at(t)) <= 0.
+                            && quality_hard(pad, pad.p, l.width)
+                    })
+                    .map(|pad| pad.p)
+                    .collect();
+                if hits.len() >= 2 && hits.iter().any(|&p| l.dist(p) > 1e-3) {
+                    hits.sort_by(|&p, &q| l.along(p).total_cmp(&l.along(q)));
+                    if self.fit(&[i], &[a, hits[0], hits[hits.len() - 1], b], legal) {
+                        continue;
+                    }
+                }
+            }
+            if a == l.a && b == l.b {
+                continue;
+            }
+
+            // Move the preceding elbow along its incoming axis when possible,
+            // or re-anchor both sides of a shared landing atomically.
+            for (tip, start, center, anchor) in [(l.a, l.b, a, b), (l.b, l.a, b, a)] {
+                if tip == center {
+                    continue;
+                }
+                for j in 0..self.legs.len() {
+                    let other = self.legs[j];
+                    if j == i
+                        || !other.free
+                        || other.len() < EPS
+                        || (other.width - l.width).abs() > EPS
+                    {
+                        continue;
+                    }
+                    if let Some(end) = other.opposite(tip) {
+                        let end = self.landing(end, l.width);
+                        if self.fit(&[i, j], &[anchor, center, end], legal) {
+                            continue 'next;
+                        }
+                    }
+                    if let Some(end) = other.opposite(start) {
+                        if !self.covered(start)
+                            && other.len() >= SLIVER
+                            && self.fit(&[i, j], &[center, self.landing(end, l.width)], legal)
+                        {
+                            continue 'next;
+                        }
+                    }
+                }
+            }
+            // Straight shift first for aligned lands. If one end is fixed,
+            // try both dogleg placements while preserving that anchor.
+            for (x, y) in [(a, b), (a, l.b), (l.a, b)] {
+                if (x, y) != (l.a, l.b) && self.fit(&[i], &[x, y], legal) {
+                    continue 'next;
+                }
+            }
+        }
+        self.legs.retain(|l| l.len() >= EPS);
+    }
+
     fn pull_pad(&mut self, i: usize, legal: &impl Fn(Leg) -> bool) {
         if !self.legs[i].free {
             return;
@@ -536,16 +881,39 @@ impl Layer<'_> {
 }
 
 pub(crate) fn repair(base: &mut ImmutableBase, targets: &BTreeSet<String>, deadline: Instant) {
-    repair_layer_groups(base, targets, deadline, false);
-    repair_layer_groups(base, targets, deadline, true);
-    repair_layer_groups(base, targets, deadline, false);
+    for pass in [Pass::Junctions, Pass::Inset, Pass::Junctions, Pass::Center] {
+        repair_layer_groups(base, targets, deadline, pass);
+    }
+}
+
+enum Pass {
+    Junctions,
+    Inset,
+    Center,
+    PairSpacing,
+}
+
+pub(crate) fn finish_pairs(
+    base: &mut ImmutableBase,
+    targets: &BTreeSet<String>,
+    deadline: Instant,
+) {
+    let pairs = crate::protocol::arr(&base.view().request()["contract"]["diff_pairs"])
+        .iter()
+        .flat_map(|p| [s(&p["positive_net"]), s(&p["negative_net"])])
+        .filter(|n| targets.contains(*n))
+        .map(str::to_owned)
+        .collect::<BTreeSet<_>>();
+    if !pairs.is_empty() {
+        repair_layer_groups(base, &pairs, deadline, Pass::PairSpacing);
+    }
 }
 
 fn repair_layer_groups(
     base: &mut ImmutableBase,
     targets: &BTreeSet<String>,
     deadline: Instant,
-    landings: bool,
+    pass: Pass,
 ) {
     if Instant::now() >= deadline {
         return;
@@ -595,12 +963,20 @@ fn repair_layer_groups(
             return;
         }
         let bound = world.bind(net);
+        // The lane gap applies along a continuous lane, not across the
+        // arms of a tee being squared in the junction pass.
+        if crate::protocol::arr(&view.request()["contract"]["diff_pairs"])
+            .iter()
+            .any(|p| p["positive_net"] == net || p["negative_net"] == net)
+        {
+            group.pair_gap = Some(world.clearance(net));
+        }
         let legal = |l: Leg| world.validate_track(bound, layer, l.a, l.b, l.width);
         let track = |l: Leg| {
             json!({"net":net,"layer_id":layer,"width_mm":l.width,
                  "start_x_mm":l.a.0,"start_y_mm":l.a.1,"end_x_mm":l.b.0,"end_y_mm":l.b.1})
         };
-        if landings {
+        if matches!(pass, Pass::Inset) {
             // Keep unrelated terminals independently committable. One
             // constrained branch must not veto every landing on a power rail.
             for i in 0..group.legs.len() {
@@ -625,10 +1001,20 @@ fn repair_layer_groups(
             continue;
         }
         let mut cut: BTreeSet<_> = group.legs.iter().filter_map(|l| l.id).collect();
-        group.collapse(&legal);
-        group.fold_steps(world.clearance(net), &legal);
-        group.square_branches(&legal);
-        group.center_vias(&legal);
+        if matches!(pass, Pass::PairSpacing) {
+            group.fold_steps(world.clearance(net), &legal);
+            group.pair_steps(&legal);
+        } else if matches!(pass, Pass::Center) {
+            group.center_pads(&legal);
+            group.pair_steps(&legal);
+        } else {
+            group.collapse(&legal);
+            group.fold_steps(world.clearance(net), &legal);
+            let lane_gap = group.pair_gap.take();
+            group.square_branches(&legal);
+            group.pair_gap = lane_gap;
+            group.center_vias(&legal);
+        }
         let mut add = vec![];
         for l in group.legs {
             if let Some(id) = l.id {
@@ -660,6 +1046,102 @@ mod tests {
             a,
             b,
             width: 0.2,
+        }
+    }
+
+    #[test]
+    fn single_terminal_slides_elbow_or_uses_clear_dogleg() {
+        let pads = crate::geometry::pads(&json!({"board":{"components":[{"pads":[
+            {"net":"n","width_mm":0.8,"height_mm":0.8}
+        ]}]}}));
+        let mut layer = Layer {
+            pads: pads.iter().collect(),
+            legs: vec![leg((0.1, 0.2), (2., 0.2)), leg((2., 0.2), (3., 1.2))],
+            ..Layer::default()
+        };
+        layer.center_pads(&|_| false);
+        assert_eq!(layer.legs[0].a, (0.1, 0.2));
+        layer.center_pads(&|_| true);
+        assert_eq!(layer.legs.len(), 2);
+        assert!(layer.legs.iter().any(|l| l.dist((0., 0.)) < EPS));
+        assert!(layer.legs.iter().any(|l| l.dist((3., 1.2)) < EPS));
+
+        layer.legs = vec![leg((0.1, 0.2), (2., 0.2))];
+        layer.center_pads(&|l| l.dist((1., 0.)) > 0.1);
+        assert_eq!(layer.legs.len(), 2);
+        assert!(layer.legs.iter().any(|l| l.dist((0., 0.)) < EPS));
+        assert!(layer.legs.iter().all(|l| l.dist((0.2, 0.2)) < EPS));
+    }
+
+    #[test]
+    fn tapped_bus_reanchors_perpendicular_spur() {
+        let pads = crate::geometry::pads(&json!({"board":{"components":[{"pads":[
+            {"net":"n","width_mm":0.8,"height_mm":0.8,"rel_y_mm":0.1},
+            {"net":"n","width_mm":0.8,"height_mm":0.8,"rel_x_mm":2.},
+            {"net":"n","width_mm":0.8,"height_mm":0.8,"rel_x_mm":4.}
+        ]}]}}));
+        let mut layer = Layer {
+            pads: pads.iter().collect(),
+            legs: vec![
+                leg((0.2, -0.2), (3.8, -0.2)),
+                leg((1., -2.), (1., -0.2)),
+                leg((3.8, -0.2), (4., 0.)),
+            ],
+            ..Layer::default()
+        };
+        layer.center_pads(&|_| true);
+        assert_eq!(layer.legs.len(), 3);
+        assert!(layer
+            .legs
+            .iter()
+            .any(|l| l.dist((2., 0.)) < EPS && l.dist((4., 0.)) < EPS));
+        assert!(layer
+            .legs
+            .iter()
+            .any(|l| l.dist((1., 0.)) < EPS && l.dist((1., -2.)) < EPS));
+    }
+
+    #[test]
+    fn through_bus_keeps_both_external_anchors() {
+        let pads = crate::geometry::pads(&json!({"board":{"components":[{"pads":[
+            {"net":"n","width_mm":0.8,"height_mm":0.8},
+            {"net":"n","width_mm":0.8,"height_mm":0.8,"rel_y_mm":3.}
+        ]}]}}));
+        let mut layer = Layer {
+            pads: pads.iter().collect(),
+            legs: vec![leg((0.2, -1.), (0.2, 4.))],
+            ..Layer::default()
+        };
+        layer.center_pads(&|_| true);
+        assert_eq!(layer.legs.len(), 3);
+        assert_eq!(layer.legs[0].a, (0.2, -1.));
+        assert_eq!(layer.legs[2].b, (0.2, 4.));
+        assert!(pads.iter().all(|pad| layer.legs[1].dist(pad.p) < EPS));
+    }
+
+    #[test]
+    fn bus_aligns_middle_land_and_merges_straight_runs() {
+        for offset in [0., 0.1] {
+            let pads = crate::geometry::pads(&json!({"board":{"components":[{"pads":[
+                {"net":"n","width_mm":0.8,"height_mm":0.8,"rel_y_mm":offset},
+                {"net":"n","width_mm":0.8,"height_mm":0.8,"rel_x_mm":2.},
+                {"net":"n","width_mm":0.8,"height_mm":0.8,"rel_x_mm":4.}
+            ]}]}}));
+            for legs in [
+                vec![leg((0.1, 0.2), (3.9, 0.2))],
+                vec![leg((0.1, 0.2), (2., 0.2)), leg((2., 0.2), (3.9, 0.2))],
+            ] {
+                let mut layer = Layer {
+                    pads: pads.iter().collect(),
+                    legs,
+                    ..Layer::default()
+                };
+                layer.center_pads(&|_| true);
+                assert_eq!(layer.legs.len(), if offset == 0. { 1 } else { 2 });
+                assert!(pads
+                    .iter()
+                    .all(|pad| layer.legs.iter().any(|l| l.dist(pad.p) < EPS)));
+            }
         }
     }
 

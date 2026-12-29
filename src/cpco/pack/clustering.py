@@ -88,7 +88,7 @@ def classify_component(comp: ComponentInstance) -> str:
         return "USB_BRIDGE"
     if prefix == "USB" or re.search(r"TYPE[- ]?C|USB[- ]?[ABC]\b|MICRO[- ]?USB", label, re.I):
         return "USB_CONNECTOR"
-    if prefix in {"J", "JP", "CN", "H", "P", "CON"} or re.search(r"HEADER|CONNECTOR|\bHDR[-_]", label, re.I):
+    if prefix in {"J", "JP", "CN", "H", "P", "CON"} or re.search(r"HEADER|CONNECTOR|\bJACK\b|\bHDR[-_]", label, re.I):
         return "CONNECTOR"
     if _REGULATOR.search(label):
         return "POWER_REGULATOR"
@@ -399,6 +399,26 @@ def _bounds(parts: Iterable[ComponentInstance]) -> BBox2D | None:
     return bbox_from_points(points)
 
 
+def mating_axis(part: ComponentInstance) -> tuple[int, int] | None:
+    """Local opening points away from the contact row. Ignore shell tabs when possible."""
+    body = part.courtyard_bbox
+    if not body or not part.pads:
+        return None
+    contacts = [p for p in part.pads if p.layer_id in (1, 2) and not getattr(p, "is_through_hole", False)]
+    contacts = contacts or part.pads
+    offsets = []
+    for axis in ("x", "y"):
+        lo, hi = (getattr(body, f"{end}_{axis}_mm") for end in ("min", "max"))
+        row = sum(getattr(p, f"rel_{axis}_mm") for p in contacts) / len(contacts)
+        offsets.append(((lo + hi) / 2 - row) / max(hi - lo, 1e-6))
+    # Symmetric headers and top-actuated switches do not identify a lateral mouth.
+    index = max(range(2), key=lambda i: abs(offsets[i]))
+    if abs(offsets[index]) < .10:
+        return None
+    direction = 1 if offsets[index] > 0 else -1
+    return (direction, 0) if index == 0 else (0, direction)
+
+
 def _edge_lock(part: ComponentInstance, bounds: BBox2D) -> SpatialLockConstraint | None:
     x, y = part.x_mm, part.y_mm
     nearest_x = min(max(x, bounds.min_x_mm), bounds.max_x_mm)
@@ -409,8 +429,22 @@ def _edge_lock(part: ComponentInstance, bounds: BBox2D) -> SpatialLockConstraint
         ("TOP", math.hypot(x - nearest_x, y - bounds.max_y_mm)),
         ("BOTTOM", math.hypot(x - nearest_x, y - bounds.min_y_mm)),
     ], key=lambda entry: entry[1])
+    body = part.courtyard_bbox
+    xs, ys = zip(*(_world_xy(part, u, v) for u in (body.min_x_mm, body.max_x_mm)
+                   for v in (body.min_y_mm, body.max_y_mm))) if body else ([x], [y])
+    gaps = {"LEFT": min(xs) - bounds.min_x_mm, "RIGHT": bounds.max_x_mm - max(xs),
+            "BOTTOM": min(ys) - bounds.min_y_mm, "TOP": bounds.max_y_mm - max(ys)}
+    axis = mating_axis(part)
+    if axis:
+        edge = min(gaps, key=gaps.get)
+        distance = gaps[edge]
     if distance <= 6.0:
-        return SpatialLockConstraint(comp_ref=part.designator, lock_type="board_edge", edge=edge)
+        depth = 0.
+        if axis:
+            depth = body.max_x_mm - body.min_x_mm if axis[0] else body.max_y_mm - body.min_y_mm
+        return SpatialLockConstraint(comp_ref=part.designator, lock_type="board_edge", edge=edge,
+                                     facing="OUTWARD", mating_clearance_mm=depth,
+                                     allow_courtyard_overhang=-3.5 <= gaps[edge] < -1e-4)
     return None
 
 

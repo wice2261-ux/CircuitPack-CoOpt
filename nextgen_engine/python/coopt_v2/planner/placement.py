@@ -17,6 +17,7 @@ from ..protocol.constraints import policy_fixed_ids
 from ..protocol.rules import resolve_effective_rules
 from ..waivers import effective_contract
 from .channel_graph import build_channel_graph, price_channel_congestion
+from .mating import plug_access_clear, resolve_edge_locks
 from .topology import evaluate_port_inversions, rotate_rigid_group
 
 
@@ -30,12 +31,13 @@ def component_refs(board):
     return {ref: c.id for c in board.components for ref in (c.designator, c.id)}
 
 
-def fixed_components(board, contract):
+def fixed_components(board, contract, *, movable_edges=()):
     refs = component_refs(board)
     policies = resolve_mobility_policies(board, contract)
     return {c.id for c in board.components if c.locked} | {
         refs[lock.comp_ref] for lock in contract.spatial_locks
-        if lock.lock_type in {"fixed", "board_edge"} and lock.comp_ref in refs
+        if lock.comp_ref in refs and (lock.lock_type == "fixed" or
+            lock.lock_type == "board_edge" and refs[lock.comp_ref] not in movable_edges)
     } | policy_fixed_ids(contract, refs, policies)
 
 
@@ -116,6 +118,12 @@ class PlacementScorer:
         self.board, self.contract = request.board, effective_contract(request.board, request.contract)
         self.mobility = resolve_mobility_policies(self.board, self.contract)
         self.outline, self.cutouts = _outline(self.board)
+        locks = resolve_edge_locks(self.board, self.contract.spatial_locks, self.outline)
+        self.contract = self.contract.model_copy(update={"spatial_locks": locks})
+        refs = component_refs(self.board)
+        self.mating = {refs[l.comp_ref]: l for l in locks
+                       if l.lock_type == "board_edge" and l.facing == "OUTWARD" and l.mating_clearance_mm
+                       and l.comp_ref in refs}
         rules = resolve_effective_rules(self.board, self.contract)
         # Synthetic IR with no fabrication metadata uses a 0.25 mm land
         # envelope. Native jobs require at least the full 10 mil setback.
@@ -123,6 +131,7 @@ class PlacementScorer:
                             rules.native_edge_mm)
         self.pad_gap = max(.20, self.board.default_clearance_mm, rules.native_contact_mm)
         self._fixed = fixed_components(self.board, self.contract)
+        self._fixed.difference_update(self.mating)
         self._edge_boundary = self.outline.boundary if self.outline is not None else None
         self._pose_keys = {}
         self._courtyards = {}
@@ -142,6 +151,25 @@ class PlacementScorer:
     def rotation_allowed(self, members):
         return all(self.mobility[i].allowed_rotation for i in members if i in self.mobility)
 
+    def mating_legal(self, poses, courtyards=None, *, rigid_fallback=False):
+        if not self.mating:
+            return True
+        if self.outline is None:
+            return False
+        if courtyards is None:
+            courtyards = {c.id: courtyard_world(c, poses[c.id]) for c in self.board.components}
+        # An internally conflicting rigid template cannot be repaired by
+        # translation. Only a retained source pose can use its fallback inset.
+        inset = {}
+        if rigid_fallback:
+            refs = component_refs(self.board)
+            for group in self.contract.module_groups:
+                if group.mode == "rigid" and group.allow_edge_fallback_elastic:
+                    inset.update((refs.get(ref), group.edge_fallback_tolerance_mm) for ref in group.members)
+        return all(plug_access_clear(c, poses[c.id], self.mating[c.id], courtyards, poses, self.outline,
+                                     max_inset=inset.get(c.id, .02))
+                   for c in self.board.components if c.id in self.mating)
+
     def legal(self, plan, unlocks=(), affected_nets=None, *, source_audit=None):
         poses = pose_map(self.board, plan)
         # Keep only the last pose per component. Recheck all spatial pairs with
@@ -153,6 +181,8 @@ class PlacementScorer:
                 self._courtyards[comp.id] = courtyard_world(comp, pose)
                 self._copper.pop(comp.id, None)
                 self._pose_keys[comp.id] = key
+        if not self.mating_legal(poses, self._courtyards):
+            return False
         report = AuditReportV2()
         _placement_checks(self.board, self.board, poses, self.contract, self.outline, self.cutouts, report, unlocks,
                           courtyards=self._courtyards)

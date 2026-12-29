@@ -23,7 +23,12 @@ from cpco.viz import render_coopt_report_html
 from .metrics import IterationMetrics, evaluate_iteration
 
 
+class CoOptConfig(BaseModel):
+    enable_teardrops: bool = True
+
+
 class IterationSnapshot(BaseModel):
+    teardrops: list[dict] = []
     iteration: int
     placement: PlacementPlan
     routing: RoutingResult
@@ -223,6 +228,7 @@ def _run_coopt_v2_pipeline(
     llm_responder: Any,
     started: float,
     derived_contract: bool = False,
+    config: CoOptConfig,
     run_native_drc: bool = False,
 ) -> CoOptReport:
     """Execute the full CoOpt-v2 Python/Rust engine + native re-pour + 3-stage Agent loop."""
@@ -312,7 +318,9 @@ def _run_coopt_v2_pipeline(
         change.startswith("zone_hint:") or (change.startswith("module_group:") and change.endswith("->elastic"))
         for change in agent_summary.upstream_changes
     )
-    compare_baseline = derived_contract and not source_audit.overlap_pairs
+    baseline_scorer = PlacementScorer(PlacementRequestV2(board=working_v2, contract=contract_v2))
+    compare_baseline = (derived_contract and not source_audit.overlap_pairs
+                        and baseline_scorer.mating_legal({p.comp_id: p for p in base_plan_v2.poses}))
     reuse_baseline = compare_baseline and soft_only and large_preview(working_v2, pour_mode)
     baseline_budget = (min(.75 * time_budget_s, max(.001, time_budget_s - (monotonic() - wall_start)))
                        if reuse_baseline else min(5., max(1., time_budget_s * .12)))
@@ -357,7 +365,8 @@ def _run_coopt_v2_pipeline(
                 scorer = PlacementScorer(place_req)
                 placed_v2 = placement_engine.place(place_req)
         except ValueError as exc:
-            if not isinstance(exc, NoLegalPlacement) or not source_audit.lexicographic_key()[0]:
+            if (not isinstance(exc, NoLegalPlacement) or not source_audit.lexicographic_key()[0]
+                    or not scorer.mating_legal({p.comp_id: p for p in seed_plan_v2.poses}, rigid_fallback=True)):
                 raise
             place_req.board = working_v2
             scorer = PlacementScorer(place_req)
@@ -400,20 +409,27 @@ def _run_coopt_v2_pipeline(
         if ((final_dest is not None or winner_obj.routing is not base_route_out)
                 and isinstance(routing_engine, RustRoutingEngineV2) and routes.tracks
                 and not winner_obj.audit.unconnected_endpoints):
-            candidate = routing_engine.route(RoutingRequestV2(
-                board=working_v2, placement=winner_obj.placement, contract=active_contract,
-                previous_routing=routes, cleanup_only=True, time_budget_s=5.,
-                pour_realization_mode=pour_mode,
-            )).result
-            if candidate.tracks != routes.tracks:
+            # Final merging can expose a tapped bus that was split across
+            # several objects during landing repair. Give the merged geometry
+            # one more pass, independently auditing each accepted snapshot.
+            for _ in range(2):
+                candidate = routing_engine.route(RoutingRequestV2(
+                    board=working_v2, placement=winner_obj.placement, contract=active_contract,
+                    previous_routing=routes, cleanup_only=True, time_budget_s=5.,
+                    pour_realization_mode=pour_mode,
+                )).result
+                if candidate.tracks == routes.tracks:
+                    break
                 polished = routes.model_copy(update={"tracks": candidate.tracks, "vias": candidate.vias})
                 checked = audit_board_v2(
                     working_v2, winner_obj.placement, polished, active_contract,
                     rigid_edge_unlocks=winner_obj.rigid_edge_unlocks, pour_realization_mode=pour_mode)
-                if (not _unsafe(checked, checked.compare_defects(winner_obj.audit))
-                        and checked.lexicographic_key()[:3] <= winner_obj.audit.lexicographic_key()[:3]):
-                    winner_obj.routing.result = polished
-                    winner_obj.audit = checked
+                if (_unsafe(checked, checked.compare_defects(winner_obj.audit))
+                        or checked.lexicographic_key()[:3] > winner_obj.audit.lexicographic_key()[:3]):
+                    break
+                routes = polished
+                winner_obj.routing.result = polished
+                winner_obj.audit = checked
         repour_info: dict[str, Any] = {"mode": repour_mode, "status": "off"}
         val_summary: dict[str, Any] | None = None
         written_path: str | None = None
@@ -423,7 +439,8 @@ def _run_coopt_v2_pipeline(
             source_pcb = files["pcb_path"]
             cand = final_dest.with_suffix(".candidate.epcb2")
             writeback_v2(source_pcb, winner_obj.placement, _published_routes(winner_obj.routing.result), cand,
-                         replace_unlocked=replace_unlocked_routes, clear_unlocked_fills=True)
+                         replace_unlocked=replace_unlocked_routes, clear_unlocked_fills=True,
+                         enable_teardrops=config.enable_teardrops, contract=active_contract)
             if use_native_repour:
                 repoured = final_dest.with_suffix(".repoured.epcb2")
                 repour_info = rebuild_pours_headless(project_path, cand, repoured)
@@ -565,6 +582,15 @@ def _run_coopt_v2_pipeline(
 
     # The published snapshot must describe the PCB that passed the v2 audit.
     best_snap = snapshots[-1]
+    if pcb_dest is not None:
+        from cpco.ir import mil_to_mm
+        stream = RecordStream.load(pcb_dest)
+        for record in stream.active_records(next(stream.sections("PCB")).doc_index):
+            if record.kind == "TEARDROP" and record.id.startswith("cpco_td_"):
+                data = record.payload
+                coords = [mil_to_mm(v) for v in data["path"] if isinstance(v, (int, float))]
+                best_snap.teardrops.append(dict(layer_id=data["layerId"], net=data["netName"],
+                                                points=list(zip(coords[::2], coords[1::2]))))
 
     report = CoOptReport(
         project_name=board_v1.project_name, project_path=board_v1.project_path,
@@ -608,6 +634,7 @@ def run_coopt_project(
     agent_harness_dir: str | Path | None = None,
     llm_responder: Any = None,
     run_native_drc: bool = False,
+    config: CoOptConfig | None = None,
 ) -> CoOptReport:
     started = perf_counter()
     if max_iterations < 1:
@@ -636,6 +663,7 @@ def run_coopt_project(
         return _run_coopt_v2_pipeline(
             project, files, board, contract,
             derived_contract=derived_contract,
+            config=config or CoOptConfig(),
             placement_engine_spec=placement_engine_spec, routing_engine_spec=routing_engine_spec,
             max_iterations=max_iterations, out_dir=Path(out_dir) if out_dir is not None else None,
             write_back=write_back, replace_unlocked_routes=replace_unlocked_routes,

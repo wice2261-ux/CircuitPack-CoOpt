@@ -240,5 +240,7 @@ def resolve_contract_v2(board: BoardIRv2, legacy_contract=None) -> tuple[Contrac
         pair.cap_ref, pair.target_ic = cap.designator, target.designator
         endpoints.extend((pair.cap_endpoint, pair.target_endpoint))
     contract.endpoint_refs = _unique_endpoints(endpoints)
+    from ..planner.mating import resolve_edge_locks
+    contract.spatial_locks = resolve_edge_locks(board, contract.spatial_locks)
     contract.ambiguities = list(dict.fromkeys(warnings))
     return contract, list(contract.ambiguities)

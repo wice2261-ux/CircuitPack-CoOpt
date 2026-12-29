@@ -48,7 +48,9 @@ pub(crate) fn contacts_with_clearance(p: &Pad, w: &World, rule: Rule, gap: f64) 
     let mut points = Vec::new();
     let add = |points: &mut Vec<Pt>, q: Pt| {
         let rounded = ((q.0 * 1000.).round() / 1000., (q.1 * 1000.).round() / 1000.);
-        for candidate in [rounded, q] {
+        // Preserve the true board-space centre, including transformed lands
+        // between grid points. Use quantization only as a fallback there.
+        for candidate in if q == p.p { [q, rounded] } else { [rounded, q] } {
             if points.contains(&candidate) {
                 break;
             }
@@ -136,8 +138,9 @@ pub(crate) fn contacts_with_clearance(p: &Pad, w: &World, rule: Rule, gap: f64) 
         }
     }
     points.sort_by(|&a, &b| {
-        quality_preferred(p, b)
-            .cmp(&quality_preferred(p, a))
+        (b == p.p)
+            .cmp(&(a == p.p))
+            .then_with(|| quality_preferred(p, b).cmp(&quality_preferred(p, a)))
             .then_with(|| distance(p.p, a).total_cmp(&distance(p.p, b)))
     });
     points
@@ -205,6 +208,14 @@ mod tests {
         assert!(!quality_hard(p, (0.61, 0.), 0.2));
         assert!(!quality_hard(p, (0.6, 0.), 0.2));
     }
+    #[test]
+    fn unquantized_center_ranks_first() {
+        let req = json!({"board":{"components":[{"x_mm":1.0004,"pads":[{"net":"n","width_mm":1.,"height_mm":1.}]}]}});
+        let p = &crate::geometry::pads(&req)[0];
+        let points = contacts(p, &World::new(&req), crate::protocol::rule(&req, "n"));
+        assert_eq!(points[0], p.p);
+    }
+
     #[test]
     fn exact_landing_survives_rounding_outside_window() {
         let req = json!({"board":{"components":[{"x_mm":1.0004,"pads":[{"net":"n","width_mm":1.,"height_mm":1.}]}]}});

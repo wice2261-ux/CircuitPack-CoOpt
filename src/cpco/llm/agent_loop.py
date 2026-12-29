@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import hashlib
 from collections import Counter
-from math import hypot
+from math import hypot, isfinite
 from pathlib import Path
 from time import perf_counter
 from typing import Any, Literal
@@ -42,6 +42,7 @@ from coopt_v2.protocol import (
     ZoneHint,
 )
 from coopt_v2.waivers import eligible_passives
+from cpco.pack.clustering import _edge_lock, classify_component
 
 AgentMode = Literal["off", "rule", "api", "harness"]
 
@@ -50,7 +51,8 @@ _UPSTREAM_SYSTEM = (
     "before a deterministic CP-SAT + Rust 45-deg router runs. Return ONE strict JSON object with ONLY "
     "the keys you want to set or refine:\n"
     '{"layer_policy":{"policy":"top_only|prefer_top|both"},'
-    '"spatial_locks":[{"comp_ref":"REF","lock_type":"board_edge|fixed","edge":"LEFT|RIGHT|TOP|BOTTOM|ANY","allow_courtyard_overhang":false}],'
+    '"spatial_locks":[{"comp_ref":"REF","lock_type":"board_edge|fixed","edge":"LEFT|RIGHT|TOP|BOTTOM|ANY",'
+    '"facing":"OUTWARD|ANY","mating_clearance_mm":0,"allow_courtyard_overhang":false}],'
     '"module_groups":[{"pack_id":"ID","mode":"rigid|elastic"}],'
     '"net_class_neck_down":[{"net_class_name":"NAME","min_width_mm":0.20,"max_length_mm":1.0}],'
     '"decoupling_max_dist_mm":{"CAP_REF":2.5},'
@@ -60,7 +62,9 @@ _UPSTREAM_SYSTEM = (
     "Rules: Never change pin-net assignments. Reuse exact designator, net, pack_id, and net_class_name strings "
     "from the digest. Authorize net_class_neck_down (min_width_mm=0.20, max_length_mm=1.0) when wide power/ground "
     "classes (>0.25mm) must enter fine-pitch IC pads (<=0.65mm pitch). Keep tight sensor/crystal clusters rigid "
-    "and oversized/crowded non-template packs elastic."
+    "and oversized/crowded non-template packs elastic. Use board_edge and OUTWARD for edge connectors, "
+    "including headers, jacks and switches. Reserve front plug access in mm (zero means infer from shell). "
+    "Permit courtyard overhang for an existing shell extending past the board, never for copper."
 )
 
 _DOWNSTREAM_SYSTEM = (
@@ -252,7 +256,8 @@ def build_upstream_digest(
         ],
         "spatial_locks": [
             {"comp_ref": l.comp_ref, "lock_type": l.lock_type, "edge": l.edge,
-             "overhang": l.allow_courtyard_overhang}
+             "overhang": l.allow_courtyard_overhang, "facing": l.facing,
+             "mating_clearance_mm": l.mating_clearance_mm}
             for l in base_contract.spatial_locks
         ],
         "layer_policy": base_contract.layer_policy.policy,
@@ -277,8 +282,21 @@ def _rule_upstream_patch(board: BoardIRv2, base_contract: Contractv2, digest: di
         if nc["width_mm"] > 0.25 and not nc["has_neck_down"] and nc["min_pad_pitch_mm"] <= 0.65:
             neck_down.append({"net_class_name": nc["name"], "min_width_mm": 0.20, "max_length_mm": 1.0})
 
+    spatial_locks = []
+    locked = {l.comp_ref: l for l in base_contract.spatial_locks if l.lock_type in ("fixed", "board_edge")}
+    for c in board.components:
+        if c.locked or classify_component(c) not in {"CONNECTOR", "USB_CONNECTOR", "SWITCH"}:
+            continue
+        prior = locked.get(c.designator) or locked.get(c.id)
+        if prior:
+            if prior.lock_type == "board_edge" and prior.facing is None:
+                spatial_locks.append({"comp_ref": prior.comp_ref, "lock_type": "board_edge", "facing": "OUTWARD"})
+        elif board.board_outline_bbox and (edge := _edge_lock(c, board.board_outline_bbox)):
+            spatial_locks.append(edge.model_dump())
+
     # Relax oversized or edge-connector-spanning groups to elastic; preserve compact templates rigid.
     edge_refs = {l.comp_ref for l in base_contract.spatial_locks if l.lock_type == "board_edge"}
+    edge_refs.update(item["comp_ref"] for item in spatial_locks)
     comp_by_ref = {ref: c for c in board.components for ref in (c.designator, c.id)}
     mod_groups = []
     for g in base_contract.module_groups:
@@ -286,7 +304,6 @@ def _rule_upstream_patch(board: BoardIRv2, base_contract: Contractv2, digest: di
         if g.mode == "rigid" and (len(g.members) >= 7 or has_edge):
             mod_groups.append({"pack_id": g.pack_id, "mode": "elastic"})
 
-    spatial_locks = []
     for l in base_contract.spatial_locks:
         if l.lock_type == "board_edge" and not l.allow_courtyard_overhang and l.comp_ref in comp_by_ref:
             if 0.01 < _edge_overhang_mm(board, comp_by_ref[l.comp_ref]) <= 3.5:
@@ -345,12 +362,21 @@ def apply_upstream_semantic_patch(
                 continue
             edge = item.get("edge") if ltype == "board_edge" and item.get("edge") in ("LEFT", "RIGHT", "TOP", "BOTTOM", "ANY") else None
             overhang = ltype == "board_edge" and item.get("allow_courtyard_overhang") is True
-            lock_obj = SpatialLockV2(comp_ref=ref, lock_type=ltype, edge=edge, allow_courtyard_overhang=overhang)
+            facing = item.get("facing") if ltype == "board_edge" else None
+            clearance = item.get("mating_clearance_mm", 0.) if ltype == "board_edge" else 0.
+            if (facing not in (None, "ANY", "OUTWARD") or type(clearance) not in (float, int)
+                    or not isfinite(clearance) or clearance < 0):
+                warnings.append(f"Ignored invalid mating fields: {item}")
+                continue
+            lock_obj = SpatialLockV2(comp_ref=ref, lock_type=ltype, edge=edge, allow_courtyard_overhang=overhang,
+                                     facing=facing, mating_clearance_mm=clearance)
             key = (ref, ltype)
             if key in existing_locks:
                 prev = contract.spatial_locks[existing_locks[key]]
                 merged_lock = prev.model_copy(update={
                     "edge": edge or prev.edge,
+                    "facing": facing or prev.facing,
+                    "mating_clearance_mm": clearance if "mating_clearance_mm" in item else prev.mating_clearance_mm,
                     "allow_courtyard_overhang": prev.allow_courtyard_overhang or overhang,
                 })
                 if merged_lock != prev:

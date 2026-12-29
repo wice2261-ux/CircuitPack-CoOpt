@@ -50,3 +50,36 @@ def test_native_signed_quarter_roundtrip(tmp_path, sign):
                             tmp_path / "line.epcb2")
     line, = load_board_v2(replaced).tracks
     assert line.arc_angle_deg is None
+
+
+@pytest.mark.parametrize("blocked", [False, True])
+def test_cleanup_writes_arc_only_for_blocked_chamfers(tmp_path, blocked):
+    from coopt_v2.protocol import BoardIRv2, Contractv2, RoutingRequestV2
+    from coopt_v2.router import RustRoutingEngineV2
+
+    board = BoardIRv2(default_clearance_mm=.05)
+    tracks = [
+        TrackV2(id=name, net="n", layer_id=1, width_mm=.2, ownership="router_generated",
+                start_x_mm=5, start_y_mm=5, end_x_mm=x, end_y_mm=y)
+        for name, x, y in [("h", 4, 5), ("v", 5, 6)]
+    ]
+    if blocked:
+        # Both legs clear the obstacle. Even a 0.12 mm chamfer would violate spacing.
+        tracks.append(TrackV2(id="stop", net="obstacle", layer_id=1, width_mm=.05,
+                              start_x_mm=4.821, start_y_mm=5.179, end_x_mm=4.4, end_y_mm=5.6,
+                              ownership="router_generated"))
+    plan = PlacementPlanV2.from_board(board)
+    result = RustRoutingEngineV2().route(RoutingRequestV2(
+        board=board, contract=Contractv2(), placement=plan, target_nets=["n"],
+        previous_routing=RoutingResultV2(tracks=tracks), cleanup_only=True, time_budget_s=2,
+    )).result
+    bends = [t for t in result.tracks if t.net == "n" and
+             abs(t.start_x_mm - t.end_x_mm) > 1e-6 and abs(t.start_y_mm - t.end_y_mm) > 1e-6]
+    bend, = bends
+    assert abs(bend.start_x_mm - bend.end_x_mm) == pytest.approx(abs(bend.start_y_mm - bend.end_y_mm))
+    assert abs(bend.arc_angle_deg or 0) == (90 if blocked else 0)
+
+    source = tmp_path / "empty.epcb2"
+    source.write_text('{"type":"DOCHEAD"}||{"docType":"PCB","uuid":"pcb"}|\n', encoding="utf-8")
+    written = writeback_v2(source, plan, result, tmp_path / "corner.epcb2")
+    assert sum(r.kind == "ARC" for r in RecordStream.load(written).records) == int(blocked)

@@ -215,12 +215,13 @@ def _compile_cli(args: argparse.Namespace) -> tuple[dict, str]:
 
 
 def _coopt_cli(args: argparse.Namespace) -> tuple[dict, str]:
-    from cpco.orchestrator import run_coopt_project
+    from cpco.orchestrator import CoOptConfig, run_coopt_project
 
     if args.validate and args.out_dir is None and not args.write_back:
         raise ValueError("--validate requires --out-dir or --write-back")
     report = run_coopt_project(
         args.project_path, contract_path=args.constraints, placement_engine_spec=args.placement_engine,
+        config=CoOptConfig(enable_teardrops=args.teardrops),
         routing_engine_spec=args.routing_engine, max_iterations=args.iterations, out_dir=args.out_dir,
         write_back=args.write_back, replace_unlocked_routes=not args.keep_existing_routes,
         emit_report_html=not args.no_report, run_validate=args.validate, run_native_drc=args.native_drc,
@@ -382,6 +383,8 @@ def _parser() -> argparse.ArgumentParser:
     coopt.add_argument("--agent-harness-dir", type=Path)
     coopt.add_argument("--out-dir", type=Path)
     coopt.add_argument("--write-back", action="store_true")
+    coopt.add_argument("--teardrops", action=argparse.BooleanOptionalAction, default=True,
+                       help="Generate native copper tapers on clear router exits (default on)")
     coopt.add_argument("--keep-existing-routes", action="store_true")
     coopt.add_argument("--no-report", action="store_true")
     coopt.add_argument("--validate", action="store_true")

@@ -47,6 +47,9 @@ class SpatialLockConstraint(BaseModel):
     lock_type: Literal["fixed", "board_edge", "forbid_zone"]
     edge: Literal["LEFT", "RIGHT", "TOP", "BOTTOM", "ANY"] | None = None
     zone_bbox: BBox2D | None = None
+    facing: Literal["OUTWARD", "ANY"] | None = None
+    mating_clearance_mm: float = Field(default=0.0, ge=0, allow_inf_nan=False)
+    allow_courtyard_overhang: bool = False
 
 
 class NeckDownPolicy(BaseModel):

@@ -44,7 +44,10 @@ fn pull(a: Pt, b: Pt, corner: Option<Pt>, legal: impl Fn(Pt, Pt) -> bool) -> Opt
             b,
         ];
         path.dedup_by(|u, v| distance(*u, *v) < 1e-9);
-        if path.windows(2).all(|e| legal(e[0], e[1])) {
+        if path
+            .windows(2)
+            .all(|e| distance(e[0], e[1]) >= 0.05 - 1e-9 && legal(e[0], e[1]))
+        {
             return Some(path);
         }
         if p == a || p == b {
@@ -62,7 +65,10 @@ fn pull(a: Pt, b: Pt, corner: Option<Pt>, legal: impl Fn(Pt, Pt) -> bool) -> Opt
         return None;
     }
     let mut lo = 0.;
-    let mut hi = u.min(v);
+    let mut hi = u.min(v) - 0.05;
+    if hi < 0.05 {
+        return None;
+    }
     let mut best = None;
     for _ in 0..16 {
         let d = (lo + hi) / 2.;
@@ -75,7 +81,8 @@ fn pull(a: Pt, b: Pt, corner: Option<Pt>, legal: impl Fn(Pt, Pt) -> bool) -> Opt
             hi = d;
         }
     }
-    best
+    // Leave sub-minimum chamfers for the tangent fallback pass.
+    best.filter(|p| distance(p[0], p[1]) <= u - 0.12 + 1e-9)
 }
 
 fn key(((x, y), l): Vertex) -> (i64, i64, i64) {

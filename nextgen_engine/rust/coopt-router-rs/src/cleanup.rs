@@ -4,7 +4,7 @@ use crate::{
     geometry::{segment_distance, track_points, Pt},
     length_budget,
     protocol::{arr, f, s, xy},
-    smooth::distance,
+    smooth::{acute, distance, straightened},
     tighten::{self, Edit},
     transaction::{ImmutableBase, MutationPolicy, ObjectId, ObjectKind},
     views::ElectricalConnectivityView as View,
@@ -214,6 +214,46 @@ fn simplify(
         let (Some(a), Some(b)) = (e.opposite(p), o.opposite(p)) else {
             continue;
         };
+        // Try removing the entire short step or flattening a V before
+        // chamfering. Preserve taps, pad centers and the neighboring angles.
+        let diagonal = |q: Pt| (q.0 - p.0).abs() > 1e-8 && (q.1 - p.1).abs() > 1e-8;
+        let notch = diagonal(a) && diagonal(b);
+        let short = e.len().min(o.len()) <= 0.45;
+        if short || notch {
+            if !e.compatible(o)
+                || centers.iter().any(|&q| {
+                    distance(q, a).min(distance(q, b)) > EPS
+                        && segment_distance(q, q, a, p).min(segment_distance(q, q, p, b)) <= EPS
+                })
+            {
+                continue;
+            }
+            for path in straightened(a, p, b) {
+                let parts: Vec<_> = path.windows(2).map(|v| e.span(v[0], v[1])).collect();
+                if parts.iter().map(|v| v.len()).sum::<f64>() >= e.len() + o.len() - 1e-8
+                    || !parts.iter().copied().all(&legal)
+                {
+                    continue;
+                }
+                let mut trial = edges.clone();
+                trial.remove(j);
+                trial.remove(i);
+                if trial.iter().chain(fixed).filter(|t| t.layer == l).any(|t| {
+                    t.opposite(a).is_some_and(|q| acute(q, a, path[1]))
+                        || t.opposite(b)
+                            .is_some_and(|q| acute(q, b, path[path.len() - 2]))
+                }) {
+                    continue;
+                }
+                trial.extend(parts);
+                merge(&mut trial);
+                if safe(&trial) {
+                    edges = trial;
+                    break;
+                }
+            }
+            continue;
+        }
         let d = 0.25_f64.min(0.35 * e.len().min(o.len()));
         if d < 0.05
             || !e.compatible(o)
@@ -380,6 +420,9 @@ pub(crate) fn optimize(run: &mut Session, targets: &BTreeSet<String>) {
         apply(&mut base, &edits, run.deadline);
     }
     crate::corners::round(&mut base, targets, run.deadline);
+    // A bevel can leave a short offset between two parallel diagonals.
+    // Recheck those offsets before measuring the lanes for compensation.
+    crate::hygiene::finish_pairs(&mut base, targets, run.deadline);
     crate::diff_pair::match_lengths(&mut base, targets, run.deadline);
     if base.view().version().0 != revision {
         crate::ripup::publish(run, &base);
@@ -415,6 +458,26 @@ mod tests {
             .filter(|o| o.kind == ObjectKind::Track)
             .map(|o| o.data.clone())
             .collect()
+    }
+
+    #[test]
+    fn remove_diagonal_notch_and_short_jog() {
+        let a = (0., 0.);
+        let b = (2., 0.);
+        assert_eq!(
+            clean(vec![track(a, (1., 1.)), track((1., 1.), b)], b).len(),
+            1
+        );
+        let b = (2., 1.2);
+        let result = clean(
+            vec![
+                track(a, (1., 0.)),
+                track((1., 0.), (1., 0.2)),
+                track((1., 0.2), b),
+            ],
+            b,
+        );
+        assert_eq!(result.len(), 2);
     }
 
     #[test]

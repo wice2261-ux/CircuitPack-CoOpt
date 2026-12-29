@@ -1024,6 +1024,16 @@
           frag.appendChild(topG);
         }
 
+        for (const td of snap.teardrops || []) {
+          const top = td.layer_id === 1;
+          if (!(top ? state.overlays.top : state.overlays.bot)) continue;
+          frag.appendChild(svgEl("polygon", {
+            points: td.points.map(([x,y]) => [x,-y].join(",")).join(" "),
+            fill: state.overlays.diff && diffNets.has(td.net) ? "#fbbf24" : top ? "#f43f5e" : "#38bdf8",
+            "pointer-events": "none"
+          }));
+        }
+
         /* Vias */
         if (state.overlays.vias) {
           const viaG = svgEl("g", { "pointer-events": "none" });
