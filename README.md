@@ -47,7 +47,7 @@ flowchart LR
 | **G2** | P0 核心 | 20% | 双向标准化硬件包与约束契约 | ✅ **已完成**：`case2_hwpack_roundtrip` 全链路通过（反编译 2 包 → 3 次刚/弹性安装 18 SCH/PCB 器件、38 库段、0 警告 → 协同优化 → 勾选导出 4 包 + HTML 选型页） |
 | **G3** | P0 核心 | 25% | 多因素摆放 + 摆布双向协同默认引擎 | ✅ **超额完成**：Python/Rust 双核 CoOpt-v2（M1–M6 + Route A A1–A4），纯 0-Token 在 BoardA/B/C 三板 L5/L7 全部达到 **100% 满连通 + 0 Tier-0 硬违例 + 原生重铺一致** |
 | **G4** | P0 核心 | 15% | 开放引擎插件接口（Engine SPI）与评测基准 | ✅ **已完成**：Python SPI + 跨语言 JSON CLI 协议、`case4_spi_plugin_benchmark` 全绿、L0–L7 阶梯验收与外部公平对照框架 |
-| **G5** | P0 核心 | 10% | 测试案例与多模型兼容实测 | 🔄 **4/4 案例全绿 + 1 家云端实测通过**：4 个官方验收案例 4/4 PASS；已完成 DeepSeek（`deepseek-flash`）真实非估算 Token 三板闭环（18,024 tokens）；支持一键切换 OpenAI 兼容多厂商补充横向记录 |
+| **G5** | P0 核心 | 10% | 测试案例与多模型兼容实测 | ✅ **已完成**：4/4 官方验收案例全绿；同一 Wave 3 版本完成 **3 家异构大模型**（DeepSeek `api`、Gemini `Antigravity Harness`、GPT `Codex CLI Harness`）三板完整三段闭环对照（归档见 [EXP_AB_REPORT.md](outputs/exp-ab-3models-and-scratch/EXP_AB_REPORT.md)） |
 | **G6** | P1 进阶 | 10% | 原生 `PCB_Drc` 闭环与外部布线引擎桥接 | ✅ **已完成**：支持 `cpco drc --headless` 与 `cpco coopt --native-drc` 自动汇总原生 `PCB_Drc` 违例驱动二轮修复（实测将 BoardB 原生 DRC 错误 `6 → 4`）；已将 FreeRouting CLI v2.6.0（DSN/SES）封装为标准 SPI 后端（`freerouting`） |
 
 ---
@@ -73,18 +73,26 @@ flowchart LR
 
 > **客观说明**：CoOpt-v2 在三板 L5 上均实现 **100% 满连通 + 0 硬/软违例**，总走线长度比 FreeRouting 短 **21%–31%**、比 BoardC 原板人工设计短 **24.6%**（少 40 个过孔）；FreeRouting 在过孔数和 20 核并行纯布线速度上占优（其 Tier-0 均为零真短路的间距/线宽规则差，因导出的 `.dsn` 仅带默认 `10mil/6mil` 规则且实测最小间距约 `0.102mm < 0.15mm`）。在 **L7 摆布协同**中（含 BoardA 原位重叠解叠），CoOpt-v2 三板均达 **100% 满连通 + 0 Tier-0**，JLCEDA Pro 原生布局+布线在同预算内均超时取消。
 
-### 2. 三臂 Agent 闭环实测（`off` 0-Token vs `rule` 确定性 vs 真实云端 `api` DeepSeek）
+### 2. 三大模型真 Agent 闭环横向对照（Wave 3 同版本：`off` vs DeepSeek `api` vs Gemini `harness` vs GPT `harness`）
 
-全部 9 组运行 **`Tier-0 = 0`、`ValErr = 0`**，BoardC 全部通过 **`lceda-pro` 原生重铺一致性验证（`verified(True)`）**：
+基于统一预算（BoardA/B `45s`、BoardC `90s`），支持通过 **OpenAI 兼容 API（`--agent-mode api`）** 与 **文件交换式宿主 Harness（`--agent-mode harness`，零需购买原生 API Key 即可接入 Antigravity Gemini / Codex GPT）** 双通道驱动三段式闭环（全部 `Tier-0 = 0`、`ValErr = 0`，BoardC 全过原生重铺一致性验证；“可修原生 DRC”不含三块未改原板自带的 1 条 `Netlist Error`）：
 
-| 基准板 | 模式 | 连通端点 | 过孔 | 走线长度 (mm) | 调用次数 | 真实 / 估算 Token | 终审裁决 |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
-| **BoardA** | `off` / `rule` | 51/51 (100%) | 11 / 11 | 153.6 / 151.9 | 0 / 2 | 0 / 1,519 (est) | — / approve |
-| **BoardA** | **`api` (deepseek-flash)** | **51/51 (100%)** | **9** | **150.4** | 2 | **3,392 (真实)** | approve |
-| **BoardB** | `off` / **`rule`** | **52/52 (100%)** | 13 → **11** | 187.8 → **145.3 (-22.6%)** | 0 / 4 | 0 / 1,892 (est) | — / approve |
-| **BoardB** | `api` (deepseek-flash) | 52/52 (100%) | 13 | 198.8 | 2 | **4,278 (真实)** | approve |
-| **BoardC** | **`off` / `rule`** | **244/244 (100%)** | 109 / 109 | **891.5 / 891.5** | 0 / 2 | 0 / 3,126 (est) | — / approve |
-| **BoardC** | `api` (deepseek-flash) | 240/244 (98.36%) | 120 | 888.7 | 2 | **10,354 (真实)** | revise_constraints |
+| 基准板 | 分支（接入通道） | 连通端点 | 可修原生 DRC | 过孔 | 走线长度 (mm) | 实际移动器件 | 上游变更 / Token |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :--- |
+| **BoardA** | `off`（0-Token 纯引擎） | 51/51 | **0** | 18 | 158.5 | 11/12 | 0 / `0` |
+| **BoardA** | **DeepSeek (`api`)** | 51/51 | 2 | 21 | **149.3** | 12/12 | 4 项 / `4,740` (真实) |
+| **BoardA** | **Gemini (`harness`)** | 51/51 | 3 | **11 (-39%)** | 158.8 | 12/12 | 3 项 / `1,436` (est) |
+| **BoardA** | **GPT (`harness`)** | 51/51 | 2 | 20 | 233.5 | 12/12 | 5 项 / `1,396` (est) |
+| **BoardB** | `off`（0-Token 纯引擎） | 52/52 | **0** | 13 | 204.8 | 1/11 | 0 / `0` |
+| **BoardB** | **DeepSeek (`api`)** | 52/52 | **0** | **8 (-38%)** | **135.2 (-34%)** | 9/11 | 7 项 / `5,783` (真实) |
+| **BoardB** | **Gemini (`harness`)** | 52/52 | **0** | 13 | **168.6 (-18%)** | 10/11 | 7 项 / `1,321` (est) |
+| **BoardB** | **GPT (`harness`)** | 52/52 | **0** | **11 (-15%)** | **184.2 (-10%)** | 9/11 | 6 项 / `1,302` (est) |
+| **BoardC** | `off`（0-Token 纯引擎） | 244/244 | **0** | 115 | 970.1 | 0/61 | 0 / `0` |
+| **BoardC** | **DeepSeek (`api`)** | 242/244 | 7 | 112 | 877.9 | 0/61 | 0 项 / `1,292` (真实) |
+| **BoardC** | **Gemini (`harness`)** | **244/244** | **0** | 118 | **951.5** | **3/61** | 5 项 / `2,737` (est) |
+| **BoardC** | **GPT (`harness`)** | **244/244** | 3 | 121 | **896.6** | **5/61** | 27 项 / `2,919` (est) |
+
+> **客观观察**：在 `BoardB` 上三家模型均主动将过约束的 11 器件刚性 MCU 包放宽为 `elastic`，使线长比纯引擎缩短 **10%–34%** 且全部保持 **0 可修原生 DRC**；在 `BoardC` 上 Gemini Harness 在移动 3 器件的前提下达成 **`244/244` + `0` 可修原生 DRC + 19/19 去耦全过**。完整对照与全部 Harness `.patch.json` 证据见 [EXP_AB_REPORT.md](outputs/exp-ab-3models-and-scratch/EXP_AB_REPORT.md)。
 
 ### 3. 制造级 DFM 与布线工艺治理（真实立创原生 `PCB_Drc` 清零实测）
 
@@ -144,9 +152,13 @@ cpco compile-constraints benchmarks/boards/BoardC_IMU_4L/BoardC_IMU_4L.eprj3 \
 cpco coopt benchmarks/boards/BoardC_IMU_4L/BoardC_IMU_4L.eprj3 \
   --agent-mode off --repour auto --time-budget 180 --out-dir ./outputs/demo_boardc --validate
 
-# 开启三段式 Agent 闭环与 G6 原生 PCB_Drc 违例汇总二轮修复
+# 开启三段式 Agent 闭环与 G6 原生 PCB_Drc 违例汇总二轮修复（支持 rule / api / harness）
 cpco coopt benchmarks/boards/BoardB_MCU_Base/BoardB_MCU_Base.eprj3 \
-  --agent-mode rule --native-drc --out-dir ./outputs/demo_boardb_drc --validate
+  --agent-mode rule --native-drc --teardrops --out-dir ./outputs/demo_boardb_drc --validate
+
+# 通过宿主 Harness 协议接入 Antigravity (Gemini) / Codex (GPT)，无需原生 API Key
+cpco coopt benchmarks/boards/BoardC_IMU_4L/BoardC_IMU_4L.eprj3 \
+  --agent-mode harness --agent-harness-dir ./work_temp/harness_c --time-budget 90 --validate
 
 # === 4. 开放 Engine SPI 热插拔（含 G6 FreeRouting DSN/SES 扩展后端） ===
 # 挂载内置 Python / JSON CLI 示例插件
