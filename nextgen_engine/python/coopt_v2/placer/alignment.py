@@ -18,6 +18,7 @@ def _families(board, contract, poses, unlocks=None):
     refs = component_refs(board)
     fixed = fixed_components(board, contract)
     blocked = fixed.copy()
+    blocked.update(refs.get(h.comp_ref) for h in contract.anchor_hints)
     arrays = {}
     for group in contract.module_groups:
         ids = {refs.get(ref, ref) for ref in group.members}

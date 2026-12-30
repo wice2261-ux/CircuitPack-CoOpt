@@ -18,16 +18,18 @@ from time import perf_counter
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field
+from shapely import STRtree
 
 from coopt_v2._geometry import courtyard_world, pad_center_world
 from coopt_v2.adapters.resolve import resolve_contract_v2
 from coopt_v2.advisor.client import OpenAICompatibleClient, compact, estimate_tokens, estimate_usage, parse_object
 from coopt_v2.advisor.engine import TwoTierAdvisor, blocking_nets_for_witness
 from coopt_v2.advisor.models import AdvisorConfig, AdvisorDecisionLog
-from coopt_v2.eval.auditor import AuditReportV2
+from coopt_v2.eval.auditor import AuditReportV2, _OVERLAP_AREA_MM2
 from coopt_v2.planner.placement import component_refs
 from coopt_v2.planner.urban import derive_urban_zone_hints
 from coopt_v2.protocol import (
+    AnchorHintV2,
     BBox2D,
     BoardIRv2,
     ComponentPoseV2,
@@ -44,6 +46,8 @@ from coopt_v2.protocol import (
 from coopt_v2.waivers import eligible_passives
 from cpco.pack.clustering import _edge_lock, classify_component
 
+from .constraints_compiler import anchor_refs, clamp_anchor
+
 AgentMode = Literal["off", "rule", "api", "harness"]
 
 _UPSTREAM_SYSTEM = (
@@ -51,6 +55,8 @@ _UPSTREAM_SYSTEM = (
     "before a deterministic CP-SAT + Rust 45-deg router runs. Return ONE strict JSON object with ONLY "
     "the keys you want to set or refine:\n"
     '{"layer_policy":{"policy":"top_only|prefer_top|both"},'
+    '"anchor_hints":[{"comp_ref":"REF","x_mm":20.0,"y_mm":18.0,"radius_mm":4.0,'
+    '"angle_deg":0,"lock_rotation":false,"priority":"core|peripheral"}],'
     '"spatial_locks":[{"comp_ref":"REF","lock_type":"board_edge|fixed","edge":"LEFT|RIGHT|TOP|BOTTOM|ANY",'
     '"facing":"OUTWARD|ANY","mating_clearance_mm":0,"allow_courtyard_overhang":false}],'
     '"module_groups":[{"pack_id":"ID","mode":"rigid|elastic"}],'
@@ -64,7 +70,9 @@ _UPSTREAM_SYSTEM = (
     "classes (>0.25mm) must enter fine-pitch IC pads (<=0.65mm pitch). Keep tight sensor/crystal clusters rigid "
     "and oversized/crowded non-template packs elastic. Use board_edge and OUTWARD for edge connectors, "
     "including headers, jacks and switches. Reserve front plug access in mm (zero means infer from shell). "
-    "Permit courtyard overhang for an existing shell extending past the board, never for copper."
+    "Permit courtyard overhang for an existing shell extending past the board, never for copper. "
+    "Anchor cores only or supply a rough layout for all components. Use absolute component origins in mm, "
+    "optional rotation 0/90/180/270 and nonnegative radius. Edge mating overrides rotation locks."
 )
 
 _DOWNSTREAM_SYSTEM = (
@@ -161,11 +169,12 @@ def _component_min_pitch_mm(comp) -> float | None:
     return best if best < float("inf") else None
 
 
-def _edge_overhang_mm(board: BoardIRv2, comp) -> float:
+def _edge_overhang_mm(board: BoardIRv2, comp, *, shape=None) -> float:
     if board.board_outline_bbox is None:
         return 0.0
-    poly = courtyard_world(comp, ComponentPoseV2.from_component(comp))
-    minx, miny, maxx, maxy = poly.bounds
+    if shape is None:
+        shape = courtyard_world(comp, ComponentPoseV2.from_component(comp))
+    minx, miny, maxx, maxy = shape.bounds
     ox0, oy0, ox1, oy1 = board.board_outline_bbox.bounds
     return round(max(ox0 - minx, oy0 - miny, maxx - ox1, maxy - oy1, 0.0), 3)
 
@@ -175,7 +184,7 @@ def build_upstream_digest(
     base_contract: Contractv2,
     schematic_summary: dict[str, Any] | None = None,
     *,
-    max_tokens: int = 2300,
+    max_tokens: int = 4600,
 ) -> dict[str, Any]:
     """Build a compact schematic + PCB engineering digest for Stage 1 semantic planning."""
     outline = board.board_outline_bbox
@@ -209,21 +218,35 @@ def build_upstream_digest(
         board.components,
         key=lambda c: (-len(c.pads), comp_min_pitch[c.id] or 99.0, c.designator),
     )
+    courtyards = []
     for comp in ordered_comps:
+        shape = courtyard_world(comp, ComponentPoseV2.from_component(comp))
+        courtyards.append(shape)
+        x0, y0, x1, y1 = shape.bounds
         row = {
             "ref": comp.designator,
+            "size_mm": [round(x1 - x0, 2), round(y1 - y0, 2)],
+            "x_mm": round(comp.x_mm, 2), "y_mm": round(comp.y_mm, 2), "angle": round(comp.angle_deg, 2),
             "title": (comp.device_title or comp.value or comp.package)[:28],
             "pads": len(comp.pads),
             "layer": comp.layer,
         }
         if comp_min_pitch[comp.id] is not None:
-            row["pitch"] = comp_min_pitch[comp.id]
+            row["pitch"] = round(comp_min_pitch[comp.id], 3)
         if any(p.is_through_hole or p.hole_mm for p in comp.pads):
             row["th"] = True
-        oh = _edge_overhang_mm(board, comp)
+        oh = _edge_overhang_mm(board, comp, shape=shape)
         if oh > 0.01:
             row["edge_overhang_mm"] = oh
         comp_rows.append(row)
+
+    overlaps = 0
+    if courtyards:
+        a, b = STRtree(courtyards).query(courtyards, predicate="intersects")
+        overlaps = sum(
+            1 for i, j in zip(a, b) if i < j and ordered_comps[i].layer == ordered_comps[j].layer
+            and courtyards[i].intersection(courtyards[j]).area >= _OVERLAP_AREA_MM2
+        )
 
     net_classes_digest = [
         {
@@ -239,6 +262,8 @@ def build_upstream_digest(
     payload: dict[str, Any] = {
         "project": board.project_name,
         "size_mm": size_mm,
+        "bounds_mm": list(outline.bounds) if outline else None,
+        "overlaps": overlaps,
         "copper_layers": board.active_copper_layers,
         "pours": pours,
         "keepouts": keepouts,
@@ -267,11 +292,15 @@ def build_upstream_digest(
             for n, cnt in net_pin_counts.most_common(14)
         ],
     }
+    # Preserve a complete footprint inventory before spending tokens on titles.
+    budget = max_tokens - estimate_tokens(_UPSTREAM_SYSTEM) - estimate_tokens(payload)
+    if estimate_tokens(comp_rows) >= budget:
+        comp_rows = [{k: v for k, v in row.items() if k not in ("title", "pitch")} for row in comp_rows]
     for row in comp_rows:
-        payload["components"].append(row)
-        if estimate_tokens(payload) + estimate_tokens(_UPSTREAM_SYSTEM) >= max_tokens:
-            payload["components"].pop()
+        budget -= estimate_tokens(compact(row) + ",")
+        if budget <= 0:
             break
+        payload["components"].append(row)
     return payload
 
 
@@ -283,6 +312,10 @@ def _rule_upstream_patch(board: BoardIRv2, base_contract: Contractv2, digest: di
             neck_down.append({"net_class_name": nc["name"], "min_width_mm": 0.20, "max_length_mm": 1.0})
 
     spatial_locks = []
+    # Avoid reinstating incidental edge locks after automatic grid relaxation.
+    unplaced = not board.tracks and digest["overlaps"] > 0 and not any(
+        g.mode == "rigid" and len(g.members) > 1 for g in base_contract.module_groups
+    )
     locked = {l.comp_ref: l for l in base_contract.spatial_locks if l.lock_type in ("fixed", "board_edge")}
     for c in board.components:
         if c.locked or classify_component(c) not in {"CONNECTOR", "USB_CONNECTOR", "SWITCH"}:
@@ -291,7 +324,7 @@ def _rule_upstream_patch(board: BoardIRv2, base_contract: Contractv2, digest: di
         if prior:
             if prior.lock_type == "board_edge" and prior.facing is None:
                 spatial_locks.append({"comp_ref": prior.comp_ref, "lock_type": "board_edge", "facing": "OUTWARD"})
-        elif board.board_outline_bbox and (edge := _edge_lock(c, board.board_outline_bbox)):
+        elif board.board_outline_bbox and (edge := _edge_lock(c, board.board_outline_bbox, unplaced=unplaced)):
             spatial_locks.append(edge.model_dump())
 
     # Relax oversized or edge-connector-spanning groups to elastic; preserve compact templates rigid.
@@ -305,7 +338,7 @@ def _rule_upstream_patch(board: BoardIRv2, base_contract: Contractv2, digest: di
             mod_groups.append({"pack_id": g.pack_id, "mode": "elastic"})
 
     for l in base_contract.spatial_locks:
-        if l.lock_type == "board_edge" and not l.allow_courtyard_overhang and l.comp_ref in comp_by_ref:
+        if not unplaced and l.lock_type == "board_edge" and not l.allow_courtyard_overhang and l.comp_ref in comp_by_ref:
             if 0.01 < _edge_overhang_mm(board, comp_by_ref[l.comp_ref]) <= 3.5:
                 spatial_locks.append({
                     "comp_ref": l.comp_ref, "lock_type": "board_edge",
@@ -341,6 +374,22 @@ def apply_upstream_semantic_patch(
     known_pairs = {p.name for p in base_contract.diff_pairs}
 
     contract = base_contract.model_copy(deep=True)
+
+    if isinstance(patch.get("anchor_hints"), list):
+        aliases = anchor_refs(board)
+        by_id = {aliases.get(h.comp_ref, h.comp_ref): h for h in contract.anchor_hints}
+        for item in patch["anchor_hints"]:
+            try:
+                anchor = AnchorHintV2.model_validate(item, strict=True)
+                cid = aliases[anchor.comp_ref]
+            except (ValueError, KeyError):
+                warnings.append(f"Ignored invalid anchor_hint: {item}")
+                continue
+            anchor = clamp_anchor(anchor, board.board_outline_bbox)
+            if by_id.get(cid) != anchor:
+                by_id[cid] = anchor
+                changes.append(f"anchor_hint:{anchor.comp_ref}")
+        contract.anchor_hints = list(by_id.values())
 
     # 1. Layer policy
     lp = patch.get("layer_policy")
@@ -482,6 +531,9 @@ def apply_upstream_semantic_patch(
 
     resolved, _ = resolve_contract_v2(board, contract)
     return resolved, changes, warnings
+
+
+apply_upstream_patch = apply_upstream_semantic_patch
 
 
 def _invoke_json_stage(

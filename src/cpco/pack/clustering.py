@@ -4,7 +4,9 @@ import math
 import re
 from collections import defaultdict
 from collections.abc import Iterable
+from itertools import combinations
 
+from cpco.engines.geometry import bbox_intersects, component_world_bbox
 from cpco.eprj3.geometry import bbox_from_points
 from cpco.ir import (
     BBox2D, BoardIR, ComponentInstance, ConstraintContract, DecouplingConstraint,
@@ -419,7 +421,7 @@ def mating_axis(part: ComponentInstance) -> tuple[int, int] | None:
     return (direction, 0) if index == 0 else (0, direction)
 
 
-def _edge_lock(part: ComponentInstance, bounds: BBox2D) -> SpatialLockConstraint | None:
+def _edge_lock(part: ComponentInstance, bounds: BBox2D, *, unplaced: bool = False) -> SpatialLockConstraint | None:
     x, y = part.x_mm, part.y_mm
     nearest_x = min(max(x, bounds.min_x_mm), bounds.max_x_mm)
     nearest_y = min(max(y, bounds.min_y_mm), bounds.max_y_mm)
@@ -435,21 +437,26 @@ def _edge_lock(part: ComponentInstance, bounds: BBox2D) -> SpatialLockConstraint
     gaps = {"LEFT": min(xs) - bounds.min_x_mm, "RIGHT": bounds.max_x_mm - max(xs),
             "BOTTOM": min(ys) - bounds.min_y_mm, "TOP": bounds.max_y_mm - max(ys)}
     axis = mating_axis(part)
+    # A grid import gives no evidence of a symmetric part's intended edge,
+    # nor of deliberate overhang. Only infer a directional mating face.
+    if unplaced and not axis:
+        return None
     if axis:
         edge = min(gaps, key=gaps.get)
         distance = gaps[edge]
-    if distance <= 6.0:
+    if unplaced or distance <= 6.0:
         depth = 0.
         if axis:
             depth = body.max_x_mm - body.min_x_mm if axis[0] else body.max_y_mm - body.min_y_mm
         return SpatialLockConstraint(comp_ref=part.designator, lock_type="board_edge", edge=edge,
                                      facing="OUTWARD", mating_clearance_mm=depth,
-                                     allow_courtyard_overhang=-3.5 <= gaps[edge] < -1e-4)
+                                     allow_courtyard_overhang=not unplaced and -3.5 <= gaps[edge] < -1e-4)
     return None
 
 
 def _constraints(
     links: _Connectivity, pack_id: str, members: set[str], core: list[str], anchor: str,
+    *, unplaced: bool = False,
 ) -> ConstraintContract:
     refs = sorted(members)
     parts = links.parts
@@ -470,7 +477,7 @@ def _constraints(
             if target:
                 contract.decoupling.append(make_decoupling(parts[ref], parts[target], net))
         if links.board.board_outline_bbox and links.roles[ref] in _CONNECTORS | {"SWITCH"}:
-            if lock := _edge_lock(parts[ref], links.board.board_outline_bbox):
+            if lock := _edge_lock(parts[ref], links.board.board_outline_bbox, unplaced=unplaced):
                 contract.spatial_locks.append(lock)
     flow_rank = {role: 0 for role in _CONNECTORS} | {role: 1 for role in _PASSIVES | {"ESD"}}
     for pair in sorted(links.board.diff_pairs, key=lambda pair: pair.name):
@@ -497,6 +504,7 @@ def _constraints(
 
 def _module(
     links: _Connectivity, anchor: str, members: set[str], *, existing: ModuleCandidate | None = None,
+    unplaced: bool = False,
 ) -> ModuleCandidate:
     refs = sorted(members)
     parts = links.parts
@@ -509,6 +517,7 @@ def _module(
         description = f"{title}，包含 {len(members)} 个器件。"
         existing = ModuleCandidate(
             pack_id=pack_id, display_name=title, description=description, category=category, members=refs,
+            default_mode="elastic" if unplaced and len(refs) > 1 else "rigid",
         )
     outputs = set().union(*(_power_outputs(links.nets[ref]) for ref in refs
                             if links.roles[ref] == "POWER_REGULATOR"))
@@ -519,7 +528,7 @@ def _module(
             ports.append(_port(links, net, links.users[net] & members, outputs))
         else:
             internal.append(net)
-    contract = _constraints(links, existing.pack_id, members, core, anchor)
+    contract = _constraints(links, existing.pack_id, members, core, anchor, unplaced=unplaced)
     contract.module_groups[0].mode = existing.default_mode
     return existing.model_copy(update={
         "members": refs, "core_members": core, "ports": ports, "internal_nets": internal,
@@ -529,7 +538,40 @@ def _module(
     })
 
 
-def discover_modules(board: BoardIR) -> list[ModuleCandidate]:
+def _placement_is_unplaced(links: _Connectivity, groups: Iterable[set[str]]) -> bool:
+    """Detect board-wide collisions or several widely scattered unrouted groups."""
+    boxes = {ref: component_world_bbox(c, c) for ref, c in links.parts.items()}
+    # An isolated intra-module collision is repaired by relaxing just that
+    # group in derive_default_contract. Preserve neighbouring compact packs.
+    groups = list(groups)
+    owner = {ref: index for index, members in enumerate(groups) for ref in members}
+    common = set(boxes)
+    for a, b in combinations(boxes, 2):
+        if links.parts[a].layer == links.parts[b].layer and bbox_intersects(boxes[a], boxes[b], -1e-6):
+            common.intersection_update((a, b))
+            if not common or (not links.board.tracks and owner[a] != owner[b]):
+                return True
+    if links.board.tracks:
+        return False
+
+    # A single sparse module can be intentional (e.g. a remote interface).
+    # Require repeated envelopes with less than 10% courtyard occupancy.
+    sparse = 0
+    for refs in groups:
+        if len(refs) < 2:
+            continue
+        parts = [boxes[ref] for ref in refs]
+        width = max(p.max_x_mm for p in parts) - min(p.min_x_mm for p in parts)
+        height = max(p.max_y_mm for p in parts) - min(p.min_y_mm for p in parts)
+        occupied = sum((p.max_x_mm - p.min_x_mm) * (p.max_y_mm - p.min_y_mm) for p in parts)
+        if 0 < occupied < .1 * width * height:
+            sparse += 1
+            if sparse >= 2:
+                return True
+    return False
+
+
+def discover_modules(board: BoardIR, *, for_placement: bool = False) -> list[ModuleCandidate]:
     """Partition all components into deterministic, nonoverlapping hardware packs."""
     links = _Connectivity(board)
     owners = _seed_groups(links)
@@ -537,7 +579,9 @@ def discover_modules(board: BoardIR) -> list[ModuleCandidate]:
     groups = defaultdict(set)
     for ref, anchor in owners.items():
         groups[anchor].add(ref)
-    return sorted((_module(links, anchor, members) for anchor, members in groups.items()), key=lambda m: m.pack_id)
+    unplaced = for_placement and _placement_is_unplaced(links, groups.values())
+    return sorted((_module(links, anchor, members, unplaced=unplaced)
+                   for anchor, members in groups.items()), key=lambda m: m.pack_id)
 
 
 def rebuild_module(board: BoardIR, candidate: ModuleCandidate, members: Iterable[str]) -> ModuleCandidate:

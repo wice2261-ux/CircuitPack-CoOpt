@@ -2,16 +2,19 @@
 
 import json
 import re
+from collections import Counter
 from collections.abc import Iterable
 from functools import cached_property
 from typing import Any, Literal
 from unicodedata import normalize
 
+from cpco.engines.geometry import component_world_bbox
 from cpco.ir import BoardIR, ConstraintContract, DecouplingConstraint
 
 from .client import LLMConfig, OpenAICompatibleClient
 
 _LIST_KEYS = {
+    "anchor_hints": ("comp_ref",),
     "module_groups": ("pack_id",),
     "diff_pairs": ("name",),
     "decoupling": ("cap_ref",),
@@ -32,6 +35,24 @@ _LIMIT = r"(?:不超过|不大于|小于等于|最多|<=|≤|max(?:imum)?(?:\s+(
 _WIDTH = r"(?:线宽|\bwidth\b)"
 
 
+def anchor_refs(board) -> dict[str, str]:
+    """Resolve component IDs and unambiguous designators, preferring IDs."""
+    counts = Counter(c.designator for c in board.components)
+    return {c.designator: c.id for c in board.components if counts[c.designator] == 1} | {
+        c.id: c.id for c in board.components
+    }
+
+
+def clamp_anchor(hint, outline):
+    """Clamp the origin only. The placer accounts for rotation and asymmetric envelopes."""
+    if outline is None:
+        return hint
+    return hint.model_copy(update={
+        "x_mm": min(max(hint.x_mm, outline.min_x_mm), outline.max_x_mm),
+        "y_mm": min(max(hint.y_mm, outline.min_y_mm), outline.max_y_mm),
+    })
+
+
 def _board_nets(board: BoardIR) -> set[str]:
     return {net.name for net in board.nets if net.name} | {
         pad.net for component in board.components for pad in component.pads if pad.net
@@ -47,7 +68,7 @@ def _refs_for_entry(field: str, item: dict) -> tuple[Iterable[str], Iterable[str
         return item["flow_chain"], [item["positive_net"], item["negative_net"]]
     if field == "decoupling":
         return [item["cap_ref"], item["target_ic"]], [item["power_net"]] if item["power_net"] else []
-    if field == "spatial_locks":
+    if field in {"spatial_locks", "anchor_hints"}:
         return [item["comp_ref"]], []
     return [], item["nets"]
 
@@ -104,15 +125,17 @@ def apply_constraint_patch(
         warnings.append(_PIN_WARNING)
     checked["preserve_schematic_pins"] = True
     designators = {component.designator for component in board.components}
+    anchors = anchor_refs(board)
     nets = _board_nets(board)
     for field, keys in _LIST_KEYS.items():
         valid = []
+        known = set(anchors) if field == "anchor_hints" else designators
         for item in checked[field]:
-            problems = _unknown_refs(*_refs_for_entry(field, item), designators, nets)
+            problems = _unknown_refs(*_refs_for_entry(field, item), known, nets)
             if problems:
                 warnings.extend(problems)
                 prior = prior_items[field].get(_entry_key(item, keys))
-                if prior and not _unknown_refs(*_refs_for_entry(field, prior), designators, nets):
+                if prior and not _unknown_refs(*_refs_for_entry(field, prior), known, nets):
                     valid.append(prior)
             else:
                 valid.append(item)
@@ -120,17 +143,28 @@ def apply_constraint_patch(
     locks = checked["layer_policy"]["locked_layers"]
     warnings.extend(_unknown_refs(locks, [], designators, nets))
     checked["layer_policy"]["locked_layers"] = {ref: layer for ref, layer in locks.items() if ref in designators}
-    return ConstraintContract.model_validate(checked), {"mode": "harness", "warnings": list(dict.fromkeys(warnings))}
+    contract = ConstraintContract.model_validate(checked)
+    contract.anchor_hints = list({
+        anchors[h.comp_ref]: clamp_anchor(h, board.board_outline_bbox) for h in contract.anchor_hints
+    }.values())
+    return contract, {"mode": "harness", "warnings": list(dict.fromkeys(warnings))}
 
 
 def build_harness_prompt(board: BoardIR, text: str, base_contract: ConstraintContract | None = None) -> str:
     """Provide the board digest and contract schema for use by Harness agents."""
+    def size_mm(comp):
+        box = component_world_bbox(comp, comp)
+        return [round(box.max_x_mm - box.min_x_mm, 2), round(box.max_y_mm - box.min_y_mm, 2)]
+
     digest = {
         "project_name": board.project_name,
+        "bounds_mm": board.board_outline_bbox.model_dump() if board.board_outline_bbox else None,
         "components": {
             comp.designator: {
                 "device": comp.device_title or comp.value or comp.package,
                 "layer": comp.layer,
+                "size_mm": size_mm(comp),
+                "x_mm": round(comp.x_mm, 2), "y_mm": round(comp.y_mm, 2), "angle": round(comp.angle_deg, 2),
                 "pads": {pad.pad_number: pad.net for pad in comp.pads if pad.net},
             } for comp in board.components
         },

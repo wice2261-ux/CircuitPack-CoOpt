@@ -5,7 +5,7 @@ Member offsets are compiled in microns and reconstructed at full precision.
 from collections import defaultdict
 from dataclasses import dataclass
 from time import monotonic
-from math import ceil, floor, isqrt
+from math import ceil, floor, hypot, isqrt
 
 from ortools.sat.python import cp_model as cp
 from shapely.geometry import box
@@ -23,6 +23,7 @@ from ..planner.placement import (
 )
 from ..protocol import EngineCapabilities, PlacementEngineV2, PlacementPlanV2
 from .objective import _pad_offsets, objective_terms
+from .hierarchical import hierarchical_seed
 from .packing import obstacles, pack_seed
 
 S = 1000
@@ -126,6 +127,32 @@ def _edge_shift(model, tolerance, pitch):
     model.add_hint(u, 0)
     model.add_hint(v, 0)
     return pitch*u, pitch*v
+
+
+def _anchor_terms(model, xy, hint, site, limit):
+    """Keep a feasible disk hard. Price extra squared radius if it needs relaxing."""
+    center = (hint.x_mm, hint.y_mm)
+    radius = min(3*limit, ceil(hint.radius_mm*S))
+    squares = []
+    weight = 100 if hint.priority == "core" else 40
+    for var, value in zip(xy, center):
+        delta = var-round(value*S)
+        distance = model.new_int_var(0, 2*limit, "anchor_distance")
+        model.add_abs_equality(distance, delta)
+        yield weight * distance
+        square = model.new_int_var(0, (2*limit)**2, "anchor_sq")
+        model.add_multiplication_equality(square, [delta, delta])
+        squares.append(square)
+    # Use the same integer lattice as the geometry constraints, including
+    # rounding of off-grid hints. A legal seed bounds any necessary overflow.
+    bound = (sum((round(x*S)-round(y*S))**2 for x, y in zip(site, center))
+             if site else 8*limit**2)
+    if bound <= radius**2:
+        model.add(sum(squares) <= radius**2)
+    else:
+        excess = model.new_int_var(0, bound-radius**2, "anchor_excess_sq")
+        model.add(sum(squares) <= radius**2 + excess)
+        yield weight * excess
 
 
 def _intervals(model, bounds, limit):
@@ -305,6 +332,21 @@ class CPSATPlacementEngineV2(PlacementEngineV2):
         unlocks = {refs[r] for r in request.rigid_edge_unlocks if r in refs}
         blocks = list(_blocks(request, refs, original, previous, unlocks, movable_edges=movable_edges))
         authorized = unlocks.copy()
+        hints = {refs[h.comp_ref]: h for h in contract.anchor_hints if h.comp_ref in refs}
+        movable_count = sum(not b.fixed for b in blocks)
+        large = movable_count >= 20 and scope is None and not request.local_window
+        construct = False
+        if scope is None and not request.local_window and not unlocks:
+            construct = bool(hints) or (large and not request.iteration and
+                (fresh or not scorer.legal(PlacementPlanV2(poses=list(previous.values())))))
+        # A non-cardinal source (e.g. diagonal header) cannot reach an absolute
+        # cardinal lock by quarter turns. Rebase independent rotatable parts.
+        for block in blocks:
+            i = block.anchor
+            if (i in hints and hints[i].angle_deg is not None and i not in scorer.mating
+                    and not block.fixed and block.rotate and len(block.offsets) == 1
+                    and original[i].angle_deg % 90):
+                original[i].angle_deg = hints[i].angle_deg
         if scope is not None:
             blocks = [b for b in blocks if not b.fixed and b.offsets.keys() <= scope.members]
             if not 2 <= len(blocks) <= 4 or set().union(*(b.offsets for b in blocks)) != scope.members:
@@ -400,7 +442,14 @@ class CPSATPlacementEngineV2(PlacementEngineV2):
                 rect = unary_union(shapes).envelope
                 if rect.intersects(window):
                     avoid.append((rect.bounds, pose.layer, None, 0))
-        seed = pack_seed(request, blocks, components, layers, outline, avoid, local, refs) if fresh else {}
+        seed, seed_turns = {}, {}
+        if construct:
+            seed, seed_turns = hierarchical_seed(
+                scorer, blocks, components, original, layers, outline, avoid,
+                {i: _rotated_bounds(rect) for i, rect in local.items()}, edge_bounds, shell, hints)
+        if fresh and not seed and not hints:
+            seed = pack_seed(request, blocks, components, layers, outline, avoid, local, refs)
+        polish = large and bool(seed_turns)
         pitch = 50 if request.local_window and not fresh else 100
         model = cp.CpModel()
         limit = ceil((max(map(abs, outline.bounds)) + 100)*S)
@@ -411,13 +460,15 @@ class CPSATPlacementEngineV2(PlacementEngineV2):
         for block in blocks:
             anchor = block.anchor
             a = base[anchor]
-            turn = round((a.angle_deg-original[anchor].angle_deg)/90) % 4
+            turn = seed_turns.get(anchor, round((a.angle_deg-original[anchor].angle_deg)/90) % 4)
             bits = tuple(model.new_bool_var(f"{anchor}:{90*k}") for k in range(4))
             decisions[anchor].extend(bits)
             if scope is not None:
                 costs.append(2 * pitch * (1 - bits[turn]))
             model.add_exactly_one(bits)
-            if block.fixed or not block.rotate:
+            if polish and anchor not in hints:
+                model.add(bits[turn] == 1)
+            elif block.fixed or not block.rotate:
                 model.add(bits[turn if block.fixed else 0] == 1)
             for k, bit in enumerate(bits):
                 model.add_hint(bit, int(k == turn))
@@ -430,9 +481,13 @@ class CPSATPlacementEngineV2(PlacementEngineV2):
                     step = 1 if axis in normal_axes else pitch
                     grid = model.new_int_var(-limit//step, limit//step, "grid")
                     decisions[anchor].append(grid)
-                    origin = 0 if fresh else round(value*S) % step
+                    origin = round(hint*S) % step if seed_turns else 0 if fresh else round(value*S) % step
                     model.add_hint(grid, round((hint*S-origin)/step))
                     coords.append(grid*step+origin)
+                    if polish and anchor not in hints:
+                        # Pin the macro skeleton and polish passive neighbourhoods.
+                        span = 0 if len(components[anchor].pads) > 3 else 500
+                        model.add_linear_constraint(coords[-1], round(hint*S)-span, round(hint*S)+span)
             anchors[anchor] = coords
             for i, (dx,dy) in block.offsets.items():
                 rotations[i] = bits
@@ -451,10 +506,20 @@ class CPSATPlacementEngineV2(PlacementEngineV2):
                     else:
                         offset = _select(bits, [round(v[axis]*S) for v in _turns(dx,dy)])
                         model.add(var == coords[axis]+offset+shifts[i][axis])
-                    if not fresh and (not block.fixed or i in unlocks):
+                    if not fresh and not construct and (not block.fixed or i in unlocks):
                         displacement = model.new_int_var(0, 2*limit, "motion")
                         model.add_abs_equality(displacement, var-round((base[i].x_mm,base[i].y_mm)[axis]*S))
                         costs.append(displacement)
+                if i in hints and not block.fixed:
+                    h = hints[i]
+                    weight = 100 if h.priority == "core" else 40
+                    if h.angle_deg is not None and i not in shell and block.rotate:
+                        preferred = round((h.angle_deg-original[i].angle_deg)/90) % 4
+                        if h.lock_rotation:
+                            model.add(bits[preferred] == 1)
+                        else:
+                            costs.append(weight * S * (1-bits[preferred]))
+                    costs.extend(_anchor_terms(model, xy[i], h, seed.get(i), limit))
                 if policy and policy.max_drift_mm is not None:
                     # Source-relative disk, including any previous moves and group translation.
                     radius = ceil(policy.max_drift_mm * S) + 1
@@ -537,6 +602,10 @@ class CPSATPlacementEngineV2(PlacementEngineV2):
             if params.max_time_in_seconds <= 0:
                 raise NoLegalPlacement("Local placement deadline")
         params.max_deterministic_time = .25
+        if large and params.max_time_in_seconds >= 10:
+            params.max_deterministic_time = min(params.max_time_in_seconds/5, movable_count/15)
+        if polish:
+            params.max_time_in_seconds = min(4., max(.01, params.max_time_in_seconds-(monotonic()-started)))
         params.cp_model_probing_level = 0
         params.linearization_level = 0
         status = solver.solve(model)
@@ -553,7 +622,7 @@ class CPSATPlacementEngineV2(PlacementEngineV2):
                     k = next(k for k, bit in enumerate(rotations[anchor]) if solver.value(bit))
                     x,y = ((solver.value(v)/S for v in anchors[anchor]) if not block.fixed else (a.x_mm,a.y_mm))
                 else:
-                    k = 0
+                    k = seed_turns.get(anchor, 0)
                     x,y = seed.get(anchor, (a.x_mm,a.y_mm))
                 for i, offset in block.offsets.items():
                     if block.fixed and i not in unlocks:
@@ -569,7 +638,7 @@ class CPSATPlacementEngineV2(PlacementEngineV2):
         refined = None
         # Reserve a short second search for the electrically critical neighbourhood.
         # Fix unrelated blocks and bound base-cost degradation.
-        if solved and not request.local_window and not request.target_nets:
+        if solved and not request.local_window and not request.target_nets and not polish:
             critical = {e.comp_id for p in contract.decoupling for e in (p.cap_endpoint, p.target_endpoint)
                         if e}
             critical.update(s.comp_id for p in contract.diff_pairs for s in p.stages)
@@ -606,9 +675,9 @@ class CPSATPlacementEngineV2(PlacementEngineV2):
                     refined = extract(True)
                     refined_obj = solver.value(sum(costs))
                 elapsed += solver.wall_time
-        if fresh and all(b.fixed or b.anchor in seed for b in blocks):
+        if (fresh or seed_turns) and all(b.fixed or b.anchor in seed for b in blocks):
             candidates.append(extract(False))
-        if not fresh and scope is None:
+        if not fresh and scope is None and not hints:
             candidates.append(PlacementPlanV2(poses=list(base.values())))
         reports = {}
 
@@ -649,12 +718,20 @@ class CPSATPlacementEngineV2(PlacementEngineV2):
                 ):
                     candidates[0] = refined
 
+        if hints and seed_turns:
+            def overflow(plan):
+                poses = pose_map(board, plan)
+                return sum((2 if h.priority == "core" else 1) * max(0., hypot(
+                    poses[i].x_mm-h.x_mm, poses[i].y_mm-h.y_mm) - h.radius_mm)
+                           for i, h in hints.items())
+
+            candidates.sort(key=overflow)
         for index, plan in enumerate(candidates):
             if verified(plan):
                 plan.engine_name = self.describe().engine_name
                 plan.iteration = request.iteration
                 plan.score = scorer.hpwl(scorer.positions(plan))
-                plan.score_breakdown = {"cp_seconds": elapsed}
+                plan.score_breakdown = {"cp_seconds": elapsed, "placement_seconds": monotonic()-started}
                 if index or not solved:
                     plan.warnings.append(f"Verified fallback after {solver.status_name(status)}")
                 return plan

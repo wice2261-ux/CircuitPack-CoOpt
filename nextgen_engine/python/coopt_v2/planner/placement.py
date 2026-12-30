@@ -132,6 +132,10 @@ class PlacementScorer:
         self.pad_gap = max(.20, self.board.default_clearance_mm, rules.native_contact_mm)
         self._fixed = fixed_components(self.board, self.contract)
         self._fixed.difference_update(self.mating)
+        self._anchors = {refs[h.comp_ref]: h for h in self.contract.anchor_hints if h.comp_ref in refs}
+        self._prior = pose_map(self.board, request.previous_placement) if (
+            self._anchors and request.previous_placement and (request.local_window or request.iteration)
+        ) else {}
         self._edge_boundary = self.outline.boundary if self.outline is not None else None
         self._pose_keys = {}
         self._courtyards = {}
@@ -172,6 +176,18 @@ class PlacementScorer:
 
     def legal(self, plan, unlocks=(), affected_nets=None, *, source_audit=None):
         poses = pose_map(self.board, plan)
+        for i, hint in self._anchors.items():
+            if i in self._fixed:
+                continue
+            pose = poses[i]
+            if (hint.lock_rotation and hint.angle_deg is not None and i not in self.mating
+                    and self.rotation_allowed([i]) and abs((pose.angle_deg-hint.angle_deg+180)%360-180) > 1e-6):
+                return False
+            if i in self._prior:
+                prior = self._prior[i]
+                radius = max(hint.radius_mm, hypot(prior.x_mm-hint.x_mm, prior.y_mm-hint.y_mm))
+                if hypot(pose.x_mm-hint.x_mm, pose.y_mm-hint.y_mm) > radius + 1e-6:
+                    return False
         # Keep only the last pose per component. Recheck all spatial pairs with
         # the auditor's and nearby_copper's STRtrees, including unchanged defects.
         for comp in self.board.components:

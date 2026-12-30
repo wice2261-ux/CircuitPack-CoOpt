@@ -7,6 +7,18 @@ from pydantic import BaseModel, Field
 from .board import BBox2D
 
 
+class AnchorHint(BaseModel):
+    """Preferred absolute pose of a component origin and its local search radius."""
+
+    comp_ref: str = Field(min_length=1)
+    x_mm: float = Field(allow_inf_nan=False)
+    y_mm: float = Field(allow_inf_nan=False)
+    radius_mm: float = Field(default=4.0, ge=0, allow_inf_nan=False)
+    angle_deg: float | None = Field(default=None, ge=0, le=270, multiple_of=90)
+    lock_rotation: bool = False
+    priority: Literal["core", "peripheral"] = "core"
+
+
 class ModuleGroupConstraint(BaseModel):
     pack_id: str
     members: list[str]
@@ -86,5 +98,6 @@ class ConstraintContract(BaseModel):
     decoupling: list[DecouplingConstraint] = Field(default_factory=list)
     layer_policy: LayerPolicyConstraint = Field(default_factory=LayerPolicyConstraint)
     spatial_locks: list[SpatialLockConstraint] = Field(default_factory=list)
+    anchor_hints: list[AnchorHint] = Field(default_factory=list)
     net_classes: list[NetClassConstraint] = Field(default_factory=list)
     notes: list[str] = Field(default_factory=list)

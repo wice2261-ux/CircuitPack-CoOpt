@@ -10,7 +10,7 @@ from .board import (
     Point2D, TrackV2, ViaV2,
 )
 from .constraints import (
-    ConstraintTier, Contractv2, DecouplingV2Constraint, DiffPairStageRef,
+    AnchorHintV2, ConstraintTier, Contractv2, DecouplingV2Constraint, DiffPairStageRef,
     DiffPairV2Constraint, EquityWaiver, LayerPolicyV2, ModuleGroupV2, NetClassV2,
     NeckDownPolicyV2, WidthProfileV2,
     MobilityPolicy, SpatialLockV2, TypedEndpointRef, ZoneHint, resolve_mobility_policies,
@@ -30,7 +30,7 @@ __all__ = [
     "RuleValue", "NativeRuleInventory", "LayerSpecV2", "LayerOperationPolicyV2",
     "SourceSnapshotV2", "ManufacturingProfileV2", "RunPolicyV2", "ResolvedRuleSet", "resolve_effective_rules",
     "BBox2D", "BoardIRv2", "ComponentV2", "DiffPairV2", "GeometryRegion", "NetV2",
-    "PadV2", "Point2D", "TrackV2", "ViaV2", "ConstraintTier", "Contractv2",
+    "PadV2", "Point2D", "TrackV2", "ViaV2", "AnchorHintV2", "ConstraintTier", "Contractv2",
     "DecouplingV2Constraint", "DiffPairStageRef", "DiffPairV2Constraint", "EquityWaiver",
     "LayerPolicyV2", "ModuleGroupV2", "NetClassV2", "SpatialLockV2", "TypedEndpointRef",
     "MobilityPolicy", "resolve_mobility_policies",

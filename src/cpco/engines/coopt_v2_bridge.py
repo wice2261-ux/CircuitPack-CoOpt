@@ -37,6 +37,7 @@ from coopt_v2.placer.alignment import apply_tex_box_glue_alignment
 from coopt_v2.placer.cpsat_placer import CPSATPlacementEngineV2, NoLegalPlacement
 from coopt_v2.planner.placement import PlacementScorer, PortChannelPlacerV2, translate
 from coopt_v2.protocol import (
+    AnchorHintV2,
     BBox2D as BBox2DV2,
     BoardIRv2,
     ComponentPoseV2,
@@ -187,7 +188,8 @@ def contract_v1_to_v2(board_v2: BoardIRv2, contract: ConstraintContract, *, deri
     spatial_locks: list[SpatialLockV2] = []
     for lock in contract.spatial_locks:
         overhang = lock.allow_courtyard_overhang
-        if lock.lock_type == "board_edge" and outline is not None and lock.comp_ref in by_ref:
+        # Derived locks already distinguish installed shells from unplaced imports.
+        if not derived and lock.lock_type == "board_edge" and outline is not None and lock.comp_ref in by_ref:
             comp = by_ref[lock.comp_ref]
             if comp.courtyard_bbox is not None:
                 from coopt_v2._geometry import courtyard_world
@@ -203,12 +205,14 @@ def contract_v1_to_v2(board_v2: BoardIRv2, contract: ConstraintContract, *, deri
             facing=lock.facing, mating_clearance_mm=lock.mating_clearance_mm,
         ))
 
+    anchors = [AnchorHintV2(**hint.model_dump()) for hint in contract.anchor_hints]
     if derived:
         # Preserve inferred-rule provenance and let the resolver infer intermediate
         # pair stages only for defaults. Explicit contracts retain their intent.
         resolved, _ = resolve_contract_v2(board_v2)
         from coopt_v2.planner.mating import resolve_edge_locks
         resolved.spatial_locks = resolve_edge_locks(board_v2, spatial_locks)
+        resolved.anchor_hints = anchors
         return resolved
 
     raw = Contractv2(
@@ -218,11 +222,17 @@ def contract_v1_to_v2(board_v2: BoardIRv2, contract: ConstraintContract, *, deri
         decoupling=[DecouplingV2Constraint(**d.model_dump()) for d in contract.decoupling],
         layer_policy=LayerPolicyV2(**contract.layer_policy.model_dump()),
         spatial_locks=spatial_locks,
+        anchor_hints=anchors,
         net_classes=[NetClassV2(**nc.model_dump()) for nc in contract.net_classes],
         notes=list(contract.notes),
     )
     resolved, _ = resolve_contract_v2(board_v2, raw)
     return resolved
+
+
+def contract_v2_to_v1(contract: Contractv2) -> ConstraintContract:
+    """Project shared fields into v1, dropping v2-only resolution and audit metadata."""
+    return ConstraintContract.model_validate(contract.model_dump(exclude={"schema_version"}))
 
 
 def plan_v2_to_v1(plan: PlacementPlanV2, *, engine_name: str | None = None,

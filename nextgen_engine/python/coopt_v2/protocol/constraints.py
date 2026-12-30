@@ -30,6 +30,18 @@ class DiffPairStageRef(ProtocolModel):
     endpoint_refs: list[TypedEndpointRef] = Field(default_factory=list)
 
 
+class AnchorHintV2(ProtocolModel):
+    """Absolute pose preference. Fixed placement and mating locks take precedence."""
+
+    comp_ref: str = Field(min_length=1)
+    x_mm: float
+    y_mm: float
+    radius_mm: float = Field(default=4.0, ge=0)
+    angle_deg: float | None = Field(default=None, ge=0, le=270, multiple_of=90)
+    lock_rotation: bool = False
+    priority: Literal["core", "peripheral"] = "core"
+
+
 class ModuleGroupV2(ProtocolModel):
     pack_id: str
     members: list[str]
@@ -217,6 +229,7 @@ class Contractv2(ProtocolModel):
     decoupling: list[DecouplingV2Constraint] = Field(default_factory=list)
     layer_policy: LayerPolicyV2 = Field(default_factory=LayerPolicyV2)
     spatial_locks: list[SpatialLockV2] = Field(default_factory=list)
+    anchor_hints: list[AnchorHintV2] = Field(default_factory=list)
     mobility_policies: list[MobilityPolicy] = Field(default_factory=list)
     net_classes: list[NetClassV2] = Field(default_factory=list)
     endpoint_refs: list[TypedEndpointRef] = Field(default_factory=list)

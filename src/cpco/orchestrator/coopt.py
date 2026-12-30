@@ -149,7 +149,7 @@ def derive_default_contract(board: BoardIR) -> ConstraintContract:
     ))
     pairs: dict[tuple[str, str], DiffPairConstraint] = {}
     members = {ref: c for c in board.components for ref in (c.designator, c.id)}
-    for candidate in discover_modules(board):
+    for candidate in discover_modules(board, for_placement=True):
         source = candidate.constraints
         for group in source.module_groups:
             # A rigid translation would preserve every internal overlap in the source.
@@ -158,7 +158,7 @@ def derive_default_contract(board: BoardIR) -> ConstraintContract:
                 a.layer == b.layer and bbox_intersects(component_world_bbox(a, a), component_world_bbox(b, b))
                 for a, b in combinations(parts, 2)
             )
-            contract.module_groups.append(group.model_copy(update={"mode": "elastic" if overlap else "rigid"}))
+            contract.module_groups.append(group.model_copy(update={"mode": "elastic" if overlap else group.mode}))
         contract.decoupling.extend(source.decoupling)
         contract.spatial_locks.extend(source.spatial_locks)
         for pair in source.diff_pairs:
@@ -202,6 +202,14 @@ def _placement_region(region):
     if not region.footprint and region.kind == "keepout" and "TRACK" in flags and "COMPONENT" not in flags:
         return region.model_copy(update={"prohibit_types": [*region.prohibit_types, "COMPONENT"]})
     return region
+
+
+def _soft_only(contract, agent_summary) -> bool:
+    """Only zoning and relaxed groups can reuse the original placement."""
+    return not contract.anchor_hints and (agent_summary is None or all(
+        change.startswith("zone_hint:") or (change.startswith("module_group:") and change.endswith("->elastic"))
+        for change in agent_summary.upstream_changes
+    ))
 
 
 def _run_coopt_v2_pipeline(
@@ -314,12 +322,9 @@ def _run_coopt_v2_pipeline(
     base_plan_v2 = PlacementPlanV2.from_board(working_v2)
     # Soft layout hints can guide trials without displacing a legal incumbent.
     # Unknown changes and newly rigid groups require placement optimization.
-    soft_only = agent_summary is None or all(
-        change.startswith("zone_hint:") or (change.startswith("module_group:") and change.endswith("->elastic"))
-        for change in agent_summary.upstream_changes
-    )
+    soft_only = _soft_only(contract_v2, agent_summary)
     baseline_scorer = PlacementScorer(PlacementRequestV2(board=working_v2, contract=contract_v2))
-    compare_baseline = (derived_contract and not source_audit.overlap_pairs
+    compare_baseline = (derived_contract and not contract_v2.anchor_hints and not source_audit.overlap_pairs
                         and baseline_scorer.mating_legal({p.comp_id: p for p in base_plan_v2.poses}))
     reuse_baseline = compare_baseline and soft_only and large_preview(working_v2, pour_mode)
     baseline_budget = (min(.75 * time_budget_s, max(.001, time_budget_s - (monotonic() - wall_start)))
