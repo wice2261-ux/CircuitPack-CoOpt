@@ -104,7 +104,19 @@ flowchart LR
 | **BoardB_MCU_Base** | `22 → 1` (**可修 `21 → 0`**) | `52/52` · `0` · `0` | `56.82%` | 45（可关） | 焊盘板边 `2.690 mm` · `U3-OSC1 6.15 mm` |
 | **BoardC_IMU_4L** (4层) | `10 → 1` (**可修 `9 → 0`**) | `244/244` (重铺一致) · `0` · `0` | `70.15%` | 174（可关） | `R5/C11/C12` 居中直连 · 45° 干净折角 · 差分 0 报错 |
 
-### 4. 四大官方验收案例（`benchmarks/run_acceptance.py`）
+### 4. 真·纯原理图 → 空白 PCB 全链路大满贯（Wave 4–6.5，零原版 PCB 文件复用）
+
+区别于“在已有原板上清线或打散”，系统已打通原生 **「纯原理图（仅 `sch/`）→ `cpco sch-to-pcb` 新建空白 2/4 层 PCB → 自动板框/层栈/铺铜 → 原理图空间去耦自动归属 → Agent Stage 1 语义规划（核心锚点 + 按电流分级电源线宽 + 敏感器件禁铜区）→ 双核摆布 + Rust 细间距主动降宽 → 原生重铺与 `PCB_Drc` 验收」** 全链路（彻底消除原板遗留幽灵禁铜区、原板铺铜复用与历史 `Netlist Error`）：
+
+| 基准板 | 模式 | 新建层栈 & 板框 | 连通端点 | 走线 / 过孔 | 关键硬件工艺验证 | 立创原生 `PCB_Drc` |
+| :--- | :--- | :--- | :---: | :---: | :--- | :---: |
+| **BoardA_USB_Power** (12 元件) | Wave 5 `rule` | 2L `[1,2]` · 自动 `24×18 mm` | **51/51 (100%)** | `166.2 mm` / 24 | USB1 底边朝外无阻挡 · 2L 自动 GND 铺铜一致 | **`0 Error / 0 Warning` (`passed`)** |
+| **BoardB_MCU_Base** (11 元件) | Wave 5 `rule` | 2L `[1,2]` · 自动 `23×17 mm` | **52/52 (100%)** | `141.2 mm` / 11 | `OSC1` 全层禁铜区自动居中 · 2L 自动 GND 铺铜一致 | **`0 Error / 0 Warning` (`passed`)** |
+| **BoardC_IMU_4L** (61 元件) | **Wave 6.5 Gemini Stage 1 + 双核** | **4L `[1,15,16,2]` · `50×36 mm`** | **244/244 (100%)** | **`894.7 mm` / 134** *(纯单面 0 底层器件)* | **4×IMU 共质心紧密对称 2×2** (`5.6×5.2 mm`) · **8/8 颗 IMU 去耦按原理图归属精准贴紧** (`C11/C12→U6` `2.51/3.18 mm`) · **分级电源线宽** (`3V3=0.20 mm` / `5V=0.40 mm`) · **L15 完整地平面 0 切割** · **`OSC1` 禁铜区居中** · **4L 自动铺铜重铺一致** | **`0 Error / 0 Warning` (`passed`)** |
+
+> 完整演进对比与验收归档见 [WAVE5_VERIFICATION_REPORT.md](outputs/wave5-sch2pcb-showcase/WAVE5_VERIFICATION_REPORT.md) 与 [WAVE6_VERIFICATION_REPORT.md](outputs/wave6-boardc-244-perfect/WAVE6_VERIFICATION_REPORT.md)。
+
+### 5. 四大官方验收案例（`benchmarks/run_acceptance.py`）
 - `case1_imu_coopt`：**PASS**（61 器件 4 层 IMU 板，综合分 `0.00 → 58.95`，0 底层器件，0 验证错误）
 - `case2_hwpack_roundtrip`：**PASS**（CircuitPack 反编译 2 包 → 3 次安装 → 协同优化 → 回写校验 → 导出 4 包 + HTML 选型器）
 - `case3_congestion_recovery`：**PASS**（禁布区冲突 `2 → 0`，综合分 `62.36 → 99.21`，0 验证错误）
@@ -132,9 +144,10 @@ cargo build --manifest-path nextgen_engine/rust/coopt-router-rs/Cargo.toml --rel
 ### 2. 常用 CLI 命令（`cpco`）
 
 ```bash
-# === 1. 底座解析、格式校验与原生 DRC（含 G6 无头模式） ===
+# === 1. 底座解析、纯原理图新建空白 PCB、格式校验与原生 DRC（含 G6 无头模式） ===
 cpco doctor
 cpco import-epro2 path/to/project.epro2 --out-dir ./workspace_projects
+cpco sch-to-pcb benchmarks/boards/BoardC_IMU_4L --out-dir ./work_temp/blank_4l --layers 4 --board-size 50,36 --json
 cpco inspect benchmarks/boards/BoardC_IMU_4L/BoardC_IMU_4L.eprj3 --json
 cpco validate benchmarks/boards/BoardC_IMU_4L/pcb/PCB1.epcb2 --lenient
 cpco drc benchmarks/boards/BoardB_MCU_Base/BoardB_MCU_Base.eprj3 --headless --json
