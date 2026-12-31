@@ -257,13 +257,12 @@ impl Session<'_> {
     fn branch<'p>(&mut self, n: &str, pads: &[&'p Pad], verified: bool) -> Vec<&'p Pad> {
         let mut missing = Vec::new();
         let rule = rule(self.req, n);
-        // A narrow landing cannot seed a nominal-width search on its own.
-        // Stage the stub and trunk together before declaring a blocked pad.
+        // Stage the stub and trunk together before trying nominal landings.
         let mut landings: Vec<_> = pads
             .iter()
             .map(|p| terminal(p, &self.world, rule))
             .collect();
-        let blocked: Vec<_> = pads
+        let entry_pads: Vec<_> = pads
             .iter()
             .copied()
             .zip(&landings)
@@ -271,14 +270,14 @@ impl Session<'_> {
                 (rule.neck_width.is_some()
                     && pads.len() > 1
                     && p.layers.iter().any(|&l| self.world.route_layer(n, l))
-                    && g.is_empty())
+                    && (g.is_empty() || escape::prefers_neck(p, rule)))
                 .then_some(p)
             })
             .collect();
-        if !blocked.is_empty() {
+        if !entry_pads.is_empty() {
             let prior = self.failures.len();
             let tracks = self.tracks.len();
-            let connected = escape::recover_pad_entries(self, n, pads, &blocked, rule, true);
+            let connected = escape::recover_pad_entries(self, n, pads, &entry_pads, rule, true);
             self.failures.truncate(prior);
             if connected {
                 self.world.clear_failed(n);
@@ -303,7 +302,7 @@ impl Session<'_> {
         // An off-grid tap or midspan contact need not coincide with a sample.
         // Grow from the certified islands when a pre-routed trunk is present.
         let certified = (verified
-            || !blocked.is_empty()
+            || !entry_pads.is_empty()
             || length_budget::constrained(self.req, n)
             || self.req["local_window"].is_object())
         .then(|| {
@@ -313,7 +312,7 @@ impl Session<'_> {
         });
         let mut grouped = BTreeMap::new();
         for (p, g) in pads.iter().zip(landings) {
-            if g.is_empty() && !blocked.is_empty() {
+            if g.is_empty() && !entry_pads.is_empty() {
                 if let Some((roots, _)) = &certified {
                     let root = roots[&views::pad_key(p)];
                     if pads

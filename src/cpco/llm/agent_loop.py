@@ -38,6 +38,7 @@ from coopt_v2.protocol import (
     Contractv2,
     EquityWaiver,
     NeckDownPolicyV2,
+    NetClassV2,
     PlacementPlanV2,
     RoutingResultV2,
     SpatialLockV2,
@@ -63,13 +64,22 @@ _UPSTREAM_SYSTEM = (
     '"spatial_locks":[{"comp_ref":"REF","lock_type":"board_edge|fixed","edge":"LEFT|RIGHT|TOP|BOTTOM|ANY",'
     '"facing":"OUTWARD|ANY","mating_clearance_mm":0,"allow_courtyard_overhang":false}],'
     '"module_groups":[{"pack_id":"ID","mode":"rigid|elastic"}],'
+    '"net_classes":[{"name":"CLASS","nets":["NET"],"width_mm":0.25,"clearance_mm":0.15,'
+    '"neck_down":{"min_width_mm":0.18,"max_length_mm":1.25}}],'
     '"net_class_neck_down":[{"net_class_name":"NAME","min_width_mm":0.20,"max_length_mm":1.0}],'
     '"decoupling_max_dist_mm":{"CAP_REF":2.5},'
     '"diff_pair_max_vias":{"PAIR_NAME":2},'
     '"zone_hints":[{"hint_id":"...","targets":["pack_id_or_ref"],"preferred_zone":"NORTH|SOUTH|EAST|WEST|CENTER","repel_from":[]}],'
     '"rationale":"concise reason"}.\n'
     "Rules: Never change pin-net assignments. Reuse exact designator, net, pack_id, and net_class_name strings "
-    "from the digest. Authorize net_class_neck_down (min_width_mm=0.20, max_length_mm=1.0) when wide power/ground "
+    "from the digest. Use net_classes to split off a new class or add nets to an existing class, "
+    "resizing all its members. Omit neck_down or use null for uniform width. "
+    "Keep high-current main supply trunks wide. Separate low-current logic and sensor rails entering "
+    "fine-pitch ICs (e.g. 0.20–0.254 mm nominal with 0.15–0.20 mm pad-entry neck_down) to preserve "
+    "adjacent signal escapes. Respect board minima and size from schematic current requirements. "
+    "Cluster identical redundant inertial or motion sensors tightly and symmetrically around a common "
+    "centroid to minimize rotational lever-arm error. Keep them thermally isolated from power parts and heaters. "
+    "Authorize net_class_neck_down (min_width_mm=0.20, max_length_mm=1.0) when wide power/ground "
     "classes (>0.25mm) must enter fine-pitch IC pads (<=0.65mm pitch). Keep tight sensor/crystal clusters rigid "
     "and oversized/crowded non-template packs elastic. Use board_edge and OUTWARD for edge connectors, "
     "including headers, jacks and switches. Reserve front plug access in mm (zero means infer from shell). "
@@ -228,6 +238,7 @@ def build_upstream_digest(
     comp_min_pitch: dict[str, float | None] = {}
     net_pin_counts: Counter[str] = Counter()
     net_min_pitch: dict[str, float] = {}
+    net_min_width: dict[str, float] = {}
     for comp in board.components:
         pitch = _component_min_pitch_mm(comp)
         comp_min_pitch[comp.id] = pitch
@@ -235,6 +246,9 @@ def build_upstream_digest(
             if not pad.net:
                 continue
             net_pin_counts[pad.net] += 1
+            minor = min(pad.width_mm, pad.height_mm)
+            if minor > 0:
+                net_min_width[pad.net] = min(net_min_width.get(pad.net, minor), minor)
             if pitch is not None:
                 net_min_pitch[pad.net] = min(net_min_pitch.get(pad.net, pitch), pitch)
 
@@ -284,11 +298,15 @@ def build_upstream_digest(
             "clearance_mm": nc.clearance_mm,
             "has_neck_down": bool(nc.width_profile and nc.width_profile.neck_down),
             "min_pad_pitch_mm": min((net_min_pitch[n] for n in nc.nets if n in net_min_pitch), default=99.0),
-            "nets": nc.nets[:8],
+            "min_pad_width_mm": min((net_min_width[n] for n in nc.nets if n in net_min_width), default=None),
+            "nets": list(nc.nets),
         }
         for nc in base_contract.net_classes
     ]
+    min_width, min_gap = _routing_floors(board)
     payload: dict[str, Any] = {
+        "min_width_mm": min_width,
+        "min_clearance_mm": min_gap,
         "project": board.project_name,
         "size_mm": size_mm,
         "bounds_mm": list(outline.bounds) if outline else None,
@@ -397,6 +415,80 @@ def _rule_upstream_patch(board: BoardIRv2, base_contract: Contractv2, digest: di
             f"{len(mod_groups)} oversized/edge group(s) relaxed to elastic, {len(extra_hints)} urban zone hint(s)."
         ),
     }
+
+
+def _routing_floors(board: BoardIRv2) -> tuple[float, float]:
+    native = board.native_rules
+    return (max(0.127, native.native_track_mm if native else 0.0),
+            max(board.default_clearance_mm, native.native_contact_mm if native else 0.0))
+
+
+def _apply_net_classes(board, contract, items, provenance, changes, warnings):
+    known_nets = {n.name for n in board.nets if n.name}
+    known_nets.update(p.net for c in board.components for p in c.pads if p.net)
+    min_width, min_gap = _routing_floors(board)
+
+    def dimension(value, low, high):
+        # Closed bounds reject infinities and NaN. JSON booleans are not dimensions.
+        return type(value) in (int, float) and low <= value <= high
+
+    for item in items:
+        if not isinstance(item, dict):
+            warnings.append("Ignored malformed net_class")
+            continue
+        name, requested = item.get("name"), item.get("nets")
+        if not isinstance(name, str) or not name.strip() or not isinstance(requested, list) or not requested:
+            warnings.append(f"Ignored invalid net_class name or nets: {name!r}")
+            continue
+        nets = []
+        for net in requested:
+            if not isinstance(net, str) or net not in known_nets:
+                warnings.append(f"Ignored unknown net {net!r} in net_class {name}")
+            else:
+                nets.append(net)
+        if not nets:
+            continue
+        width, gap = item.get("width_mm"), item.get("clearance_mm", min_gap)
+        if not dimension(width, min_width, 2.5) or not dimension(gap, min_gap, 1.0):
+            warnings.append(f"Ignored invalid width_mm or clearance_mm for net_class {name}")
+            continue
+        policy = None
+        neck = item.get("neck_down")
+        if neck is not None:
+            if (not isinstance(neck, dict)
+                    or not dimension(neck.get("min_width_mm"), min_width, width)
+                    or neck["min_width_mm"] >= width
+                    or not dimension(neck.get("max_length_mm"), 0.2, 1.5)):
+                warnings.append(f"Ignored invalid neck_down for net_class {name}")
+                continue
+            policy = NeckDownPolicyV2(
+                min_width_mm=neck["min_width_mm"], max_length_mm=neck["max_length_mm"],
+                min_clearance_mm=gap, scope="pad_entry", provenance=provenance,
+            )
+        # Preserve existing via and branching rules. Validate the whole assignment
+        # before transferring membership, so a bad split cannot orphan a net.
+        existing = next((nc for nc in contract.net_classes if nc.name == name), None)
+        members = list(dict.fromkeys((existing.nets if existing else []) + nets))
+        updated = NetClassV2.model_validate((existing.model_dump() if existing else {}) | {
+            "name": name, "nets": members, "width_mm": width, "clearance_mm": gap,
+            "width_profile": WidthProfileV2(nominal_width_mm=width, neck_down=policy,
+                                            enforcement="strict", provenance=provenance),
+            "provenance": provenance,
+        })
+        assigned = set(members)
+        classes = []
+        for nc in contract.net_classes:
+            if nc is existing:
+                classes.append(updated)
+            else:
+                remaining = [n for n in nc.nets if n not in assigned]
+                if remaining:
+                    classes.append(nc.model_copy(update={"nets": remaining}))
+        if existing is None:
+            classes.append(updated)
+        if classes != contract.net_classes:
+            contract.net_classes = classes
+            changes.append(f"net_class:{name}({width:g}mm,{len(members)}nets)")
 
 
 def apply_upstream_semantic_patch(
@@ -544,6 +636,10 @@ def apply_upstream_semantic_patch(
                     )
                 })
                 changes.append(f"neck_down:{cname}({min_w:.2f}mm/{max_l:.1f}mm)")
+
+    # Explicit class profiles take precedence over legacy neck-only suggestions.
+    if isinstance(patch.get("net_classes"), list):
+        _apply_net_classes(board, contract, patch["net_classes"], provenance, changes, warnings)
 
     # 5. Decoupling max distance budgets
     if isinstance(patch.get("decoupling_max_dist_mm"), dict):

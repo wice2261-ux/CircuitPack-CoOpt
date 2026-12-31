@@ -1264,7 +1264,11 @@ pub(crate) fn allocate(
                 plane.is_none() && !dense.is_empty() && dense.contains(&key(p)),
             )
         })
-        .take(if plane.is_some() { usize::MAX } else { MAX_JOBS + 1 })
+        .take(if plane.is_some() {
+            usize::MAX
+        } else {
+            MAX_JOBS + 1
+        })
         .map(|mut j| {
             j.realized = realized.as_ref();
             j
@@ -1310,6 +1314,12 @@ pub(crate) struct Entry {
     pub(crate) transition: Vertex,
 }
 
+pub(crate) fn prefers_neck(p: &Pad, r: Rule) -> bool {
+    // Twice the centre inset gives the minor dimension even on rotated lands.
+    let minor = -2. * crate::contact::gap(p, p.p);
+    p.smd && r.neck_width.is_some() && minor > 0. && minor < r.width - 1e-4
+}
+
 pub(crate) fn transitions(
     w: &World,
     deadline: Instant,
@@ -1320,14 +1330,19 @@ pub(crate) fn transitions(
 ) -> Vec<Entry> {
     let mut entries = Vec::new();
     let n = w.bind(&p.net);
-    let radius = r.neck_max_len - 0.02;
+    let radius = (r.neck_max_len - 0.02).min(0.95 * r.neck_max_len);
     if radius <= 0. {
         return entries;
     }
     let steps = ((radius / 0.04).ceil() as usize).clamp(1, 64);
     let narrow = Rule { width, ..r };
     let full = crate::terminal(p, w, r);
+    let proactive = !full.is_empty() && prefers_neck(p, r);
     for q in crate::contact::contacts_with_clearance(p, w, narrow, gap) {
+        // Prefer the first legal landing (centre first) on accessible pads.
+        if proactive && !entries.is_empty() {
+            break;
+        }
         if Instant::now() >= deadline {
             break;
         }
@@ -1337,16 +1352,22 @@ pub(crate) fn transitions(
                 for i in 1..=steps {
                     let len = radius * i as f64 / steps as f64;
                     let t = crate::overlay::rounded((q.0 + dx * len, q.1 + dy * len));
+                    // Keep the nominal end cap outside the pad and its clearance.
+                    if proactive && crate::contact::gap(p, t) < r.width * 0.5 + w.clearance(&p.net)
+                    {
+                        continue;
+                    }
                     if !w.validate_track_with_clearance(n, layer, q, t, width, gap) {
                         break;
                     }
                     if distance(q, t) > 1e-7 && w.validate_track(n, layer, t, t, r.width) {
                         // A downstream search miss alone never authorizes
                         // narrowing a locally accessible full-width exit.
-                        if w.validate_track(n, layer, q, t, r.width)
-                            || full
-                                .iter()
-                                .any(|&(a, l)| l == layer && w.validate_track(n, l, a, t, r.width))
+                        if !proactive
+                            && (w.validate_track(n, layer, q, t, r.width)
+                                || full.iter().any(|&(a, l)| {
+                                    l == layer && w.validate_track(n, l, a, t, r.width)
+                                }))
                         {
                             continue;
                         }
@@ -1452,7 +1473,7 @@ pub(crate) fn recover_pad_entries(
     pads: &[&Pad],
     missing: &[&Pad],
     r: Rule,
-    blocked_only: bool,
+    listed_only: bool,
 ) -> bool {
     use crate::views::{pad_key, ElectricalConnectivityView as View};
     let Some(width) = r.neck_width else {
@@ -1476,7 +1497,7 @@ pub(crate) fn recover_pad_entries(
     }
     let others = pads
         .iter()
-        .filter(|p| !blocked_only && !missing.iter().any(|q| std::ptr::eq(**p, *q)));
+        .filter(|p| !listed_only && !missing.iter().any(|q| std::ptr::eq(**p, *q)));
     let jobs: Vec<_> = missing
         .iter()
         .chain(others)
@@ -1503,7 +1524,11 @@ pub(crate) fn recover_pad_entries(
         let mut taps = view.taps(n);
         let mut targets = vec![];
         for q in &peers {
-            targets.extend(crate::terminal(q, &run.world, r));
+            // Do not bypass another narrow pad's entry by targeting it at
+            // nominal width. Prefer an existing trunk or a wider peer.
+            if !prefers_neck(q, r) {
+                targets.extend(crate::terminal(q, &run.world, r));
+            }
             targets.extend(
                 taps.remove(&roots[&pad_key(q)])
                     .into_iter()
@@ -1556,7 +1581,7 @@ pub(crate) fn recover_pad_entries(
             for b in crate::contact::contacts_with_clearance(q, &run.world, narrow, gap) {
                 for &a in &from {
                     let d = distance(a, b);
-                    if d <= 1e-7 || d > r.neck_max_len - 0.02 {
+                    if d <= 1e-7 || d > (r.neck_max_len - 0.02).min(0.95 * r.neck_max_len) {
                         continue;
                     }
                     for &l in &p.layers {
@@ -1594,6 +1619,43 @@ pub(crate) fn recover_pad_entries(
 mod tests {
     use super::*;
     use crate::transaction::obs_snapshot;
+
+    #[test]
+    fn accessible_fine_pitch_entry_preserves_neighbor_escape() {
+        let req = json!({"board":{"active_copper_layers":[1],"components":[
+            {"id":"source","x_mm":2.,"y_mm":2.,"pads":[
+                {"pad_id":"a","net":"feed","layer_id":1,"width_mm":0.25,"height_mm":0.25},
+                {"pad_id":"b","net":"signal","layer_id":1,"rel_y_mm":0.5,"width_mm":0.25,"height_mm":0.25}]},
+            {"id":"sink","x_mm":6.,"y_mm":2.,"pads":[
+                {"pad_id":"a","net":"feed","layer_id":1,"width_mm":0.4,"height_mm":0.4},
+                {"pad_id":"b","net":"signal","layer_id":1,"rel_y_mm":0.5,"width_mm":0.2,"height_mm":0.2}]}]},
+            "contract":{"net_classes":[{"nets":["feed"],"width_mm":0.4,"clearance_mm":0.15,
+                "width_profile":{"nominal_width_mm":0.4,"neck_down":{"min_width_mm":0.2,"max_length_mm":1.25}}},
+                {"nets":["signal"],"width_mm":0.2,"clearance_mm":0.15}]},
+            "placement":{},"target_nets":["feed","signal"]});
+        let run = |r: Value| crate::route(serde_json::from_value(r).unwrap()).unwrap();
+        let mut nominal = req.clone();
+        nominal["contract"]["net_classes"][0]["width_profile"] = Value::Null;
+        assert_eq!(run(nominal)["feedback"]["converged"], true);
+        let result = run(req);
+        assert_eq!(result["feedback"]["converged"], true, "{result}");
+        let tracks = arr(&result["result"]["tracks"]);
+        assert!(tracks.iter().any(|t| t["net"] == "signal"));
+        assert!(tracks
+            .iter()
+            .any(|t| t["net"] == "feed" && t["width_mm"] == 0.4));
+        let mut length = 0.;
+        for t in tracks
+            .iter()
+            .filter(|t| t["net"] == "feed" && f(&t["width_mm"]) < 0.4)
+        {
+            assert_eq!(t["width_mm"], 0.2);
+            let pts = crate::geometry::track_points(t);
+            assert!(pts.contains(&(2., 2.)));
+            length += distance(pts[0], pts[1]);
+        }
+        assert!(length > 0.4 && length <= 1.25, "{result}");
+    }
 
     #[test]
     fn pad_entry_is_atomic_and_anchored() {
