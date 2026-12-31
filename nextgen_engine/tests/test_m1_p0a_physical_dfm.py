@@ -122,16 +122,17 @@ def test_f04_real_rotated_offset_slot_end_caps(four_layer, side, sign):
         assert len([e for e in errors if e["rule_id"] == "hole_to_copper"]) == 2
 
 
-def test_f05_no_prior_symmetric_poured_signals():
+def test_f05_no_prior_first_poured_signal_is_preferred_reference():
     stack = [LayerSpecV2(layer_id=i, z_index=z, side=side, native_layer_type="SIGNAL", pour_nets=["return"])
              for z, (i, side) in enumerate([(1, "OUTER_TOP"), (6, "INNER"), (9, "INNER"), (2, "OUTER_BOTTOM")])]
     board = BoardIRv2(layer_stack=stack, active_copper_layers=[s.layer_id for s in stack],
                       components=[ComponentV2(id=s, designator=s, layer=s) for s in ("TOP", "BOTTOM")])
     policies = infer_layer_operation_policies(board.layer_stack)
-    assert [p.route_track for p in policies] == ["allow", "prefer_avoid", "prefer_avoid", "allow"]
-    assert all(p.overflow_cost_multiplier == 3 and p.drill_through == "allow" for p in policies[1:-1])
+    assert [p.route_track for p in policies] == ["allow", "prefer_avoid", "allow", "allow"]
+    assert [p.overflow_cost_multiplier for p in policies[1:-1]] == [3, 1]
+    assert all(p.drill_through == "allow" for p in policies[1:-1])
     stack[1].native_layer_type = "INNER_PLANE"
-    assert infer_layer_operation_policies(stack)[1].route_track == "forbid"
+    assert [p.route_track for p in infer_layer_operation_policies(stack)[1:-1]] == ["forbid", "prefer_avoid"]
 
 
 def test_f06_untrusted_fills_never_bridge_pads():
@@ -228,7 +229,7 @@ def test_f18_snapshot_retention_and_ignore(four_layer, mode):
                for v in board.vias)
     stripped = clear_unlocked_routing(board, evidence_policy="ignore_source_routing_evidence")
     assert not stripped.source_snapshot.source_layer_track_counts
-    assert all(p.route_track == "prefer_avoid" for p in stripped.layer_operation_policies[1:-1])
+    assert [p.route_track for p in stripped.layer_operation_policies[1:-1]] == ["prefer_avoid", "allow"]
     assert stripped.source_snapshot.preserved_feature_fingerprints == board.source_snapshot.preserved_feature_fingerprints
     assert audit_board_v2(stripped, routing=RoutingResultV2()).preserved_feature_violations
 

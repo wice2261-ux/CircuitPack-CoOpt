@@ -214,6 +214,17 @@ def _compile_cli(args: argparse.Namespace) -> tuple[dict, str]:
     return metadata | {"contract": contract.model_dump(mode="json")}, serialized
 
 
+def _sch_to_pcb_cli(args: argparse.Namespace) -> tuple[dict, str]:
+    from .eprj3 import create_blank_pcb_from_schematic
+
+    result = create_blank_pcb_from_schematic(
+        args.project_path, args.out_dir, copper_layers=args.layers, board_size_mm=args.board_size,
+    )
+    w, h = result["board_size_mm"]
+    return result, (f"PCB  {result['pcb_path']}\n{w:g} × {h:g} mm, {result['copper_layers']} layers, "
+                    f"{result['component_count']} components")
+
+
 def _coopt_cli(args: argparse.Namespace) -> tuple[dict, str]:
     from cpco.orchestrator import CoOptConfig, run_coopt_project
 
@@ -318,6 +329,12 @@ def _parser() -> argparse.ArgumentParser:
     importer = commands.add_parser("import-epro2", help="Import an archive as an .eprj3 folder project")
     importer.add_argument("epro2_path", type=Path)
     importer.add_argument("--out-dir", type=Path, required=True)
+    blank = commands.add_parser("sch-to-pcb", help="Create a blank PCB from a schematic using headless EasyEDA Pro")
+    blank.add_argument("project_path", type=Path, metavar="PROJECT")
+    blank.add_argument("--out-dir", type=Path, required=True, help="New or empty output directory")
+    blank.add_argument("--layers", type=int, default=2, help="Even copper layer count (2–32)")
+    blank.add_argument("--board-size", type=_anchor_mm, metavar="W,H", help="Width and height in mm (default auto)")
+    blank.set_defaults(handler=_sch_to_pcb_cli)
     inspect = commands.add_parser("inspect", help="Summarize an .eprj3 project or .epcb2 board")
     inspect.add_argument("path", type=Path)
     validate = commands.add_parser("validate", help="Validate an EasyEDA Pro stream file")
@@ -409,7 +426,7 @@ def _parser() -> argparse.ArgumentParser:
     drc.add_argument("--headless", action="store_true", help="Allow an isolated native check when no matching tab is open")
     drc.set_defaults(handler=_drc_cli)
 
-    for command in (doctor, importer, inspect, validate, decompile, install, export, selector, compiler, coopt,
+    for command in (doctor, importer, blank, inspect, validate, decompile, install, export, selector, compiler, coopt,
                     benchmark, drc):
         command.add_argument("--json", action="store_true", help="Print JSON")
     return parser

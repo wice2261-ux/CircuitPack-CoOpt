@@ -5,6 +5,7 @@ from itertools import product
 from math import hypot
 from time import monotonic
 
+from shapely.geometry import box
 from shapely.ops import unary_union
 
 from .._geometry import courtyard_world, pad_center_world, pose_digest
@@ -114,8 +115,11 @@ def cut_boxes(request):
 
 class PlacementScorer:
     def __init__(self, request):
+        from ..placer.packing import preserved_via_bounds
+
         self.request = request
         self.board, self.contract = request.board, effective_contract(request.board, request.contract)
+        self._via_obstacles = [box(*bounds) for bounds in preserved_via_bounds(self.board)]
         self.mobility = resolve_mobility_policies(self.board, self.contract)
         self.outline, self.cutouts = _outline(self.board)
         locks = resolve_edge_locks(self.board, self.contract.spatial_locks, self.outline)
@@ -194,7 +198,10 @@ class PlacementScorer:
             pose = poses[comp.id]
             key = pose.x_mm, pose.y_mm, pose.angle_deg, pose.layer
             if self._pose_keys.get(comp.id) != key:
-                self._courtyards[comp.id] = courtyard_world(comp, pose)
+                courtyard = courtyard_world(comp, pose)
+                if any(courtyard.intersects(hole) for hole in self._via_obstacles):
+                    return False
+                self._courtyards[comp.id] = courtyard
                 self._copper.pop(comp.id, None)
                 self._pose_keys[comp.id] = key
         if not self.mating_legal(poses, self._courtyards):

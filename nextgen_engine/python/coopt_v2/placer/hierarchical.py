@@ -1,7 +1,7 @@
 """Deterministic pin-driven macro packing and local legalization."""
 
 from collections import Counter, defaultdict
-from math import ceil, floor
+from math import ceil, floor, hypot
 
 import numpy as np
 
@@ -53,12 +53,15 @@ def hierarchical_seed(scorer, blocks, components, original, layers, outline, avo
         pose = original[i].model_copy(update={"layer": layers[i]})
         pads[i] = [(p, np.array(_pad_offsets(p, pose, 1000)) / 1000) for p in c.pads if p.net]
     placed = list(avoid)
+    reservations = []
     seed, turns = {}, {}
 
     def install(i, k, x, y):
         seed[i], turns[i] = (x, y), k
         rect = tuple(v+(x, y)[j%2] for j, v in enumerate(variants[i][k]))
         placed.append((rect, layers[i], None, .005))
+        if halos[i] >= 1.5:
+            reservations.append((rect, layers[i], None, halos[i]))
         for p, offsets in pads[i]:
             nets[p.net].append(offsets[k] + (x, y))
 
@@ -139,8 +142,12 @@ def hierarchical_seed(scorer, blocks, components, original, layers, outline, avo
                 parent = pair.target_endpoint.comp_id
                 target = seed[parent] + endpoint(pair.target_endpoint, turns[parent]) - endpoint(pair.cap_endpoint, k)
             halo = max(halos[i], .35 if len(pads[i]) <= 2 else 1.)
+            # Anchor neighbourhoods may already be fully allocated. Reserve
+            # escape space for later free parts without displacing the anchors.
             for gap in ((0.,) if hint else (halo, 0.)):
                 valid = _mask(xs, ys, rect, placed, layers[i], i, gap)
+                if gap and reservations and not bypass:
+                    valid &= _mask(xs, ys, rect, reservations, layers[i], i, 0.)
                 if policy and policy.max_drift_mm is not None:
                     valid &= ((xs-original[i].x_mm)**2 + (ys[:, None]-original[i].y_mm)**2
                               <= policy.max_drift_mm**2)
@@ -152,6 +159,12 @@ def hierarchical_seed(scorer, blocks, components, original, layers, outline, avo
                 if hint:
                     displacement = np.hypot(x-hint.x_mm, y-hint.y_mm)
                     cost = displacement + (.5 if mismatch else 0.)
+                    if hint.angle_deg is None or not hint.lock_rotation:
+                        # Keep the anchor dominant while comparing real pad exits.
+                        scale = (.75 if hint.angle_deg is None else .1) / max(1., sum(w for _, _, w in links))
+                        for off, points, weight in links:
+                            tx, ty = points.mean(axis=0) - off
+                            cost += scale * weight * np.hypot(x-tx, y-ty)
                     if bypass:
                         cost += .2*dist + 8*np.maximum(0, dist-pair.max_dist_mm)
                     # Rank disk overflow lexicographically, so even a very
@@ -177,4 +190,57 @@ def hierarchical_seed(scorer, blocks, components, original, layers, outline, avo
         if best is None:
             return {}, {}
         install(i, *best[2:])
+
+    # Revisit early macros now that even late neighbours have physical pin sites.
+    # Recompute only affected net boxes, including every pad on a shared net.
+    by_net = defaultdict(list)
+    for i, pins in pads.items():
+        for pad, offsets in pins:
+            by_net[pad.net].append((i, offsets))
+    by_part = defaultdict(list)
+    for pair in contract.decoupling:
+        if pair.cap_endpoint and pair.target_endpoint:
+            for end in (pair.cap_endpoint, pair.target_endpoint):
+                by_part[end.comp_id].append(pair)
+
+    def pin_cost(i, k):
+        def site(j, offsets):
+            return offsets[k if j == i else turns[j]] + seed[j]
+
+        hpwl = 0.
+        for net in sorted({p.net for p, _ in pads[i]}):
+            xs, ys = zip(*(site(j, off) for j, off in by_net[net]))
+            hpwl += max(xs)-min(xs) + max(ys)-min(ys)
+        excess = 0.
+        for pair in by_part[i]:
+            a, b = (seed[e.comp_id] + endpoint(e, k if e.comp_id == i else turns[e.comp_id])
+                    for e in (pair.cap_endpoint, pair.target_endpoint))
+            excess += max(0., hypot(*(a-b)) - pair.max_dist_mm)
+        return round(excess, 8), round(hpwl, 8)
+
+    for block in blocks:
+        i = block.anchor
+        hint = hints.get(i)
+        if (block.fixed or not block.rotate or i in shell or len(components[i].pads) < 4
+                or hint and hint.lock_rotation and hint.angle_deg is not None):
+            continue
+        others = list(avoid)
+        for j, site in seed.items():
+            if i != j and layers[i] == layers[j]:
+                rect = tuple(v+site[d%2] for d, v in enumerate(variants[j][turns[j]]))
+                others.append((rect, layers[j], None, .005))
+        x, y = seed[i]
+        best_cost = pin_cost(i, turns[i])
+        for k, rect in enumerate(variants[i]):
+            if k == turns[i]:
+                continue
+            copper = edge_bounds[i][k] if i in edge_bounds else rect
+            if (x+min(rect[0], copper[0]) < x0 or y+min(rect[1], copper[1]) < y0
+                    or x+max(rect[2], copper[2]) > x1 or y+max(rect[3], copper[3]) > y1):
+                continue
+            if not _mask(np.array([x]), np.array([y]), rect, others, layers[i], i, 0.)[0, 0]:
+                continue
+            cost = pin_cost(i, k)
+            if cost < best_cost:
+                best_cost, turns[i] = cost, k
     return seed, turns

@@ -8,7 +8,7 @@ from math import cos, isclose, sin, tau
 from pathlib import Path
 
 from shapely import affinity
-from shapely.geometry import LineString
+from shapely.geometry import LineString, box
 from shapely.ops import polygonize, unary_union
 
 from cpco.eprj3.reader import (
@@ -21,6 +21,7 @@ from cpco.ir import mil_to_mm, mm_to_mil
 from cpco.spi import PlacementPlan, RoutingResult
 
 from .._geometry import arc_points
+from ..keepouts import bind_keepouts, write_keepouts
 from ..protocol import (
     BoardIRv2, ComponentV2, GeometryRegion, PadV2, PlacementPlanV2,
     RoutingResultV2, TrackV2, ViaV2,
@@ -118,12 +119,12 @@ def _prohibitions(data):
     )})
 
 
-def _pour_polygons(record, legacy_cache):
+def _pour_polygons(record, legacy_cache, parent):
     """Use actual, saved pour islands and stroked elements, including thermal spokes."""
     entries = record.payload.get("pourFill", [record.payload])
     # Instructions use mil, while the packed PCB pour cache uses ten-mil coordinates.
-    scale = 10 if legacy_cache and "pourFill" in record.payload else 1
-    tolerance = _COPPER_TOL / scale
+    packed = "pourFill" in record.payload
+    tolerance = _COPPER_TOL / (10 if packed else 1)
     copper = []
     exact = True
     for entry in entries:
@@ -138,6 +139,18 @@ def _pour_polygons(record, legacy_cache):
             copper.extend(LineString(points).buffer(width / 2, quad_segs=16)
                           for points, _ in path_contours_mm(path, tolerance) if len(points) >= 2)
     merged = unary_union(copper)
+    scale = 1
+    if packed and not merged.is_empty:
+        # Both 3.x and 4.x write packed caches. Compare in the board frame,
+        # including the origin offset, before scaling any island or stroke.
+        envelope = unary_union([p.polygon for p in path_to_polygons_mm(parent.payload.get("path"))]).envelope
+        if envelope.is_empty:
+            scale = 10 if legacy_cache else 1
+        else:
+            expanded = box(*(v * 10 for v in merged.bounds))
+            if (envelope.buffer(.5).covers(expanded)
+                    and expanded.intersection(envelope).area > merged.envelope.intersection(envelope).area):
+                scale = 10
     if scale != 1:
         merged = affinity.scale(merged, xfact=scale, yfact=scale, origin=(0, 0))
         if not merged.is_valid:
@@ -208,6 +221,15 @@ def _obstacles(record, active, through_layers, clearance, component=None):
         yield region
 
 
+def _region_path(path):
+    """Normalize REGION's R(x, top, w, h, radius, rotation) to the contour reader."""
+    if path and isinstance(path[0], list):
+        return [_region_path(part) for part in path]
+    if path and len(path) == 7 and path[0] == "R":
+        return [*path[:5], path[6], path[5]]
+    return path
+
+
 def _board_regions(records, outline_layers, active, legacy_cache, through_layers, clearance):
     outline_layers = {11, *outline_layers}
     outlines = []
@@ -229,7 +251,7 @@ def _board_regions(records, outline_layers, active, legacy_cache, through_layers
             else:
                 outlines.extend(_regions(record.id, "board_outline", _shape_polygons([record])))
         elif kind == "REGION" and (tags & {"PROHIBIT", "KEEPOUT"} or data.get("prohibitType")):
-            yield from _regions(record.id, "keepout", path_to_polygons_mm(data.get("path")),
+            yield from _regions(record.id, "keepout", path_to_polygons_mm(_region_path(data.get("path")), _COPPER_TOL),
                                 layers=layers, prohibit=_prohibitions(data), locked=bool(data.get("locked")))
         elif kind == "REGION" and "ROUTE_KEEPIN" in tags:
             yield from _regions(record.id, "route_keepin", path_to_polygons_mm(data.get("path")), layers=layers)
@@ -262,7 +284,7 @@ def _board_regions(records, outline_layers, active, legacy_cache, through_layers
         key = record.keyed_id
         parent = pour_records.get(record.payload.get("targetId") or (str(key[1]) if len(key) > 1 else ""))
         if parent is not None:
-            yield from _regions(f"{record.id}:fill", "copper_zone", _pour_polygons(record, legacy_cache),
+            yield from _regions(f"{record.id}:fill", "copper_zone", _pour_polygons(record, legacy_cache, parent),
                                 role="derived_fill", parent_id=parent.id,
                                 input_digest=input_digest,
                                 layers=[parent.payload["layerId"]], net=_text(parent.payload.get("netName")),
@@ -402,7 +424,7 @@ _EPCB_32 = NativeRuleSchema("epcb2", ("3", "2"), tuple(
 
 
 def _routing_defaults(safe, pair):
-    """Read only the verified subset of the 3.2 all-layer triangular layout."""
+    """Read only the verified subset of the 3.2 and 4.1 all-layer triangular layout."""
     fields = {}
     scopes = safe.get("safeSpacing") or []
     if safe.get("isForAll") == "ALL" and len(scopes) == 1:
@@ -435,7 +457,8 @@ def _routing_defaults(safe, pair):
 
 def _native_rules(records, active, edit_version):
     # Legacy unversioned records support named scalar fields only, never positional cells.
-    schema = _EPCB_32 if not edit_version or tuple(edit_version.split(".")[:2]) == _EPCB_32.version else None
+    version = tuple(edit_version.split(".")[:2])
+    schema = _EPCB_32 if not edit_version or version in {_EPCB_32.version, ("4", "1")} else None
     contexts = {}
     for record in records:
         if record.kind != "RULE" or len(record.keyed_id) < 3:
@@ -564,6 +587,8 @@ def _snapshot(active, tracks, vias, geometry, native):
 def infer_layer_operation_policies(layer_stack, snapshot=None, *, explicit_only=False):
     """Keep drill permission independent from track permission on every copper layer."""
     counts = snapshot.source_layer_track_counts if snapshot else {}
+    has_tracks = any(counts.values())
+    reference_reserved = False
     policies = []
     for spec in layer_stack:
         layer = spec.layer_id
@@ -571,11 +596,14 @@ def infer_layer_operation_policies(layer_stack, snapshot=None, *, explicit_only=
         if spec.native_layer_type in {"INNER_PLANE", "PLANE"}:
             route = "forbid"
         elif spec.side == "INNER" and spec.native_layer_type == "SIGNAL" and spec.pour_nets and not explicit_only:
-            if any(counts.values()):
+            if has_tracks:
                 route = "allow" if counts.get(layer) else "forbid"
                 preferred = snapshot.source_layer_non_pour_nets.get(layer, [])
                 provenance = "source_pcb_evidence"
-            else:
+            elif not reference_reserved:
+                # Physical stack order runs from top to bottom. Reserve only
+                # the nearest poured signal layer for the return path.
+                reference_reserved = True
                 route, cost, provenance = "prefer_avoid", 3.0, "inferred_reference_preferred"
         policies.append(LayerOperationPolicyV2(
             layer_id=layer, route_track=route, drill_through="allow", preferred_nets=preferred,
@@ -609,6 +637,7 @@ def load_board_v2(path: str | Path) -> BoardIRv2:
     clearance = MECHANICAL_GAP_MM
     geometry = list(_board_regions(records, outline_layers, active, legacy_cache, through_layers, clearance))
     components = list(_board_components(stream, records, legacy, geometry, active, through_layers, clearance))
+    bind_keepouts(geometry, components, records)
     tracks, vias = _routes(records, legacy, active, native.authorized_blind_spans)
     snapshot = _snapshot(active, tracks, vias, geometry, native)
     plane_nets = defaultdict(set)
@@ -774,6 +803,7 @@ def writeback_v2(pcb_path, placement: PlacementPlanV2, routing: RoutingResultV2,
             moved_components.add(comp.id)
     apply_placement_to_epcb2(stream, PlacementPlan.model_validate(placement.model_dump()))
     changed = _apply_routes(stream, index, records, board, routing, replace_unlocked, moved_components)
+    changed |= write_keepouts(stream, index, records, board, placement, contract, moved_components)
     if clear_unlocked_fills or changed:
         # A lock protects the pour boundary, never the validity of a computed island.
         # Drop every revision so a superseded cache cannot become active again.
@@ -784,7 +814,7 @@ def writeback_v2(pcb_path, placement: PlacementPlanV2, routing: RoutingResultV2,
         and not r.payload.get("locked"))]
     if enable_teardrops and routing.tracks:
         from .teardrops import insert_teardrops
-        insert_teardrops(stream, index, board, placement, routing, contract)
+        insert_teardrops(stream, index, board.with_placed_regions(placement, contract), placement, routing, contract)
     written = RecordStream.parse(stream.to_bytes().decode("utf-8"))
     _, actual = _pcb_records(written)
     if _pin_map(written, actual) != baseline:

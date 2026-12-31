@@ -30,6 +30,16 @@ class DiffPairStageRef(ProtocolModel):
     endpoint_refs: list[TypedEndpointRef] = Field(default_factory=list)
 
 
+class ComponentKeepoutV2(ProtocolModel):
+    """Exclusion area following the placed courtyard. Layer 12 spans all layers."""
+
+    comp_ref: str = Field(min_length=1)
+    layer_ids: list[int] = Field(default_factory=lambda: [12], min_length=1)
+    prohibit_types: list[str] = Field(default_factory=lambda: ["COPPER"], min_length=1)
+    margin_mm: float = Field(default=0.5, ge=0, allow_inf_nan=False)
+    reason: str = ""
+
+
 class AnchorHintV2(ProtocolModel):
     """Absolute pose preference. Fixed placement and mating locks take precedence."""
 
@@ -229,6 +239,7 @@ class Contractv2(ProtocolModel):
     decoupling: list[DecouplingV2Constraint] = Field(default_factory=list)
     layer_policy: LayerPolicyV2 = Field(default_factory=LayerPolicyV2)
     spatial_locks: list[SpatialLockV2] = Field(default_factory=list)
+    component_keepouts: list[ComponentKeepoutV2] = Field(default_factory=list)
     anchor_hints: list[AnchorHintV2] = Field(default_factory=list)
     mobility_policies: list[MobilityPolicy] = Field(default_factory=list)
     net_classes: list[NetClassV2] = Field(default_factory=list)

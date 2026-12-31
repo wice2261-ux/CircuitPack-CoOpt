@@ -30,6 +30,8 @@ class FootprintOutline(ProtocolModel):
 
 
 class GeometryRegion(PhysicalFeature):
+    bound_comp_id: str = ""
+    mutation_policy: Literal["preserve", "replaceable", "derived_rebuildable", "component_bound"] = "replaceable"
     # Source frame is immutable. Routing and audit consume a world projection.
     footprint: FootprintOutline | None = None
     ownership: Literal["imported", "router_generated", "conservative_preview"] = "imported"
@@ -298,13 +300,20 @@ class BoardIRv2(ProtocolModel):
         """Stable pin-net multiset, including unnamed nets and duplicate pad numbers."""
         return sorted((c.id, c.designator, p.pad_number, p.net) for c in self.components for p in c.pads)
 
-    def with_placed_regions(self, placement):
+    def with_placed_regions(self, placement, contract=None):
         """Reproject from the footprint, even after repeated moves or side flips."""
-        if placement is None or not any(r.footprint for r in self.geometry_regions):
+        from ..keepouts import generate_keepouts, managed
+
+        specs = getattr(contract, "component_keepouts", None)
+        if placement is None or not (specs or any(r.footprint or managed(r) for r in self.geometry_regions)):
             return self
         poses = {c.id: c for c in self.components}
         poses.update((p.comp_id, p) for p in placement.poses)
-        return self.model_copy(update={"geometry_regions": [
+        regions = [
             region.projected(poses[region.footprint.comp_id]) if region.footprint else region
             for region in self.geometry_regions
-        ]})
+            if specs is None or not managed(region)
+        ]
+        if specs:
+            regions.extend(generate_keepouts(self, regions, poses, specs))
+        return self.model_copy(update={"geometry_regions": regions})

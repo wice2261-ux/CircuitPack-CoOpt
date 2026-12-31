@@ -160,6 +160,7 @@ def derive_default_contract(board: BoardIR) -> ConstraintContract:
             )
             contract.module_groups.append(group.model_copy(update={"mode": "elastic" if overlap else group.mode}))
         contract.decoupling.extend(source.decoupling)
+        contract.component_keepouts.extend(source.component_keepouts)
         contract.spatial_locks.extend(source.spatial_locks)
         for pair in source.diff_pairs:
             key = (pair.positive_net, pair.negative_net)
@@ -324,11 +325,16 @@ def _run_coopt_v2_pipeline(
     # Unknown changes and newly rigid groups require placement optimization.
     soft_only = _soft_only(contract_v2, agent_summary)
     baseline_scorer = PlacementScorer(PlacementRequestV2(board=working_v2, contract=contract_v2))
-    compare_baseline = (derived_contract and not contract_v2.anchor_hints and not source_audit.overlap_pairs
+    blank_import = not source_v2.tracks and bool(source_audit.out_of_board_comps or source_audit.overlap_pairs)
+    compare_baseline = (derived_contract and not contract_v2.anchor_hints and not blank_import
+                        and not source_audit.overlap_pairs
                         and baseline_scorer.mating_legal({p.comp_id: p for p in base_plan_v2.poses}))
     reuse_baseline = compare_baseline and soft_only and large_preview(working_v2, pour_mode)
     baseline_budget = (min(.75 * time_budget_s, max(.001, time_budget_s - (monotonic() - wall_start)))
                        if reuse_baseline else min(5., max(1., time_budget_s * .12)))
+    if blank_import:
+        # Capture the invalid import for comparison but reserve search for legal sites.
+        baseline_budget = min(.25, baseline_budget)
     base_plan_v1 = IdentityPlacementEngine().place(PlacementRequest(board=board_v1, contract=contract_v1, iteration=0))
     base_route_out = routing_engine.route(RoutingRequestV2(
         board=working_v2, placement=base_plan_v2,

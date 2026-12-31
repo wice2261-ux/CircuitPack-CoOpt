@@ -138,7 +138,7 @@ class RoutingRequestV2(ProtocolModel):
 
     @model_validator(mode="after")
     def project_footprint_regions(self):
-        self.board = self.board.with_placed_regions(self.placement)
+        self.board = self.board.with_placed_regions(self.placement, self.contract)
         return self
 
     def routing_geometry(self):

@@ -9,7 +9,7 @@ from itertools import combinations
 from cpco.engines.geometry import bbox_intersects, component_world_bbox
 from cpco.eprj3.geometry import bbox_from_points
 from cpco.ir import (
-    BBox2D, BoardIR, ComponentInstance, ConstraintContract, DecouplingConstraint,
+    BBox2D, BoardIR, ComponentInstance, ComponentKeepout, ConstraintContract, DecouplingConstraint,
     DiffPairConstraint, LayerPolicyConstraint, ModuleGroupConstraint, NetClassConstraint,
     NeckDownPolicy, PadInstance, SpatialLockConstraint, WidthProfile,
 )
@@ -103,6 +103,26 @@ def classify_component(comp: ComponentInstance) -> str:
             and any(is_ground_net(net) for net in nets)):
         return "POWER_REGULATOR"
     return "IC"
+
+
+_CRYSTAL_LABEL = re.compile(
+    r"CRYSTAL|XTAL|RESONATOR|OSCILLATOR|(?:^|[^A-Z])OSC(?![A-Z])|晶振|谐振器|\d+(?:\.\d+)?\s*[MK]HZ", re.I,
+)
+_OSCILLATOR_NET = re.compile(r"(?:^|[^A-Z])(?:OSC|XTAL|HSE|LSE|CLK[_-]?(?:IN|OUT))", re.I)
+
+
+def _needs_clock_keepout(part: ComponentInstance, role: str) -> bool:
+    """Exclude loading and termination parts even when connected to clock nets."""
+    if role not in {"OSCILLATOR", "IC"} or not 2 <= len(part.pads) <= 6:
+        return False
+    label = " ".join((part.device_title, part.value, part.package))
+    if re.search(r"RESISTOR|CAPACITOR|CONNECTOR|HEADER", label, re.I):
+        return False
+    if _CRYSTAL_LABEL.search(label):
+        return True
+    # Unrecognized parts also fall back to IC in classify_component.
+    return (len(part.pads) <= 4 and not re.match(r"(?:U|IC)\d", part.designator, re.I)
+            and any(_OSCILLATOR_NET.search(net) for net in _nets(part)))
 
 
 def _distance(a: ComponentInstance, b: ComponentInstance) -> float:
@@ -471,6 +491,10 @@ def _constraints(
         policy = "both"
     contract.layer_policy = LayerPolicyConstraint(policy=policy)
     for ref in refs:
+        if _needs_clock_keepout(parts[ref], links.roles[ref]):
+            contract.component_keepouts.append(ComponentKeepout(
+                comp_ref=ref or parts[ref].id, reason="crystal_copper_keepout",
+            ))
         if net := links.decoupling_rail(ref):
             target = links.nearest(ref, (other for other in links.users[net] & members
                                         if links.roles[other] in _DECOUPLING_TARGETS))
@@ -539,8 +563,14 @@ def _module(
 
 
 def _placement_is_unplaced(links: _Connectivity, groups: Iterable[set[str]]) -> bool:
-    """Detect board-wide collisions or several widely scattered unrouted groups."""
+    """Detect off-board imports, board-wide collisions or scattered unrouted groups."""
     boxes = {ref: component_world_bbox(c, c) for ref, c in links.parts.items()}
+    outline = links.board.board_outline_bbox
+    if not links.board.tracks and outline is not None:
+        # Native schematic imports can form a tidy grid entirely outside the outline.
+        outside = sum(not bbox_intersects(body, outline) for body in boxes.values())
+        if outside >= 2 and outside * 4 >= len(boxes):
+            return True
     # An isolated intra-module collision is repaired by relaxing just that
     # group in derive_default_contract. Preserve neighbouring compact packs.
     groups = list(groups)

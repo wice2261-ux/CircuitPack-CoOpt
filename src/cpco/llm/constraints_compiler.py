@@ -15,6 +15,7 @@ from .client import LLMConfig, OpenAICompatibleClient
 
 _LIST_KEYS = {
     "anchor_hints": ("comp_ref",),
+    "component_keepouts": ("comp_ref",),
     "module_groups": ("pack_id",),
     "diff_pairs": ("name",),
     "decoupling": ("cap_ref",),
@@ -68,7 +69,7 @@ def _refs_for_entry(field: str, item: dict) -> tuple[Iterable[str], Iterable[str
         return item["flow_chain"], [item["positive_net"], item["negative_net"]]
     if field == "decoupling":
         return [item["cap_ref"], item["target_ic"]], [item["power_net"]] if item["power_net"] else []
-    if field in {"spatial_locks", "anchor_hints"}:
+    if field in {"spatial_locks", "anchor_hints", "component_keepouts"}:
         return [item["comp_ref"]], []
     return [], item["nets"]
 
@@ -97,6 +98,7 @@ def apply_constraint_patch(
     patch = {field: value for field, value in patch.items() if field in ConstraintContract.model_fields}
     base = (base_contract or ConstraintContract()).model_dump()
     updates = base | patch
+    anchors = anchor_refs(board)
     prior_items = {}
     for field, keys in _LIST_KEYS.items():
         original = {_entry_key(item, keys): item for item in base[field]}
@@ -110,6 +112,9 @@ def apply_constraint_patch(
             if any(value is not None and not isinstance(value, str) for value in key):
                 updates[field] = incoming  # Let Pydantic report the invalid key.
                 break
+            if field == "component_keepouts" and key[0] in anchors:
+                # Preserve unspecified fields when a patch uses the other alias.
+                key = next((k for k in merged if anchors.get(k[0]) == anchors[key[0]]), key)
             merged[key] = merged.get(key, {}) | item
         else:
             updates[field] = list(merged.values())
@@ -125,11 +130,10 @@ def apply_constraint_patch(
         warnings.append(_PIN_WARNING)
     checked["preserve_schematic_pins"] = True
     designators = {component.designator for component in board.components}
-    anchors = anchor_refs(board)
     nets = _board_nets(board)
     for field, keys in _LIST_KEYS.items():
         valid = []
-        known = set(anchors) if field == "anchor_hints" else designators
+        known = set(anchors) if field in {"anchor_hints", "component_keepouts"} else designators
         for item in checked[field]:
             problems = _unknown_refs(*_refs_for_entry(field, item), known, nets)
             if problems:

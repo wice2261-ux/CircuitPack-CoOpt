@@ -32,6 +32,7 @@ from coopt_v2.protocol import (
     AnchorHintV2,
     BBox2D,
     BoardIRv2,
+    ComponentKeepoutV2,
     ComponentPoseV2,
     ConflictWitness,
     Contractv2,
@@ -44,7 +45,7 @@ from coopt_v2.protocol import (
     ZoneHint,
 )
 from coopt_v2.waivers import eligible_passives
-from cpco.pack.clustering import _edge_lock, classify_component
+from cpco.pack.clustering import _edge_lock, classify_component, is_ground_net, is_power_net
 
 from .constraints_compiler import anchor_refs, clamp_anchor
 
@@ -57,6 +58,8 @@ _UPSTREAM_SYSTEM = (
     '{"layer_policy":{"policy":"top_only|prefer_top|both"},'
     '"anchor_hints":[{"comp_ref":"REF","x_mm":20.0,"y_mm":18.0,"radius_mm":4.0,'
     '"angle_deg":0,"lock_rotation":false,"priority":"core|peripheral"}],'
+    '"component_keepouts":[{"comp_ref":"REF","layer_ids":[12],"prohibit_types":["COPPER"],'
+    '"margin_mm":0.5,"reason":"..."}],'
     '"spatial_locks":[{"comp_ref":"REF","lock_type":"board_edge|fixed","edge":"LEFT|RIGHT|TOP|BOTTOM|ANY",'
     '"facing":"OUTWARD|ANY","mating_clearance_mm":0,"allow_courtyard_overhang":false}],'
     '"module_groups":[{"pack_id":"ID","mode":"rigid|elastic"}],'
@@ -71,6 +74,8 @@ _UPSTREAM_SYSTEM = (
     "and oversized/crowded non-template packs elastic. Use board_edge and OUTWARD for edge connectors, "
     "including headers, jacks and switches. Reserve front plug access in mm (zero means infer from shell). "
     "Permit courtyard overhang for an existing shell extending past the board, never for copper. "
+    "Avoid mounting holes. Face local pin_sides (zero rotation, N=+Y, E=+X) toward signal peers. "
+    "Use component_keepouts for moving courtyard exclusions (layer 12 means all layers). "
     "Anchor cores only or supply a rough layout for all components. Use absolute component origins in mm, "
     "optional rotation 0/90/180/270 and nonnegative radius. Edge mating overrides rotation locks."
 )
@@ -179,6 +184,28 @@ def _edge_overhang_mm(board: BoardIRv2, comp, *, shape=None) -> float:
     return round(max(ox0 - minx, oy0 - miny, maxx - ox1, maxy - oy1, 0.0), 3)
 
 
+def _pin_sides(comp) -> dict[str, list[str]]:
+    """Rank signals by pad count on each side of the unrotated footprint."""
+    sides = {key: Counter() for key in "NSEW"}
+    body = comp.courtyard_bbox
+    cx = (body.min_x_mm + body.max_x_mm) / 2 if body else 0
+    cy = (body.min_y_mm + body.max_y_mm) / 2 if body else 0
+    width = max(body.max_x_mm - body.min_x_mm, 1e-6) if body else 1
+    height = max(body.max_y_mm - body.min_y_mm, 1e-6) if body else 1
+    for pad in comp.pads:
+        if not pad.net or is_ground_net(pad.net) or is_power_net(pad.net):
+            continue
+        x, y = (pad.rel_x_mm - cx) / width, (pad.rel_y_mm - cy) / height
+        if abs(x) < 1e-6 and abs(y) < 1e-6:
+            continue
+        if abs(x) > abs(y):
+            side = "E" if x > 0 else "W"
+        else:
+            side = "N" if y > 0 else "S"
+        sides[side][pad.net] += 1
+    return {side: [net for net, _ in counts.most_common(4)] for side, counts in sides.items()}
+
+
 def build_upstream_digest(
     board: BoardIRv2,
     base_contract: Contractv2,
@@ -233,6 +260,8 @@ def build_upstream_digest(
         }
         if comp_min_pitch[comp.id] is not None:
             row["pitch"] = round(comp_min_pitch[comp.id], 3)
+        if len(comp.pads) >= 6:
+            row["pin_sides"] = _pin_sides(comp)
         if any(p.is_through_hole or p.hole_mm for p in comp.pads):
             row["th"] = True
         oh = _edge_overhang_mm(board, comp, shape=shape)
@@ -267,6 +296,12 @@ def build_upstream_digest(
         "copper_layers": board.active_copper_layers,
         "pours": pours,
         "keepouts": keepouts,
+        "component_keepouts": [item.model_dump() for item in base_contract.component_keepouts],
+        "mounting_holes": [
+            {"x_mm": round(v.x_mm, 2), "y_mm": round(v.y_mm, 2),
+             "dia_mm": round(v.diameter_mm, 2), "drill_mm": round(v.drill_mm, 2)}
+            for v in board.vias if not v.net or v.mutation_policy == "preserve"
+        ],
         "schematic": schematic_summary or {},
         "components": [],
         "net_classes": net_classes_digest,
@@ -296,6 +331,12 @@ def build_upstream_digest(
     budget = max_tokens - estimate_tokens(_UPSTREAM_SYSTEM) - estimate_tokens(payload)
     if estimate_tokens(comp_rows) >= budget:
         comp_rows = [{k: v for k, v in row.items() if k not in ("title", "pitch")} for row in comp_rows]
+    if estimate_tokens(comp_rows) >= budget:
+        for row in comp_rows:
+            if "pin_sides" in row:
+                row["pin_sides"] = {side: nets[:2] for side, nets in row["pin_sides"].items()}
+            else:
+                row.pop("angle")
     for row in comp_rows:
         budget -= estimate_tokens(compact(row) + ",")
         if budget <= 0:
@@ -374,6 +415,24 @@ def apply_upstream_semantic_patch(
     known_pairs = {p.name for p in base_contract.diff_pairs}
 
     contract = base_contract.model_copy(deep=True)
+
+    if isinstance(patch.get("component_keepouts"), list):
+        aliases = anchor_refs(board)
+        exclusions = {aliases.get(k.comp_ref, k.comp_ref): k for k in contract.component_keepouts}
+        for item in patch["component_keepouts"]:
+            try:
+                cid = aliases[item["comp_ref"]]
+                previous = exclusions[cid].model_dump() if cid in exclusions else {}
+                keepout = ComponentKeepoutV2.model_validate(previous | item, strict=True)
+                if not set(keepout.layer_ids) <= {12, *board.active_copper_layers}:
+                    raise ValueError("Inactive keepout layer")
+            except (TypeError, KeyError, ValueError):
+                warnings.append(f"Ignored invalid component_keepout: {item}")
+                continue
+            if exclusions.get(cid) != keepout:
+                exclusions[cid] = keepout
+                changes.append(f"component_keepout:{keepout.comp_ref}")
+        contract.component_keepouts = list(exclusions.values())
 
     if isinstance(patch.get("anchor_hints"), list):
         aliases = anchor_refs(board)

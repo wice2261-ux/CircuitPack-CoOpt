@@ -38,7 +38,17 @@ def rectangles(shape):
                 yield part.bounds
 
 
+def preserved_via_bounds(board):
+    """Conservative reservations shared by solver, fallback and local moves."""
+    for via in board.vias:
+        if not via.net or via.mutation_policy == "preserve":
+            radius = max(via.diameter_mm, via.drill_mm)/2 + board.default_clearance_mm
+            yield (via.x_mm-radius, via.y_mm-radius, via.x_mm+radius, via.y_mm+radius)
+
+
 def obstacles(board, contract, outline, cutouts, refs, *, edge_margin=0):
+    for rect in preserved_via_bounds(board):
+        yield rect, None, None, .001  # Both sides, with a micron for solver rounding.
     for shape, margin in ((outline.envelope.difference(outline), edge_margin), (cutouts, max(.001, edge_margin))):
         for rect in rectangles(shape):
             yield rect, None, None, margin

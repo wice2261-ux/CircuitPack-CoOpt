@@ -40,6 +40,7 @@ from coopt_v2.protocol import (
     AnchorHintV2,
     BBox2D as BBox2DV2,
     BoardIRv2,
+    ComponentKeepoutV2,
     ComponentPoseV2,
     ComponentV2,
     Contractv2,
@@ -206,6 +207,7 @@ def contract_v1_to_v2(board_v2: BoardIRv2, contract: ConstraintContract, *, deri
         ))
 
     anchors = [AnchorHintV2(**hint.model_dump()) for hint in contract.anchor_hints]
+    keepouts = [ComponentKeepoutV2(**item.model_dump()) for item in contract.component_keepouts]
     if derived:
         # Preserve inferred-rule provenance and let the resolver infer intermediate
         # pair stages only for defaults. Explicit contracts retain their intent.
@@ -213,6 +215,8 @@ def contract_v1_to_v2(board_v2: BoardIRv2, contract: ConstraintContract, *, deri
         from coopt_v2.planner.mating import resolve_edge_locks
         resolved.spatial_locks = resolve_edge_locks(board_v2, spatial_locks)
         resolved.anchor_hints = anchors
+        if keepouts:
+            resolved.component_keepouts = keepouts
         return resolved
 
     raw = Contractv2(
@@ -223,6 +227,7 @@ def contract_v1_to_v2(board_v2: BoardIRv2, contract: ConstraintContract, *, deri
         layer_policy=LayerPolicyV2(**contract.layer_policy.model_dump()),
         spatial_locks=spatial_locks,
         anchor_hints=anchors,
+        component_keepouts=keepouts,
         net_classes=[NetClassV2(**nc.model_dump()) for nc in contract.net_classes],
         notes=list(contract.notes),
     )

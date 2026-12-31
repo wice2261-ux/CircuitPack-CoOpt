@@ -123,6 +123,11 @@ def resolve_contract_v2(board: BoardIRv2, legacy_contract=None) -> tuple[Contrac
         comp = by_id.get(policy.comp_id) or lookup(policy.comp_ref, "Mobility policy")
         policy.comp_id = comp.id if comp else ""
 
+    contract.component_keepouts = [
+        rule for rule in contract.component_keepouts
+        if lookup(rule.comp_ref, "Component keepout") is not None
+    ]
+
     endpoints = [check_typed(e) for e in contract.endpoint_refs]
     for pair in contract.diff_pairs:
         if derived and board.native_rules:

@@ -8,7 +8,7 @@ from time import monotonic
 from typing import TYPE_CHECKING, NamedTuple
 
 from ..protocol.rules import routable_layers
-from .._geometry import pad_center_world, pose_digest
+from .._geometry import courtyard_world, pad_center_world, pose_digest
 from .._timing import accumulate, measure
 from ..eval import AuditReportV2, audit_board_v2
 from ..eval._manufacturing import digest
@@ -435,7 +435,6 @@ def _docket_board(board, plan):
 
 def _joint_shifts(board, rotated, members, vector, step):
     """Try edge push-in, a separating displacement and witness repulsion."""
-    from .._geometry import courtyard_world
     from ..placer.micro_perturb import _separate
 
     poses = pose_map(board, rotated)
@@ -471,6 +470,53 @@ def large_preview(board, mode):
 
 def repair_cap(board, mode):
     return 10. if large_preview(board, mode) else 2.
+
+
+def _spread_trials(best, request, cutoff):
+    """Free a via lane near the components with the most stranded terminals."""
+    from shapely.ops import nearest_points
+    from .._geometry import courtyard_world
+
+    board, contract = request.board, request.contract
+    poses = pose_map(board, best.placement)
+    missing = set(best.audit.unconnected_endpoints)
+    failed = defaultdict(list)
+    for c in board.components:
+        counts = Counter(p.pad_number for p in c.pads)
+        for j, p in enumerate(c.pads):
+            label = f"{c.designator}.{p.pad_number}"
+            if counts[p.pad_number] > 1:
+                label += f"/{p.pad_id or j}"
+            if label in missing:
+                failed[c.id].append((p.net, pad_center_world(p, poses[c.id])))
+    movable = {i: members for _, members in movable_blocks(board, contract) for i in members}
+    shapes = {c.id: courtyard_world(c, poses[c.id]) for c in board.components}
+    pitch = board.default_via_diameter_mm + 2 * board.default_clearance_mm
+    for i in sorted(failed, key=lambda key: (-len(failed[key]), key))[:4]:
+        if monotonic() >= cutoff:
+            break
+        # Push the nearest blocking neighbour first. A fixed neighbour instead
+        # requires shifting the failed endpoint's own block in the opposite direction.
+        nearby = sorted((min(shape.distance(pt) for _, pt in failed[i]), j)
+                        for j, shape in shapes.items() if poses[i].layer == poses[j].layer
+                        and j != i and j not in movable.get(i, ()))
+        for _, j in nearby[:2]:
+            a, b = nearest_points(shapes[i], shapes[j])
+            dx, dy = b.x-a.x, b.y-a.y
+            if hypot(dx, dy) < 1e-6:
+                dx, dy = poses[j].x_mm-poses[i].x_mm, poses[j].y_mm-poses[i].y_mm
+            length = hypot(dx, dy)
+            if not length:
+                continue
+            for ref, sign in ((j, 1), (i, -1)):
+                if ref not in movable:
+                    continue
+                for factor in (1., .5):
+                    if monotonic() >= cutoff:
+                        return
+                    scale = sign * pitch * factor / length
+                    plan = translate(best.placement, movable[ref], dx*scale, dy*scale)
+                    yield Trial("spread_escape", plan, {n for n, _ in failed[i]}, best.rigid_edge_unlocks)
 
 
 class CounterfactualOrchestratorV2:
@@ -952,6 +998,16 @@ class CounterfactualOrchestratorV2:
     def _shortlist(self, best, request, top, counts, active, advisor, tabu, key, cutoff, stop):
         step = .5 ** min(3, request.iteration - 1)
         scorer = PlacementScorer(request)
+        if (not request.board.tracks and len(request.board.components) >= 32
+                and request.target_nets is None and best.audit.unconnected_endpoints
+                and not request.ablation.get("ablate_force_push")
+                and not any(item["round"] == request.iteration for item in best.scheduling)):
+            # The normal preview can reproduce the initial anchor packing or
+            # spend the entire slice solving it. Reserve one slot for a new pose.
+            proposals = _spread_trials(best, request, cutoff)
+            checked = self._checked(best, request, top, active, key, tabu, scorer, proposals, cutoff)
+            if checked:
+                return checked[:self.candidate_limit], None, scorer, None
         actions = self._candidates(best, request, top, counts, step, active)
         checked = self._checked(best, request, top, active, key, tabu, scorer, actions, cutoff)
         face_scores = {
@@ -1249,6 +1305,14 @@ class CounterfactualOrchestratorV2:
             if linked & nets:
                 nets |= linked
         nets &= active
+        if trial.action == "spread_escape" and moved:
+            # Preserve distant bus trunks and plane fanout. Include both
+            # poses so displaced lands can reconnect at the window boundary.
+            bounds = [courtyard_world(c, poses[c.id]).bounds for c in board.components
+                      if c.id in moved for poses in (original, new_poses)]
+            x, y, u, v = zip(*bounds)
+            reach = 5 * (board.default_via_diameter_mm + 2 * board.default_clearance_mm)
+            return nets, BBox2D.from_bounds((min(x)-reach, min(y)-reach, max(u)+reach, max(v)+reach))
         if trial.action == "force_push_2d":
             # Redistribute all lanes sharing this throat end to end. Local
             # repair can retain the previous spine at its old centreline.
@@ -1264,7 +1328,8 @@ class CounterfactualOrchestratorV2:
                 return nets, BBox2D.from_bounds((cx - 6, cy - 6, cx + 6, cy + 6))
         points = [(pose.x_mm, pose.y_mm) for pose in (*original.values(), *trial.placement.poses)
                   if pose.comp_id in moved]
-        points.extend((comp.x_mm, comp.y_mm) for comp in board.components if any(p.net in nets for p in comp.pads))
+        points.extend((new_poses[comp.id].x_mm, new_poses[comp.id].y_mm)
+                      for comp in board.components if any(p.net in nets for p in comp.pads))
         routing = best.routing.result
         for track in routing.tracks:
             if track.net in nets:

@@ -57,7 +57,7 @@ if (!tabId || !await eda.dmt_EditorControl.waitForDocumentReady(tabId))
 
 @contextmanager
 def ready_session(cli: LcedaCli, project: Path, root: Path,
-                  timeout_s: float) -> Iterator[Callable[[str], Any]]:
+                  timeout_s: float, *, ready_script: str = _READY) -> Iterator[Callable[[str], Any]]:
     """Run the readiness check and first operation in one editor invocation."""
     if not math.isfinite(timeout_s) or timeout_s <= 0:
         raise ValueError("Expected a positive finite timeout")
@@ -66,7 +66,7 @@ def ready_session(cli: LcedaCli, project: Path, root: Path,
     if not session:
         raise LcedaCliError("No headless lceda-pro session returned")
     try:
-        prefix = _READY
+        prefix = ready_script
 
         def invoke(code: str) -> Any:
             nonlocal prefix
