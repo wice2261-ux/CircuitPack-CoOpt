@@ -6,7 +6,7 @@ from time import monotonic
 
 from shapely.geometry import box
 
-from .._geometry import courtyard_world, footprint_to_world
+from .._geometry import courtyard_world, footprint_to_world, silkscreen_overlaps
 from ..planner.channel_graph import _rules
 from ..planner.placement import component_refs, pose_map, resolve_mobility_policies
 from ..planner.topology import _port_map
@@ -84,6 +84,7 @@ def local_exact_candidates(request, best, witness, stop):
                                            local_window=window))
     region = box(*window.bounds)
     components = {c.id: c for c in board.components}
+    previous_overlaps = silkscreen_overlaps(components, before)
     gates = []
     for block in _blocks(local, component_refs(board), pose_map(board, None), before, set()):
         if monotonic() >= deadline:
@@ -133,6 +134,8 @@ def local_exact_candidates(request, best, witness, stop):
         scope.exclusions.append(_positions(poses, scope.members))
         moved = {i for i in poses if poses[i] != before[i]}
         if not moved <= scope.members or monotonic() >= deadline:
+            continue
+        if silkscreen_overlaps(components, poses, moved) - previous_overlaps:
             continue
         if any(not region.covers(courtyard_world(components[i], poses[i])) or
                any(not region.covers(footprint_to_world(p.local_copper(), poses[i]))

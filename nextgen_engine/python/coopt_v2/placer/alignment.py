@@ -4,7 +4,7 @@ from collections import defaultdict
 from itertools import pairwise
 from statistics import mean
 
-from .._geometry import courtyard_world
+from .._geometry import courtyard_world, silkscreen_overlaps
 from ..eval import audit_board_v2
 from ..planner.placement import PlacementScorer, component_refs, fixed_components, pose_map
 from ..planner.topology import _group_anchor, evaluate_port_inversions
@@ -132,6 +132,8 @@ def apply_tex_box_glue_alignment(board: BoardIRv2, placement: PlacementPlanV2, c
                 *(d if d is not None else float("inf") for d in lengths))
 
     best = placement
+    components = {c.id: c for c in board.components}
+    base_ink = silkscreen_overlaps(components, pose_map(board, best))
     quality = optical_alignment_score(board, best, contract)
     costs = None
     for axis in (0, 1):
@@ -143,8 +145,11 @@ def apply_tex_box_glue_alignment(board: BoardIRv2, placement: PlacementPlanV2, c
             score = optical_alignment_score(board, trial, contract)
             if score <= quality + 1e-9 or not scorer.legal(trial, unlocks):
                 continue
+            if silkscreen_overlaps(components, pose_map(board, trial), set(ids)) - base_ink:
+                continue
             costs = costs or metrics(best)
             new = metrics(trial)
             if new[0] == 0 and all(a <= b + 1e-9 for a, b in zip(new, costs, strict=True)):
                 best, quality, costs = trial, score, new
+                base_ink = silkscreen_overlaps(components, pose_map(board, best))
     return best

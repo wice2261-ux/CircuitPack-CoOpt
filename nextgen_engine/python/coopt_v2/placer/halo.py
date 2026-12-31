@@ -8,6 +8,10 @@ from ..protocol import BoardIRv2, Contractv2
 
 
 def compute_routing_halos_mm(board: BoardIRv2, contract: Contractv2) -> dict[str, float]:
+    return routing_halos_and_guard_owners(board, contract)[0]
+
+
+def routing_halos_and_guard_owners(board: BoardIRv2, contract: Contractv2) -> tuple[dict[str, float], set[str]]:
     widths = {net: cls.width_mm for cls in contract.net_classes for net in cls.nets}
     for pair in contract.diff_pairs:
         for net in (pair.positive_net, pair.negative_net):
@@ -38,4 +42,22 @@ def compute_routing_halos_mm(board: BoardIRv2, contract: Contractv2) -> dict[str
         if roomy and len(c.pads) >= 12:
             halo = 1.5 + .5 * halo
         halos[c.id] = round(halo, 3)
-    return halos
+    guards = set()
+    if roomy:
+        refs = {c.designator: c.id for c in board.components}
+        refs.update((c.id, c.id) for c in board.components)
+
+        def reserve(ref, types, margin):
+            owner = refs.get(ref)
+            if owner is None or not any(t.upper() == "COPPER" for t in types):
+                return
+            guards.add(owner)
+            guard_halo = max(1.5, margin + board.default_via_diameter_mm + board.default_clearance_mm + .40)
+            halos[owner] = max(halos[owner], round(guard_halo, 3))
+
+        for spec in contract.component_keepouts:
+            reserve(spec.comp_ref, spec.prohibit_types, spec.margin_mm)
+        for region in board.geometry_regions:
+            if region.kind == "keepout" and region.bound_comp_id:
+                reserve(region.bound_comp_id, region.prohibit_types, .5)
+    return halos, guards

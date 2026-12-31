@@ -154,7 +154,7 @@ def test_footprint_obstacles_follow_placement_and_protect_all_layers():
 
     source = Path(__file__).resolve().parents[1] / "benchmarks/boards/BoardC_IMU_4L/pcb/PCB1.epcb2"
     board = clear_unlocked_routing(load_board_v2(source))
-    obstacles = [r for r in board.geometry_regions if r.footprint]
+    obstacles = [r for r in board.geometry_regions if r.footprint and r.feature_role == "mechanical_obstacle"]
     assert len(obstacles) == 2
     left, right = sorted(obstacles, key=lambda r: r.polygon.centroid.x)
     assert left.polygon.centroid.coords[0] == pytest.approx((35.244547, 5.684510), abs=1e-4)

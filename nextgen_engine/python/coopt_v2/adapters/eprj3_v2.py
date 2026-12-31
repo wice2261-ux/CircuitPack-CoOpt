@@ -8,7 +8,7 @@ from math import cos, isclose, sin, tau
 from pathlib import Path
 
 from shapely import affinity
-from shapely.geometry import LineString, box
+from shapely.geometry import LineString, Polygon, box
 from shapely.ops import polygonize, unary_union
 
 from cpco.eprj3.reader import (
@@ -23,7 +23,7 @@ from cpco.spi import PlacementPlan, RoutingResult
 from .._geometry import arc_points
 from ..keepouts import bind_keepouts, write_keepouts
 from ..protocol import (
-    BoardIRv2, ComponentV2, GeometryRegion, PadV2, PlacementPlanV2,
+    BBox2D, BoardIRv2, ComponentV2, GeometryRegion, PadV2, PlacementPlanV2,
     RoutingResultV2, TrackV2, ViaV2,
 )
 from ..protocol.board import FootprintOutline
@@ -291,6 +291,30 @@ def _board_regions(records, outline_layers, active, legacy_cache, through_layers
                                 locked=bool(parent.payload.get("locked")))
 
 
+def _silkscreen_bbox(shapes):
+    """Printed body strokes only. Text placement is independent of the package."""
+    geoms = []
+    for record in shapes:
+        data = record.payload
+        if data.get("layerId") not in (3, 4) or record.kind in {"ATTR", "STRING", "TEXT"}:
+            continue
+        if record.kind in {"LINE", *_ARC_RECORDS}:
+            contours = [(_segment_points(record, _TOL), True)]
+        elif data.get("path"):
+            contours = path_contours_mm(data["path"], _TOL)
+        else:
+            continue
+        radius = max(mil_to_mm(data.get("width") or data.get("lineWidth") or 0) / 2, .02)
+        for pts, _ in contours:
+            if len(pts) >= 2:
+                geoms.append(LineString(pts).buffer(radius))
+            if record.kind == "FILL" and len(pts) >= 3:
+                fill = Polygon(pts)
+                if fill.is_valid:
+                    geoms.append(fill)
+    return BBox2D.from_bounds(unary_union(geoms).bounds) if geoms else None
+
+
 def _courtyard_record(record):
     return record.payload.get("layerId") == 48 or record.payload.get("polyType") == "COURTYARD"
 
@@ -373,6 +397,7 @@ def _board_components(stream, records, legacy, geometry, active, through_layers,
     devices = _library(stream, "DEVICE")
     source = {r.id: r for r in records if r.kind == "COMPONENT"}
     courtyard_cache = {}
+    silkscreen_cache = {}
     for comp in legacy.components:
         record = source[comp.id]
         fields = _component_attrs(record, attrs[comp.id])
@@ -385,6 +410,7 @@ def _board_components(stream, records, legacy, geometry, active, through_layers,
             if shape.kind in {"FILL", "REGION"}:
                 geometry.extend(_obstacles(shape, active, through_layers, clearance, comp))
         if footprint_id not in courtyard_cache:
+            silkscreen_cache[footprint_id] = _silkscreen_bbox(shapes)
             polygons = _shape_polygons(r for r in shapes if _courtyard_record(r))
             courtyard = unary_union([item.polygon for item in polygons])
             courtyard_cache[footprint_id] = [
@@ -403,6 +429,7 @@ def _board_components(stream, records, legacy, geometry, active, through_layers,
                                 comp.layer))
         yield ComponentV2(
             **comp.model_dump(exclude={"courtyard_bbox", "pads"}), pads=pads,
+            silkscreen_bbox=silkscreen_cache[footprint_id],
             courtyard_parts_mm=parts, courtyard_source="footprint" if parts else "pad_envelope",
         )
 
@@ -778,7 +805,8 @@ def _apply_routes(stream, index, records, board, routing, replace_unlocked, move
 
 
 def writeback_v2(pcb_path, placement: PlacementPlanV2, routing: RoutingResultV2, output_path, *,
-                 replace_unlocked=True, clear_unlocked_fills=False, enable_teardrops=True, contract=None):
+                 replace_unlocked=True, clear_unlocked_fills=False, enable_teardrops=True, contract=None,
+                 enable_stitch_vias=False, enable_crystal_guard=False):
     """Apply poses and copper atomically after checking the serialized pin-net identity."""
     pcb_path, output_path = Path(pcb_path), Path(output_path)
     if pcb_path.suffix.lower() != ".epcb2":
@@ -804,11 +832,52 @@ def writeback_v2(pcb_path, placement: PlacementPlanV2, routing: RoutingResultV2,
     apply_placement_to_epcb2(stream, PlacementPlan.model_validate(placement.model_dump()))
     changed = _apply_routes(stream, index, records, board, routing, replace_unlocked, moved_components)
     changed |= write_keepouts(stream, index, records, board, placement, contract, moved_components)
-    if clear_unlocked_fills or changed:
+
+    def clear_fills():
         # A lock protects the pour boundary, never the validity of a computed island.
         # Drop every revision so a superseded cache cannot become active again.
         remove = {(r.kind, r.id) for r in records if r.kind == "POURED"}
         stream.records[:] = [r for r in stream.records if r.doc_index != index or (r.kind, r.id) not in remove]
+
+    stale = {(r.kind, r.id) for r in stream.active_records(index)
+             if r.kind in {"VIA", "LINE"} and r.id.startswith(("cpco_sv_", "cpco_cg_"))
+             and not r.payload.get("locked")}
+    if clear_unlocked_fills or changed or stale:
+        clear_fills()
+    if stale:
+        stream.records[:] = [r for r in stream.records if r.doc_index != index or (r.kind, r.id) not in stale]
+
+    # Work on a private inventory so later passes see every surviving obstacle
+    # and newly generated primitive, without changing the solver's result.
+    if enable_crystal_guard or enable_stitch_vias or stale:
+        from .stitching import insert_crystal_guards, insert_stitching_vias
+
+        retained = stream.active_records(index)
+        active = {r.id for r in retained}
+        requested = any(i.id in active for i in (*routing.tracks, *routing.vias))
+        routing = routing.model_copy(update={
+            field: list({i.id: i for i in (*getattr(board, field), *getattr(routing, field))
+                         if i.id in active}.values()) for field in ("tracks", "vias")
+        })
+        # The solver invalidates all derived copper on a route change. Native
+        # tapers that actually survive writeback still need clearance.
+        tapers = {r.id for r in retained if r.kind == "TEARDROP"
+                  and (r.payload.get("locked") or not r.id.startswith("cpco_td_"))}
+        regions = []
+        for region in board.geometry_regions:
+            if region.feature_role == "derived_teardrop":
+                if region.region_id not in tapers and region.region_id.rpartition(":")[0] not in tapers:
+                    continue
+                region = region.model_copy(update={"feature_role": "fixed_copper"})
+            regions.append(region)
+        board = board.model_copy(update={"geometry_regions": regions})
+        added = 0
+        if requested and enable_crystal_guard:
+            added += insert_crystal_guards(stream, index, board, placement, routing, contract)
+        if requested and enable_stitch_vias:
+            added += insert_stitching_vias(stream, index, board, placement, routing, contract)
+        if added and not (clear_unlocked_fills or changed or stale):
+            clear_fills()
     stream.records[:] = [r for r in stream.records if not (
         r.doc_index == index and r.kind == "TEARDROP" and r.id.startswith("cpco_td_")
         and not r.payload.get("locked"))]

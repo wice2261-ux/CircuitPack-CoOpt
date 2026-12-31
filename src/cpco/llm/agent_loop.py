@@ -89,6 +89,9 @@ _UPSTREAM_SYSTEM = (
     "Permit courtyard overhang for an existing shell extending past the board, never for copper. "
     "Avoid mounting holes. Face local pin_sides (zero rotation, N=+Y, E=+X) toward signal peers. "
     "Use component_keepouts for moving courtyard exclusions (layer 12 means all layers). "
+    "For stress- or field-sensitive MEMS sensors such as barometers and magnetometers, emit "
+    'component_keepouts with "layer_ids":[12],"prohibit_types":["VIA"],"margin_mm":0.0 '
+    "to forbid vias under the sensor body while keeping outer fanout open. "
     "Anchor cores only or supply a rough layout for all components. Use absolute component origins in mm, "
     "optional rotation 0/90/180/270 and nonnegative radius. Edge mating overrides rotation locks."
 )
@@ -561,19 +564,23 @@ def apply_upstream_semantic_patch(
 
     if isinstance(patch.get("component_keepouts"), list):
         aliases = anchor_refs(board)
-        exclusions = {aliases.get(k.comp_ref, k.comp_ref): k for k in contract.component_keepouts}
+        exclusions = {(aliases.get(k.comp_ref, k.comp_ref), tuple(sorted(p.upper() for p in k.prohibit_types))): k
+                      for k in contract.component_keepouts}
         for item in patch["component_keepouts"]:
             try:
                 cid = aliases[item["comp_ref"]]
-                previous = exclusions[cid].model_dump() if cid in exclusions else {}
+                spec = ComponentKeepoutV2.model_validate(item, strict=True)
+                key = cid, tuple(sorted(p.upper() for p in spec.prohibit_types))
+                previous = exclusions[key].model_dump() if key in exclusions else {}
                 keepout = ComponentKeepoutV2.model_validate(previous | item, strict=True)
+                keepout.prohibit_types = [p.upper() for p in keepout.prohibit_types]
                 if not set(keepout.layer_ids) <= {12, *board.active_copper_layers}:
                     raise ValueError("Inactive keepout layer")
             except (TypeError, KeyError, ValueError):
                 warnings.append(f"Ignored invalid component_keepout: {item}")
                 continue
-            if exclusions.get(cid) != keepout:
-                exclusions[cid] = keepout
+            if exclusions.get(key) != keepout:
+                exclusions[key] = keepout
                 changes.append(f"component_keepout:{keepout.comp_ref}")
         contract.component_keepouts = list(exclusions.values())
 

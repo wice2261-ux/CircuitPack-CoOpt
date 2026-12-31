@@ -8,7 +8,7 @@ from time import monotonic
 from typing import TYPE_CHECKING, NamedTuple
 
 from ..protocol.rules import routable_layers
-from .._geometry import courtyard_world, pad_center_world, pose_digest
+from .._geometry import courtyard_world, pad_center_world, pose_digest, silkscreen_overlaps
 from .._timing import accumulate, measure
 from ..eval import AuditReportV2, audit_board_v2
 from ..eval._manufacturing import digest
@@ -433,6 +433,27 @@ def _docket_board(board, plan):
     ]})
 
 
+def _silkscreen_guard(board, placement):
+    """Reuse the incumbent overlap set across a batch of proposals."""
+    components = {c.id: c for c in board.components if c.silkscreen_bbox is not None}
+    original = pose_map(board, placement)
+    base_ink = None
+
+    def allowed(plan):
+        nonlocal base_ink
+        if plan is placement or len(components) < 2:
+            return True
+        poses = pose_map(board, plan)
+        moved = {i for i in components if poses[i] != original[i]}
+        if not moved:
+            return True
+        if base_ink is None:
+            base_ink = silkscreen_overlaps(components, original)
+        return not (silkscreen_overlaps(components, poses, moved) - base_ink)
+
+    return allowed
+
+
 def _joint_shifts(board, rotated, members, vector, step):
     """Try edge push-in, a separating displacement and witness repulsion."""
     from ..placer.micro_perturb import _separate
@@ -665,7 +686,8 @@ class CounterfactualOrchestratorV2:
                         entry["cluster"] = key
                     best.benders_cuts.extend(result.cuts_added)
                     request.benders_cuts = list(best.benders_cuts)
-                    if result.audit is not best.audit:
+                    if (result.audit is not best.audit
+                            and _silkscreen_guard(board, best.placement)(result.placement)):
                         improved = Trial("scoped_master_slave", result.placement, unlocks=best.rigid_edge_unlocks)
                         best.working_branch = Solution(result.placement, result.routing, result.audit,
                                                        improved.unlocks)
@@ -852,10 +874,12 @@ class CounterfactualOrchestratorV2:
         deadline = min(stop, monotonic() + cap)
         action = "local_exact_coupled"
         scorer = PlacementScorer(request)
+        ink_ok = _silkscreen_guard(request.board, best.placement)
         for plan, nets, window in local_exact_candidates(request, best, top, deadline):
             if not budget_left() or deadline - monotonic() < .002:
                 break
-            if not nets or not scorer.legal(plan, best.rigid_edge_unlocks, source_audit=best.source_audit):
+            if (not nets or not ink_ok(plan)
+                    or not scorer.legal(plan, best.rigid_edge_unlocks, source_audit=best.source_audit)):
                 continue
             try:
                 with dispatch_deadline(deadline):
@@ -905,10 +929,13 @@ class CounterfactualOrchestratorV2:
 
     def _checked(self, base, request, witness, active, key, tabu, scorer, actions, cutoff, *, followup=False):
         checked, seen, legal_cache = [], set(), {}
+        ink_ok = _silkscreen_guard(request.board, base.placement)
         for trial in actions:
             if monotonic() >= cutoff and (checked or followup):
                 break
             if followup and trial.placement.poses == base.best_safe_partial.placement.poses:
+                continue
+            if not ink_ok(trial.placement):
                 continue
             digest_pose = pose_digest(trial.placement.poses)
             legal_key = (digest_pose, tuple(sorted(trial.unlocks)))
@@ -968,6 +995,7 @@ class CounterfactualOrchestratorV2:
             unlocks = best.rigid_edge_unlocks
             token = (None, pose_digest(plan.poses), nets, False, tuple(sorted(unlocks)))
             if (plan.poses == seed.poses or token in tabu or monotonic() >= stop
+                    or not _silkscreen_guard(board, best.placement)(plan)
                     or not scorer.legal(plan, unlocks, source_audit=best.source_audit)):
                 continue
             remaining = stop - monotonic()
@@ -1111,6 +1139,9 @@ class CounterfactualOrchestratorV2:
             except NoLegalPlacement:
                 entry["rejection_reason"] = "no_legal_placement"
                 return None
+            if not _silkscreen_guard(board, best.placement)(plan):
+                entry["rejection_reason"] = "new_silkscreen_overlap"
+                return None
         remaining = deadline - monotonic()
         if remaining <= 0:
             entry["rejection_reason"] = "timeout"
@@ -1234,6 +1265,7 @@ class CounterfactualOrchestratorV2:
             break
         quote_by_id = {quote.comp_id: quote for quote in best.routing.feedback.relocation_quotes
                        if quote.witness_signature == witness.signature}
+        ink_ok = _silkscreen_guard(board, plan)
         joint_count = probes = 0
         for group, members in cfg:
             ref = refs.get(group.anchor_ref) if group else None
@@ -1250,8 +1282,9 @@ class CounterfactualOrchestratorV2:
                     rotations = [rotate_rigid_group(board, plan, group, angle) if group else
                                  rotate_component(plan, min(members), angle) for angle in (90, 180, 270)]
                 for rotated in rotations:
-                    candidates.append(Trial("rotate_rigid_group" if group else "rotate_component",
-                                            rotated, unlocks=unlocks))
+                    if ink_ok(rotated):
+                        candidates.append(Trial("rotate_rigid_group" if group else "rotate_component",
+                                                rotated, unlocks=unlocks))
                     if joint_count >= 3 or probes >= 12:
                         continue
                     for sx, sy in _joint_shifts(board, rotated, members, (dx, dy), step):
@@ -1259,7 +1292,7 @@ class CounterfactualOrchestratorV2:
                             break
                         probes += 1
                         candidate = translate(rotated, members, sx, sy)
-                        if scorer.legal(candidate, unlocks, source_audit=best.source_audit):
+                        if ink_ok(candidate) and scorer.legal(candidate, unlocks, source_audit=best.source_audit):
                             action = "translate_and_rotate_group" if group else "translate_and_rotate_component"
                             candidates.append(Trial(action, candidate, nets, unlocks))
                             joint_count += 1
@@ -1267,8 +1300,9 @@ class CounterfactualOrchestratorV2:
             norm = hypot(dx, dy)
             if norm:
                 shifted = translate(plan, members, step * dx / norm, step * dy / norm)
-                candidates.append(Trial("translate_rigid_group" if group else "relocate_passive",
-                                        shifted, nets, unlocks))
+                if ink_ok(shifted):
+                    candidates.append(Trial("translate_rigid_group" if group else "relocate_passive",
+                                            shifted, nets, unlocks))
         return candidates
 
     @staticmethod

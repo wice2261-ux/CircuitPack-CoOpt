@@ -232,7 +232,8 @@ def _coopt_cli(args: argparse.Namespace) -> tuple[dict, str]:
         raise ValueError("--validate requires --out-dir or --write-back")
     report = run_coopt_project(
         args.project_path, contract_path=args.constraints, placement_engine_spec=args.placement_engine,
-        config=CoOptConfig(enable_teardrops=args.teardrops),
+        config=CoOptConfig(enable_teardrops=args.teardrops, enable_stitch_vias=args.stitch_vias,
+                           enable_crystal_guard=args.crystal_guard),
         routing_engine_spec=args.routing_engine, max_iterations=args.iterations, out_dir=args.out_dir,
         write_back=args.write_back, replace_unlocked_routes=not args.keep_existing_routes,
         emit_report_html=not args.no_report, run_validate=args.validate, run_native_drc=args.native_drc,
@@ -402,6 +403,10 @@ def _parser() -> argparse.ArgumentParser:
     coopt.add_argument("--write-back", action="store_true")
     coopt.add_argument("--teardrops", action=argparse.BooleanOptionalAction, default=True,
                        help="Generate native copper tapers on clear router exits (default on)")
+    coopt.add_argument("--stitch-vias", action=argparse.BooleanOptionalAction, default=True,
+                       help="Anchor open ground pour islands with stitching vias (default on)")
+    coopt.add_argument("--crystal-guard", action=argparse.BooleanOptionalAction, default=True,
+                       help="Add ground via fences and guard traces around crystal keepouts (default on)")
     coopt.add_argument("--keep-existing-routes", action="store_true")
     coopt.add_argument("--no-report", action="store_true")
     coopt.add_argument("--validate", action="store_true")

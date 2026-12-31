@@ -182,6 +182,7 @@ class ComponentV2(ProtocolModel):
     courtyard_polygon_mm: Ring = Field(default_factory=list)
     courtyard_bbox: BBox2D = Field(default_factory=lambda: BBox2D.from_bounds((0, 0, 0, 0)))
     courtyard_source: Literal["footprint", "pad_envelope"] = "pad_envelope"
+    silkscreen_bbox: BBox2D | None = None
     # Preserve holes and disconnected footprint contours when there is more than one ring.
     courtyard_parts_mm: list[tuple[Ring, list[Ring]]] = Field(default_factory=list)
     pads: list[PadV2] = Field(default_factory=list)

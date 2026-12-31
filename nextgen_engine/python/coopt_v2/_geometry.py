@@ -5,7 +5,8 @@ import json
 import math
 
 from shapely import affinity
-from shapely.geometry import Point, Polygon
+from shapely.geometry import Point, Polygon, box
+from shapely.strtree import STRtree
 from shapely.ops import unary_union
 
 from .protocol import ComponentPoseV2, ComponentV2, PadV2
@@ -58,6 +59,31 @@ def courtyard_world(comp: ComponentV2, pose: ComponentPoseV2):
         if comp.courtyard_parts_mm else Polygon(comp.courtyard_polygon_mm)
     )
     return footprint_to_world(geometry, pose)
+
+
+def silkscreen_world(comp: ComponentV2, pose: ComponentPoseV2):
+    if comp.silkscreen_bbox is None:
+        return None
+    return footprint_to_world(box(*comp.silkscreen_bbox.bounds), pose)
+
+
+def packing_footprint_world(comp: ComponentV2, pose: ComponentPoseV2, *, include_silkscreen: bool = True):
+    body = courtyard_world(comp, pose)
+    silk = silkscreen_world(comp, pose) if include_silkscreen else None
+    return unary_union([body, silk]) if silk is not None else body
+
+
+def silkscreen_overlaps(components, poses, moved=None):
+    """Check exact boxes after reconstructing sub-micron rigid offsets."""
+    ids = [i for i, c in components.items() if c.silkscreen_bbox is not None]
+    if len(ids) < 2:
+        return set()
+    boxes = [silkscreen_world(components[i], poses[i]) for i in ids]
+    tree = STRtree(boxes)
+    return {(ids[i], ids[j]) for i, shape in enumerate(boxes) for j in tree.query(shape)
+            if i < j and poses[ids[i]].layer == poses[ids[j]].layer
+            and (moved is None or ids[i] in moved or ids[j] in moved)
+            and shape.intersection(boxes[j]).area > 1e-9}
 
 
 def pad_center_world(pad: PadV2, pose: ComponentPoseV2) -> Point:

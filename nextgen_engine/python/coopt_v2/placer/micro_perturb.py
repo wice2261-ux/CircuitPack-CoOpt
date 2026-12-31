@@ -9,7 +9,7 @@ from shapely.geometry import LineString, MultiPoint, Point
 from shapely.geometry.polygon import orient
 from shapely.ops import nearest_points
 
-from .._geometry import courtyard_world, footprint_to_world, pad_center_world
+from .._geometry import courtyard_world, footprint_to_world, pad_center_world, silkscreen_overlaps
 from ..eval.copper import _track_points, _with_copper_layers
 from ..planner.channel_graph import _rules
 from ..planner.placement import (
@@ -399,6 +399,7 @@ def micro_perturb_trials(scorer, plan, diagnosis, *, unlocks=(), source_audit=No
     if diagnosis.level != 2:
         return
     components = {c.id: c for c in scorer.board.components}
+    previous_overlaps = silkscreen_overlaps(components, pose_map(scorer.board, plan))
     for k in diagnosis.target_comp_ids:
         step = _bounded_step(diagnosis.halfspaces[k], diagnosis.radii[k], diagnosis.proximity[k])
         if step is None or hypot(*step) < _EPS:
@@ -408,7 +409,10 @@ def micro_perturb_trials(scorer, plan, diagnosis, *, unlocks=(), source_audit=No
         if not scorer.legal(moved, allowed, source_audit=source_audit):
             continue
         comp = components[k]
-        pose = pose_map(scorer.board, moved)[k]
+        poses = pose_map(scorer.board, moved)
+        if silkscreen_overlaps(components, poses, {k}) - previous_overlaps:
+            continue
+        pose = poses[k]
         shape = courtyard_world(comp, pose)
         if any(_keepouts(scorer.board, comp, pose, shape)):
             continue

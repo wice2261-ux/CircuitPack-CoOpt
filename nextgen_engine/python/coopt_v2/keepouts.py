@@ -26,7 +26,7 @@ def bind_keepouts(regions, components, records):
         shape = region.polygon
         if region.region_id.startswith(PREFIX):
             region.mutation_policy = "component_bound"
-            comp = owners.get(region.region_id) or owners.get(region.region_id.rpartition(":")[0])
+            comp = owners.get(region.region_id) or owners.get(region.region_id.split(":", 1)[0])
             if not comp:
                 continue
         else:
@@ -57,7 +57,7 @@ def managed(region):
 
 
 def generate_keepouts(board, regions, poses, specs):
-    """Build one rectangle per owner and layer from the final world courtyard."""
+    """Build exclusions per owner, layer and prohibition from the final world courtyard."""
     refs = {c.designator: c for c in board.components}
     refs.update((c.id, c) for c in board.components)
     existing = defaultdict(list)
@@ -82,7 +82,12 @@ def generate_keepouts(board, regions, poses, specs):
                 if key in used:
                     key += f":{n}"
                 if key in used:
-                    raise ValueError(f"Duplicate component keepout identity {key}")
+                    base = key + ":" + "-".join(sorted(p.lower() for p in spec.prohibit_types))
+                    key = base
+                    suffix = 1
+                    while key in used:
+                        key = f"{base}:{suffix}"
+                        suffix += 1
                 used.add(key)
                 region = GeometryRegion(
                     region_id=key, kind="keepout", feature_role="keepout", layer_ids=[n],

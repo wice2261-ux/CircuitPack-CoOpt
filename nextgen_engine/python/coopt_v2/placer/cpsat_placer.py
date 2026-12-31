@@ -11,7 +11,8 @@ from ortools.sat.python import cp_model as cp
 from shapely.geometry import box
 from shapely.ops import unary_union
 
-from .._geometry import courtyard_world, footprint_to_world
+from .._geometry import (courtyard_world, footprint_to_world, packing_footprint_world,
+                         silkscreen_overlaps, silkscreen_world)
 from ..eval import audit_board_v2
 from ..planner.density_field import escape_throats
 from ..planner.mating import EDGES, opening_edge
@@ -52,6 +53,38 @@ class _Block:
     tolerance: float = 0
 
 
+def _rigid_template(g, refs, original):
+    key = g.anchor_ref or next((k for k, v in g.template_offsets_mm.items() if v == (0, 0, 0)), g.members[0])
+    anchor = refs[key]
+    a = original[anchor]
+    poses = {}
+    for member in g.members:
+        i = refs[member]
+        p = original[i]
+        template = g.template_offsets_mm.get(i, g.template_offsets_mm.get(p.designator))
+        if template:
+            dx, dy, angle = template
+            angle = (a.angle_deg + angle) % 360
+        else:
+            dx, dy, angle = p.x_mm - a.x_mm, p.y_mm - a.y_mm, p.angle_deg
+        poses[i] = p.model_copy(update=dict(x_mm=dx, y_mm=dy, angle_deg=angle))
+    return anchor, poses
+
+
+def _rigid_template_has_silkscreen_overlap(board, contract, components, original):
+    refs = component_refs(board)
+    for group in contract.module_groups:
+        if group.mode != "rigid":
+            continue
+        ink = {refs[m]: components[refs[m]] for m in group.members
+               if components[refs[m]].silkscreen_bbox is not None}
+        if len(ink) >= 2:
+            _, poses = _rigid_template(group, refs, original)
+            if silkscreen_overlaps(ink, poses):
+                return True
+    return False
+
+
 def _blocks(request, refs, original, previous, unlocks, *, movable_edges=()):
     fixed = fixed_components(request.board, request.contract, movable_edges=movable_edges)
     policies = resolve_mobility_policies(request.board, request.contract)
@@ -71,16 +104,10 @@ def _blocks(request, refs, original, previous, unlocks, *, movable_edges=()):
         if grouped.intersection(ids):
             raise ValueError("Overlapping rigid groups")
         grouped.update(ids)
-        key = g.anchor_ref or next((k for k,v in g.template_offsets_mm.items() if v == (0,0,0)), g.members[0])
-        anchor = refs[key]
-        a = original[anchor]
-        offsets = {}
-        for i in ids:
-            p = original[i]
-            template = g.template_offsets_mm.get(i, g.template_offsets_mm.get(p.designator))
-            offsets[i] = template[:2] if template else (p.x_mm-a.x_mm, p.y_mm-a.y_mm)
-            if template:
-                p.angle_deg = (a.angle_deg + template[2]) % 360
+        anchor, poses = _rigid_template(g, refs, original)
+        offsets = {i: (p.x_mm, p.y_mm) for i, p in poses.items()}
+        for i, p in poses.items():
+            original[i].angle_deg = p.angle_deg
         frozen = bool(fixed.intersection(ids))
         if unlocks.intersection(ids):
             unlocks.difference_update(set(ids) - elastic_members(request.board, request.contract, g))
@@ -193,7 +220,7 @@ def _constrain_geometry(model, bounds, layers, obstacles, limit, frozen):
         obstacle = [model.new_fixed_size_interval_var(lo-gap, hi-lo+2*gap, "obstacle")
                     for lo, hi in ((a,c), (b,d))]
         for layer, items in by_side.items():
-            if side and layer != side or ref and layers.get(ref) != layer:
+            if side and layer != side or ref and (ref not in intervals or layers.get(ref) != layer):
                 continue
             if ref:
                 model.add_no_overlap_2d(*zip(obstacle, intervals[ref]))
@@ -313,6 +340,31 @@ class CPSATPlacementEngineV2(PlacementEngineV2):
                                   supports_rigid_rotation=True, supports_benders_cuts=True, supports_local_window=True)
 
     def place(self, request, *, scope=None, corridor=None):
+        board = request.board
+        # A reroute may already have stripped all replaceable tracks. The
+        # source snapshot distinguishes that case from a genuinely blank PCB.
+        routed_source = board.source_snapshot and any(board.source_snapshot.source_layer_track_counts.values())
+        if not any(c.silkscreen_bbox for c in board.components):
+            return self._place(request, scope, corridor, True)
+        components = {c.id: c for c in board.components}
+        original = pose_map(board, None)
+        if _rigid_template_has_silkscreen_overlap(board, request.contract, components, original):
+            reason = "silkscreen overlap within a rigid template"
+        elif scope is not None or not (board.tracks or routed_source):
+            return self._place(request, scope, corridor, True)
+        elif (request.mode != "fresh" and silkscreen_overlaps(components, original)
+                and silkscreen_overlaps(components, pose_map(board, request.previous_placement))):
+            reason = "existing silkscreen overlaps"
+        else:
+            try:
+                return self._place(request, scope, corridor, True)
+            except NoLegalPlacement as exc:
+                reason = f"routed source has no legal placement with silkscreen expansion ({exc})"
+        plan = self._place(request, scope, corridor, False)
+        plan.warnings.append(f"Board packed without silkscreen expansion: {reason}")
+        return plan
+
+    def _place(self, request, scope, corridor, use_silkscreen):
         started = monotonic()
         board, contract = request.board, request.contract
         if contract.equity_waivers:
@@ -371,7 +423,7 @@ class CPSATPlacementEngineV2(PlacementEngineV2):
             layers[i] = locked.get(i, "BOTTOM" if i in exempt else "TOP" if top else p.layer)
             if top and layers[i] != "TOP":
                 raise ValueError("Conflicting layer constraints")
-        local, edge_bounds, shell = {}, {}, {}
+        body_local, pack_local, edge_bounds, shell = {}, {}, {}, {}
         # Reserve half the inter-component clearance on each part. Keep the
         # larger board-edge allowance separate from component packing.
         half_gap = scorer.pad_gap / 2 + .002
@@ -421,7 +473,13 @@ class CPSATPlacementEngineV2(PlacementEngineV2):
                             elif u-x > v-y:
                                 dx = reserve if land.centroid.x > opening.centroid.x else -reserve
                                 shapes.append(box(x+dx, y, u+dx, v))
-            local[i] = unary_union(shapes).bounds
+            body_local[i] = pack_local[i] = unary_union(shapes).bounds
+            if use_silkscreen and c.silkscreen_bbox is not None:
+                silk = silkscreen_world(c, pose)
+                # Round printed edges outward on the solver's micron lattice.
+                l, b, r, t = silk.bounds
+                pack_local[i] = box(*body_local[i]).union(box(
+                    floor(l*S)/S, floor(b*S)/S, ceil(r*S)/S, ceil(t*S)/S)).bounds
         outline = scorer.outline
         if outline is None:
             extent = 10 + max((abs(v) for p in base.values() for v in (p.x_mm,p.y_mm)), default=0)
@@ -430,6 +488,7 @@ class CPSATPlacementEngineV2(PlacementEngineV2):
         # cutouts need the remaining setback, as does the coarse seed.
         margin = max(0., edge_gap - half_gap) if edge_bounds else 0.
         avoid = list(obstacles(board, contract, outline, scorer.cutouts, refs, edge_margin=margin))
+        neighbours = []
         if scope is not None:
             # Frozen footprints are obstacles, with no rotation, grid or objective variables.
             window = box(*request.local_window.bounds)
@@ -437,18 +496,20 @@ class CPSATPlacementEngineV2(PlacementEngineV2):
                      if (not ref or ref in scope.members) and window.intersects(box(*rect).buffer(margin))]
             for i in sorted(components.keys() - scope.members):
                 c, pose = components[i], base[i]
-                shapes = [courtyard_world(c, pose)]
+                shapes = [packing_footprint_world(c, pose, include_silkscreen=use_silkscreen)]
                 shapes.extend(footprint_to_world(p.local_copper(), pose).buffer(half_gap) for p in c.pads)
                 rect = unary_union(shapes).envelope
                 if rect.intersects(window):
-                    avoid.append((rect.bounds, pose.layer, None, 0))
+                    neighbours.append((rect.bounds, pose.layer, None, 0))
         seed, seed_turns = {}, {}
         if construct:
             seed, seed_turns = hierarchical_seed(
                 scorer, blocks, components, original, layers, outline, avoid,
-                {i: _rotated_bounds(rect) for i, rect in local.items()}, edge_bounds, shell, hints)
+                {i: _rotated_bounds(rect) for i, rect in pack_local.items()}, edge_bounds, shell, hints,
+                body_variants={i: _rotated_bounds(rect) for i, rect in body_local.items()})
         if fresh and not seed and not hints:
-            seed = pack_seed(request, blocks, components, layers, outline, avoid, local, refs)
+            seed = pack_seed(request, blocks, components, layers, outline, avoid, pack_local, refs,
+                             body_bounds=body_local)
         polish = large and bool(seed_turns)
         pitch = 50 if request.local_window and not fresh else 100
         model = cp.CpModel()
@@ -456,6 +517,7 @@ class CPSATPlacementEngineV2(PlacementEngineV2):
         xy, rotations, bounds, shifts, anchors = {}, {}, {}, {}, {}
         decisions = defaultdict(list)
         frozen = {}
+        packing_bounds = {}
         costs = []
         for block in blocks:
             anchor = block.anchor
@@ -530,7 +592,8 @@ class CPSATPlacementEngineV2(PlacementEngineV2):
                         model.add_multiplication_equality(square, [delta, delta])
                         squares.append(square)
                     model.add(sum(squares) <= radius**2)
-                variants = _rotated_bounds(local[i])
+                variants = _rotated_bounds(body_local[i])
+                packed = _rotated_bounds(pack_local[i])
                 if i in shell:
                     j = EDGES.index(scorer.mating[i].edge)
                     sign = 1 if j < 2 else -1
@@ -544,7 +607,7 @@ class CPSATPlacementEngineV2(PlacementEngineV2):
                             model.add(sign * xy[i][j%2] == target).only_enforce_if(bit)
                 if block.fixed and i not in unlocks:
                     frozen[i] = box(*(round(v*S)+round((base[i].x_mm, base[i].y_mm)[j%2]*S)
-                                      for j,v in enumerate(variants[turn])))
+                                      for j,v in enumerate(packed[turn])))
                 bounds[i] = tuple(model.new_int_var(-limit,limit,"bound") for _ in range(4))
                 for j, edge in enumerate(bounds[i]):
                     model.add(edge == xy[i][j%2] + _select(bits,[round(v[j]*S) for v in variants]))
@@ -557,14 +620,23 @@ class CPSATPlacementEngineV2(PlacementEngineV2):
                                       >= sign*round(outline.bounds[j]*S))
                         if scope is not None:
                             model.add(sign*edge >= ceil(sign*request.local_window.bounds[j]*S))
-        packing_bounds = dict(bounds)
+                packing_bounds[i] = bounds[i]
+                if packed != variants:
+                    packing_bounds[i] = tuple(model.new_int_var(-limit, limit, "pack") for _ in range(4))
+                    for j, edge in enumerate(packing_bounds[i]):
+                        model.add(edge == xy[i][j%2] + _select(bits, [round(v[j]*S) for v in packed]))
         for i in shell:
             lock = scorer.mating[i]
             j = EDGES.index(lock.edge)
-            rect = list(bounds[i])
+            rect = list(packing_bounds[i])
             rect[j] += (-1 if j < 2 else 1) * ceil(lock.mating_clearance_mm * S)
             packing_bounds[i] = tuple(rect)
-        _constrain_geometry(model, packing_bounds, layers, avoid, limit, frozen)
+        if avoid and pack_local != body_local:
+            # The outline's notches and cutouts constrain bodies, not ink.
+            _constrain_geometry(model, {i: rect for i, rect in bounds.items() if i not in frozen},
+                                layers, avoid, limit, {})
+            avoid = []
+        _constrain_geometry(model, packing_bounds, layers, avoid + neighbours, limit, frozen)
         if corridor is not None:
             corridor.constrain(model, bounds)
             # Supply constant poses for frozen electrical partners.
@@ -691,6 +763,8 @@ class CPSATPlacementEngineV2(PlacementEngineV2):
 
         def verified(plan):
             baseline = scope.source_audit if scope is not None else None
+            if use_silkscreen and silkscreen_overlaps(components, pose_map(board, plan), movable):
+                return False
             if not scorer.legal(plan, authorized, source_audit=baseline):
                 return False
             if board.tracks or board.vias or any(r.is_filled and r.kind == "copper_zone"

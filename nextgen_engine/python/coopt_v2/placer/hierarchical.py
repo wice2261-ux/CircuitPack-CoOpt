@@ -1,13 +1,14 @@
 """Deterministic pin-driven macro packing and local legalization."""
 
 from collections import Counter, defaultdict
-from math import ceil, floor, hypot
+from math import ceil, cos, floor, hypot, pi, sin
 
 import numpy as np
+from ortools.sat.python import cp_model as cp
 
 from cpco.pack.clustering import is_ground_net, is_power_net
 from ..planner.mating import EDGES, opening_edge
-from .halo import compute_routing_halos_mm
+from .halo import routing_halos_and_guard_owners
 from .objective import _pad_offsets
 
 
@@ -33,16 +34,68 @@ def _mask(xs, ys, rect, obstacles, side, cid, halo):
     return valid
 
 
+def _bypass_bank(parent, caps, pairs, variants, endpoint):
+    """Pack a bypass bank around its shared parent before other macros take its sites."""
+    model = cp.CpModel()
+    axes = [[], []]
+    sites = {}
+    distances = []
+    scale = 100
+    for i in [parent, *caps]:
+        if i == parent:
+            xy, turns = (0, 0), (1, 0, 0, 0)
+        else:
+            pair = pairs[i]
+            target = endpoint(pair.target_endpoint, 0)
+            offsets = [endpoint(pair.cap_endpoint, k) for k in range(4)]
+            radius = pair.max_dist_mm
+            turns = [model.new_bool_var("turn") for _ in range(4)]
+            model.add_exactly_one(turns)
+            xy, delta = [], []
+            for axis in range(2):
+                centers = [round((target[axis]-off[axis])*scale) for off in offsets]
+                coord = model.new_int_var(min(centers)-ceil(radius*scale),
+                                          max(centers)+ceil(radius*scale), "site")
+                xy.append(coord)
+                delta.append(coord - sum(bit*v for bit, v in zip(turns, centers)))
+                distance = model.new_int_var(0, ceil(radius*scale), "distance")
+                model.add_abs_equality(distance, delta[-1])
+                distances.append(distance)
+            # Inscribe a polygon in the proximity disk, reserving rounding error.
+            for j in range(32):
+                angle = j*pi/16
+                model.add(round(1000*cos(angle))*delta[0] + round(1000*sin(angle))*delta[1]
+                          <= floor(1000*scale*(radius-.012)*cos(pi/32)))
+            sites[i] = (xy, turns)
+        for axis in range(2):
+            lo, hi = (model.new_int_var(-1000000, 1000000, "edge") for _ in range(2))
+            for index, var, rounding in ((axis, lo, floor), (axis+2, hi, ceil)):
+                model.add(var == xy[axis] + sum(bit*rounding(r[index]*scale)
+                                               for bit, r in zip(turns, variants[i])))
+            size = model.new_int_var(1, 2000000, "size")
+            axes[axis].append(model.new_interval_var(lo, size, hi, "packed"))
+    model.add_no_overlap_2d(*axes)
+    model.minimize(sum(distances))
+    solver = cp.CpSolver()
+    solver.parameters.num_search_workers = 1
+    solver.parameters.max_deterministic_time = .1
+    if solver.solve(model) not in (cp.OPTIMAL, cp.FEASIBLE):
+        return {}
+    return {i: (solver.value(x)/scale, solver.value(y)/scale,
+                next(k for k, v in enumerate(bits) if solver.value(v))) for i, ((x, y), bits) in sites.items()}
+
+
 def hierarchical_seed(scorer, blocks, components, original, layers, outline, avoid,
-                      variants, edge_bounds, shell, hints):
+                      variants, edge_bounds, shell, hints, *, body_variants=None):
     """Return absolute sites and quarter-turns. Leave rigid templates to the joint solver."""
     board, contract = scorer.board, scorer.contract
+    body_variants = body_variants or variants
     if any(len(b.offsets) != 1 for b in blocks):
         return {}, {}
     x0, y0, x1, y1 = outline.bounds
     center = ((x0+x1)/2, (y0+y1)/2)
     pitch = max(.2, ceil(max(x1-x0, y1-y0)/30)/10)
-    halos = compute_routing_halos_mm(board, contract)
+    halos, guards = routing_halos_and_guard_owners(board, contract)
     nets = defaultdict(list)
     fanout = Counter(p.net for c in components.values() for p in c.pads if p.net)
     weights = {n: (.025 if is_ground_net(n) or is_power_net(n) else 1.) / count**.5
@@ -61,8 +114,11 @@ def hierarchical_seed(scorer, blocks, components, original, layers, outline, avo
     for i, c in components.items():
         pose = original[i].model_copy(update={"layer": layers[i]})
         pads[i] = [(p, np.array(_pad_offsets(p, pose, 1000)) / 1000) for p in c.pads if p.net]
-    placed = list(avoid)
-    reservations = []
+    placed = []
+    reservations = {}
+
+    def foreign_guards(parent):
+        return [obstacle for owner, obstacle in reservations.items() if owner in guards and owner != parent]
     seed, turns = {}, {}
 
     def install(i, k, x, y):
@@ -70,7 +126,7 @@ def hierarchical_seed(scorer, blocks, components, original, layers, outline, avo
         rect = tuple(v+(x, y)[j%2] for j, v in enumerate(variants[i][k]))
         placed.append((rect, layers[i], None, .005))
         if halos[i] >= 1.5:
-            reservations.append((rect, layers[i], None, halos[i]))
+            reservations[i] = (rect, layers[i], None, halos[i])
         for p, offsets in pads[i]:
             nets[p.net].append(offsets[k] + (x, y))
 
@@ -86,6 +142,14 @@ def hierarchical_seed(scorer, blocks, components, original, layers, outline, avo
         else:
             pending[i] = block
 
+    banks = defaultdict(list)
+    if not board.tracks and body_variants != variants:
+        for i, pair in pairs.items():
+            parent = pair.target_endpoint.comp_id
+            if (parent in pending and i in pending and i not in hints and i not in scorer.mobility
+                    and i not in shell and pending[i].rotate and layers[parent] == layers[i]):
+                banks[parent].append(i)
+
     def priority(i):
         hint = hints.get(i)
         pair = pairs.get(i)
@@ -97,7 +161,8 @@ def hierarchical_seed(scorer, blocks, components, original, layers, outline, avo
         rank = (0 if i in shell else 1 if hint and hint.priority == "core" else
                 2 if hint else 3 if ready else 5 if pair else 4)
         strength = sum(weights[p.net] for p, _ in pads[i] if nets[p.net])
-        return rank, hint.radius_mm if hint else pair.max_dist_mm if ready else 0, -(
+        # Site large hinted bodies before the bypass banks close off narrow strips.
+        return rank, hint.radius_mm if hint else pair.max_dist_mm if ready else 0, -area if hint and banks else 0, -(
             len(pads[i]) + area**.5 + 2*strength), i
 
     while pending:
@@ -107,6 +172,8 @@ def hierarchical_seed(scorer, blocks, components, original, layers, outline, avo
         policy = scorer.mobility.get(i)
         edge = EDGES.index(scorer.mating[i].edge) if i in shell else None
         best = None
+        caps = [c for c in banks.get(i, ()) if c in pending]
+        bank = _bypass_bank(i, caps, pairs, variants, endpoint) if caps else {}
         for k in range(4 if block.rotate else 1):
             angle = (original[i].angle_deg+90*k) % 360
             mismatch = hint and hint.angle_deg is not None and angle != hint.angle_deg
@@ -117,11 +184,14 @@ def hierarchical_seed(scorer, blocks, components, original, layers, outline, avo
             elif mismatch and hint.lock_rotation:
                 continue
             rect = variants[i][k]
-            copper = edge_bounds[i][k] if i in edge_bounds else rect
+            body = body_variants[i][k]
+            copper = edge_bounds[i][k] if i in edge_bounds else body
+            relatives = {c: (*((dx, dy), (-dy, dx), (-dx, -dy), (dy, -dx))[k], (turn+k)%4)
+                         for c, (dx, dy, turn) in bank.items()}
             limits = []
             for j, boundary in enumerate(outline.bounds):
                 sign = 1 if j < 2 else -1
-                limit = sign*boundary - min(sign*rect[j], sign*copper[j])
+                limit = sign*boundary - min(sign*body[j], sign*copper[j])
                 if policy and policy.allowed_translation_region:
                     limit = max(limit, sign*policy.allowed_translation_region.bounds[j])
                 limits.append(sign*limit)
@@ -155,8 +225,22 @@ def hierarchical_seed(scorer, blocks, components, original, layers, outline, avo
             # escape space for later free parts without displacing the anchors.
             for gap in ((0.,) if hint else (halo, 0.)):
                 valid = _mask(xs, ys, rect, placed, layers[i], i, gap)
-                if gap and reservations and not bypass:
-                    valid &= _mask(xs, ys, rect, reservations, layers[i], i, 0.)
+                valid &= _mask(xs, ys, body, avoid, layers[i], i, gap)
+                for c, (dx, dy, turn) in relatives.items():
+                    xx, yy = xs+dx, ys+dy
+                    outline_rect = body_variants[c][turn]
+                    lands = edge_bounds[c][turn] if c in edge_bounds else outline_rect
+                    valid &= (xx >= x0-min(lands[0], outline_rect[0])) & (xx <= x1-max(lands[2], outline_rect[2]))
+                    valid &= ((yy >= y0-min(lands[1], outline_rect[1])) &
+                              (yy <= y1-max(lands[3], outline_rect[3])))[:, None]
+                    valid &= _mask(xx, yy, variants[c][turn], placed, layers[c], c, 0.)
+                    valid &= _mask(xx, yy, outline_rect, avoid, layers[c], c, 0.)
+                    if gap and guards and reservations:
+                        valid &= _mask(xx, yy, variants[c][turn], foreign_guards(i), layers[c], c, 0.)
+                if gap and reservations:
+                    obstacles = foreign_guards(parent) if bypass else reservations.values()
+                    if obstacles:
+                        valid &= _mask(xs, ys, rect, obstacles, layers[i], i, 0.)
                 if policy and policy.max_drift_mm is not None:
                     valid &= ((xs-original[i].x_mm)**2 + (ys[:, None]-original[i].y_mm)**2
                               <= policy.max_drift_mm**2)
@@ -194,11 +278,21 @@ def hierarchical_seed(scorer, blocks, components, original, layers, outline, avo
                 candidate = (float(overflow[idx]) if hint else 0., float(cost[idx]), k, float(x[idx]), float(y[idx]))
                 if best is None or candidate < best:
                     best = candidate
+                    best_relatives = relatives
                 if not bypass or dist[idx] <= pair.max_dist_mm:
                     break
         if best is None:
+            if bank:
+                # A tight board may require a non-compact arrangement. Retry this
+                # parent alone and let the regular single-capacitor policy run.
+                banks.pop(i)
+                pending[i] = block
+                continue
             return {}, {}
         install(i, *best[2:])
+        for c, (dx, dy, turn) in best_relatives.items():
+            pending.pop(c)
+            install(c, turn, seed[i][0]+dx, seed[i][1]+dy)
 
     # Revisit early macros now that even late neighbours have physical pin sites.
     # Recompute only affected net boxes, including every pad on a shared net.
@@ -233,7 +327,7 @@ def hierarchical_seed(scorer, blocks, components, original, layers, outline, avo
         if (block.fixed or not block.rotate or i in shell or len(components[i].pads) < 4
                 or hint and hint.lock_rotation and hint.angle_deg is not None):
             continue
-        others = list(avoid)
+        others = []
         for j, site in seed.items():
             if i != j and layers[i] == layers[j]:
                 rect = tuple(v+site[d%2] for d, v in enumerate(variants[j][turns[j]]))
@@ -243,9 +337,12 @@ def hierarchical_seed(scorer, blocks, components, original, layers, outline, avo
         for k, rect in enumerate(variants[i]):
             if k == turns[i]:
                 continue
-            copper = edge_bounds[i][k] if i in edge_bounds else rect
-            if (x+min(rect[0], copper[0]) < x0 or y+min(rect[1], copper[1]) < y0
-                    or x+max(rect[2], copper[2]) > x1 or y+max(rect[3], copper[3]) > y1):
+            body = body_variants[i][k]
+            copper = edge_bounds[i][k] if i in edge_bounds else body
+            if (x+min(body[0], copper[0]) < x0 or y+min(body[1], copper[1]) < y0
+                    or x+max(body[2], copper[2]) > x1 or y+max(body[3], copper[3]) > y1):
+                continue
+            if not _mask(np.array([x]), np.array([y]), body, avoid, layers[i], i, 0.)[0, 0]:
                 continue
             if not _mask(np.array([x]), np.array([y]), rect, others, layers[i], i, 0.)[0, 0]:
                 continue

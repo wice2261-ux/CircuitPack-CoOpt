@@ -6,7 +6,7 @@ from collections import defaultdict
 from collections.abc import Iterable
 from itertools import combinations
 
-from cpco.engines.geometry import bbox_intersects, component_world_bbox
+from cpco.engines.geometry import bbox_intersects, component_local_bbox, component_world_bbox
 from cpco.eprj3.geometry import bbox_from_points
 from cpco.ir import (
     BBox2D, BoardIR, ComponentInstance, ComponentKeepout, ConstraintContract, DecouplingConstraint,
@@ -39,6 +39,11 @@ _REGULATOR = re.compile(
 _BRIDGE = re.compile(r"CH340|CH343|CP210|FT232|PL2303|USB.*(?:UART|USART)|(?:UART|USART).*USB", re.I)
 _ESD = re.compile(r"ESD|USBLC|SRV05|TVS", re.I)
 _SENSOR = re.compile(r"LSM6|MPU|ICM|BMI|IMU|BMP|BME|MMC|QMC|HMC|BNO|ADXL|INA\d|SHT|TMP|MAG|BARO|GYRO|ACCEL", re.I)
+_SENSITIVE_SENSOR = re.compile(
+    r"BMP\d|BME\d|LPS\d|MS56|SPL06|DPS3\d|BARO|PRESSURE|ALTIMETER|"
+    r"MMC\d|QMC\d|HMC\d|AK099|IST83|BMM\d|LIS3MDL|RM3100|MAGNETO|MAGNETIC SENSOR|\bMAG(?:NET)?\b", re.I,
+)
+_SENSOR_SIGNAL = re.compile(r"\b(?:BARO|MAG)_(?:INT|DRDY|CS|RST)\b", re.I)
 _MCU = re.compile(r"STM32|GD32|ESP32|RP2040|ATMEGA|NRF|CH32|MSP430|\bPIC\d|\bLPC\d|\bMCU\b", re.I)
 
 _PASSIVES = {"CAPACITOR", "RESISTOR", "INDUCTOR", "DIODE", "LED"}
@@ -94,7 +99,7 @@ def classify_component(comp: ComponentInstance) -> str:
         return "CONNECTOR"
     if _REGULATOR.search(label):
         return "POWER_REGULATOR"
-    if _SENSOR.search(label):
+    if _SENSOR.search(label) or _SENSITIVE_SENSOR.search(label):
         return "SENSOR"
     if _MCU.search(label) or (prefix in {"U", "IC"} and len(comp.pads) >= 20):
         return "MCU"
@@ -123,6 +128,28 @@ def _needs_clock_keepout(part: ComponentInstance, role: str) -> bool:
     # Unrecognized parts also fall back to IC in classify_component.
     return (len(part.pads) <= 4 and not re.match(r"(?:U|IC)\d", part.designator, re.I)
             and any(_OSCILLATOR_NET.search(net) for net in _nets(part)))
+
+
+def _needs_via_keepout(part: ComponentInstance, role: str) -> bool:
+    """Identify pressure and magnetic sensors, excluding shared-net peripherals."""
+    if role not in {"SENSOR", "IC"} or len(part.pads) < 4:
+        return False
+    label = " ".join((part.device_title, part.value, part.package))
+    if _MCU.search(label) or re.search(r"RESISTOR|CAPACITOR|INDUCTOR|CONNECTOR|HEADER|PASSIVE", label, re.I):
+        return False
+    return bool(_SENSITIVE_SENSOR.search(label) or any(_SENSOR_SIGNAL.search(n) for n in _nets(part)))
+
+
+def _via_intersects_body(part: ComponentInstance, board: BoardIR) -> bool:
+    """Test the full via land against the projected courtyard, including corner clips."""
+    bounds = component_local_bbox(part)
+    xs, ys = zip(*(_world_xy(part, x, y)
+                   for x in (bounds.min_x_mm, bounds.max_x_mm)
+                   for y in (bounds.min_y_mm, bounds.max_y_mm)))
+    left, right, bottom, top = min(xs), max(xs), min(ys), max(ys)
+    return any(math.hypot(max(left - v.x_mm, v.x_mm - right, 0),
+                          max(bottom - v.y_mm, v.y_mm - top, 0)) <= v.diameter_mm / 2
+               for v in board.vias)
 
 
 def _distance(a: ComponentInstance, b: ComponentInstance) -> float:
@@ -507,6 +534,12 @@ def _constraints(
         if _needs_clock_keepout(parts[ref], links.roles[ref]):
             contract.component_keepouts.append(ComponentKeepout(
                 comp_ref=ref or parts[ref].id, reason="crystal_copper_keepout",
+            ))
+        if (_needs_via_keepout(parts[ref], links.roles[ref])
+                and (unplaced or not links.board.vias or not _via_intersects_body(parts[ref], links.board))):
+            contract.component_keepouts.append(ComponentKeepout(
+                comp_ref=ref or parts[ref].id, layer_ids=[12], prohibit_types=["VIA"],
+                margin_mm=0.0, reason="sensor_underbody_via_keepout",
             ))
         if net := links.decoupling_rail(ref):
             target = links.nearest(ref, (other for other in links.users[net] & members

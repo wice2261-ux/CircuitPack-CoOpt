@@ -25,6 +25,8 @@ from .metrics import IterationMetrics, evaluate_iteration
 
 class CoOptConfig(BaseModel):
     enable_teardrops: bool = True
+    enable_stitch_vias: bool = True
+    enable_crystal_guard: bool = True
 
 
 class IterationSnapshot(BaseModel):
@@ -451,7 +453,9 @@ def _run_coopt_v2_pipeline(
             cand = final_dest.with_suffix(".candidate.epcb2")
             writeback_v2(source_pcb, winner_obj.placement, _published_routes(winner_obj.routing.result), cand,
                          replace_unlocked=replace_unlocked_routes, clear_unlocked_fills=True,
-                         enable_teardrops=config.enable_teardrops, contract=active_contract)
+                         enable_teardrops=config.enable_teardrops, contract=active_contract,
+                         enable_stitch_vias=config.enable_stitch_vias,
+                         enable_crystal_guard=config.enable_crystal_guard)
             if use_native_repour:
                 repoured = final_dest.with_suffix(".repoured.epcb2")
                 repour_info = rebuild_pours_headless(project_path, cand, repoured)

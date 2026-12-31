@@ -65,7 +65,7 @@ def obstacles(board, contract, outline, cutouts, refs, *, edge_margin=0):
             yield lock.zone_bbox.bounds, None, refs.get(lock.comp_ref, lock.comp_ref or None), .001
 
 
-def pack_seed(request, blocks, components, layers, outline, obstacles, bounds, refs):
+def pack_seed(request, blocks, components, layers, outline, obstacles, bounds, refs, *, body_bounds=None):
     """Relax net springs towards placed neighbours, then project onto free anchor sites."""
     x0, y0, x1, y1 = outline.bounds
     center = np.array([(x0+x1)/2, (y0+y1)/2])
@@ -148,13 +148,16 @@ def pack_seed(request, blocks, components, layers, outline, obstacles, bounds, r
         if pair and pair.target_endpoint.comp_id in positions:
             target = positions[pair.target_endpoint.comp_id] + offset(pair.target_endpoint) - offset(pair.cap_endpoint)
         valid = np.ones(xx.shape, dtype=bool)
-        for i, (l, b, r, t) in boxes.items():
+        for i, rect in boxes.items():
+            shift = block.offsets[i]
+            l, b, r, t = (v + shift[k%2] for k, v in enumerate((body_bounds or bounds)[i]))
             valid &= (xx >= x0-l) & (xx <= x1-r) & (yy >= y0-b) & (yy <= y1-t)
-            for (a, e, c, d), side, ref, margin in (*obstacles, *placed):
-                if (side and layers[i] != side) or (ref and ref != i):
-                    continue
-                gap = margin + .05
-                valid &= (xx <= a-r-gap) | (xx >= c-l+gap) | (yy <= e-t-gap) | (yy >= d-b+gap)
+            for exclusions, (l, b, r, t) in ((obstacles, (l, b, r, t)), (placed, rect)):
+                for (a, e, c, d), side, ref, margin in exclusions:
+                    if (side and layers[i] != side) or (ref and ref != i):
+                        continue
+                    gap = margin + .05
+                    valid &= (xx <= a-r-gap) | (xx >= c-l+gap) | (yy <= e-t-gap) | (yy >= d-b+gap)
         if not valid.any():
             continue  # Leave the remaining decisions to the joint solver.
         cost = (xx-target[0])**2 + (yy-target[1])**2
