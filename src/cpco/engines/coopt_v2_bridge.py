@@ -154,6 +154,7 @@ def board_v1_to_v2(board: BoardIR, placement: PlacementPlan | None = None) -> Bo
             id=comp.id, designator=comp.designator, package=comp.package, value=comp.value,
             device_title=comp.device_title, layer=layer, layer_id=layer_id,
             x_mm=x_mm, y_mm=y_mm, angle_deg=angle_deg, locked=comp.locked, group_id=comp.group_id,
+            sch_sheet=comp.sch_sheet, sch_x=comp.sch_x, sch_y=comp.sch_y,
             courtyard_bbox=_v2_box(cbox), courtyard_polygon_mm=_rect_poly(cbox),
             courtyard_source="footprint" if comp.courtyard_bbox is not None else "pad_envelope",
             pads=pads,

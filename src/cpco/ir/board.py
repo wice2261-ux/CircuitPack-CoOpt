@@ -50,6 +50,10 @@ class ComponentInstance(BaseModel):
     angle_deg: float = 0.0
     locked: bool = False
     group_id: str = ""
+    # Native sheet coordinates, independent of PCB millimeters.
+    sch_sheet: str = ""
+    sch_x: float | None = None
+    sch_y: float | None = None
     courtyard_bbox: BBox2D | None = None
     pads: list[PadInstance] = Field(default_factory=list)
 

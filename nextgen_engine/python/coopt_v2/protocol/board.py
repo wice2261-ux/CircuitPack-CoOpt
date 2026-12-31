@@ -176,6 +176,9 @@ class ComponentV2(ProtocolModel):
     angle_deg: float = 0.0
     locked: bool = False
     group_id: str = ""
+    sch_sheet: str = ""
+    sch_x: float | None = None
+    sch_y: float | None = None
     courtyard_polygon_mm: Ring = Field(default_factory=list)
     courtyard_bbox: BBox2D = Field(default_factory=lambda: BBox2D.from_bounds((0, 0, 0, 0)))
     courtyard_source: Literal["footprint", "pad_envelope"] = "pad_envelope"

@@ -48,6 +48,15 @@ def hierarchical_seed(scorer, blocks, components, original, layers, outline, avo
     weights = {n: (.025 if is_ground_net(n) or is_power_net(n) else 1.) / count**.5
                for n, count in fanout.items()}
     pairs = {p.cap_endpoint.comp_id: p for p in contract.decoupling if p.cap_endpoint and p.target_endpoint}
+    # Anchors consume sites before free macros. Reserve room for bypass banks
+    # around shared pins on the first pass, retaining the zero-gap fallback.
+    bypass_room = {}
+    if hints and not board.tracks:
+        pins = Counter((p.target_endpoint.comp_id, p.target_endpoint.pad_number) for p in pairs.values())
+        for pair in pairs.values():
+            end = pair.target_endpoint
+            if pins[end.comp_id, end.pad_number] > 1:
+                bypass_room[end.comp_id] = max(bypass_room.get(end.comp_id, 0.), pair.max_dist_mm)
     pads = {}
     for i, c in components.items():
         pose = original[i].model_copy(update={"layer": layers[i]})
@@ -141,7 +150,7 @@ def hierarchical_seed(scorer, blocks, components, original, layers, outline, avo
             if bypass:
                 parent = pair.target_endpoint.comp_id
                 target = seed[parent] + endpoint(pair.target_endpoint, turns[parent]) - endpoint(pair.cap_endpoint, k)
-            halo = max(halos[i], .35 if len(pads[i]) <= 2 else 1.)
+            halo = max(halos[i], bypass_room.get(i, 0.), .35 if len(pads[i]) <= 2 else 1.)
             # Anchor neighbourhoods may already be fully allocated. Reserve
             # escape space for later free parts without displacing the anchors.
             for gap in ((0.,) if hint else (halo, 0.)):

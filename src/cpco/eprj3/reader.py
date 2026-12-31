@@ -2,6 +2,7 @@
 
 import json
 from collections import defaultdict
+from math import isfinite
 from pathlib import Path
 from typing import Any
 
@@ -16,6 +17,7 @@ from .stream import RecordStream, StreamRecord
 _COPPER_TYPES = {"TOP", "BOTTOM", "SIGNAL", "PLANE", "COPPER", "POWER"}
 _OUTLINE_TYPES = {"OUTLINE", "BOARD_OUTLINE"}
 _STANDARD_COPPER_IDS = {1, 2, *range(15, 47)}
+_SheetPositions = dict[str, tuple[str, float, float]]
 
 
 def _object(value: Any) -> dict:
@@ -50,7 +52,7 @@ def _attrs(data: Any) -> dict[str, Any]:
 
 
 def _owner(payload: dict) -> str:
-    return _text(payload.get("parentId"), payload.get("ownerId"), payload.get("compId"))
+    return _text(payload.get("parentId"), payload.get("componentId"), payload.get("ownerId"), payload.get("compId"))
 
 
 def _child_attrs(records: list[StreamRecord]) -> dict[str, list[StreamRecord]]:
@@ -68,8 +70,11 @@ def _component_attrs(component: StreamRecord, children: list[StreamRecord]) -> d
     for record in children:
         payload = record.payload
         key = _text(payload.get("key"), payload.get("name"))
-        if key and payload.get("value") is not None:
-            attrs.update(_attrs({key: payload["value"]}))
+        value = payload.get("value")
+        if value is None:
+            value = payload.get("val")
+        if key and value is not None:
+            attrs.update(_attrs({key: value}))
     return attrs
 
 
@@ -293,7 +298,7 @@ def _infer_pairs(nets: dict[str, NetInfo], pairs: dict[str, DiffPairDef]) -> Non
 
 def _extract(
     stream: RecordStream, pcb: Path, project_name: str, project_path: Path,
-    schematic: SchematicSummary, pairs: dict[str, DiffPairDef],
+    schematic: SchematicSummary, pairs: dict[str, DiffPairDef], positions: _SheetPositions,
 ) -> BoardIR:
     heads = list(stream.sections("PCB"))
     if len(heads) != 1:
@@ -352,6 +357,8 @@ def _extract(
                 bbox=bbox_from_points(path_points(path)), raw_path=path,
             ))
     for component in board.components:
+        if component.designator in positions:
+            component.sch_sheet, component.sch_x, component.sch_y = positions[component.designator]
         for pad in component.pads:
             if pad.net:
                 refs = nets.setdefault(pad.net, NetInfo(name=pad.net)).pad_refs
@@ -371,12 +378,14 @@ def _extract(
 
 def _schematic_data(
     sheets: list[Path], configs: list[Path],
-) -> tuple[SchematicSummary, dict[str, DiffPairDef]]:
+) -> tuple[SchematicSummary, dict[str, DiffPairDef], _SheetPositions]:
     summary = SchematicSummary()
+    positions: _SheetPositions = {}
     pairs: dict[str, DiffPairDef] = {}
     for path in sorted(set(sheets)):
         stream = RecordStream.load(path)
         for head in stream.sections("SCH_PAGE"):
+            sheet = _text(head.payload.get("uuid")) or f"{path.parent.name}/{path.name}#{head.doc_index}"
             summary.sheet_count += 1
             records = stream.active_records(head.doc_index)
             children = _child_attrs(records)
@@ -386,6 +395,12 @@ def _schematic_data(
                     attrs = _component_attrs(record, children[record.id])
                     if designator := _text(attrs.get("Designator"), record.payload.get("designator")):
                         summary.designators.append(designator)
+                        try:
+                            x, y = float(record.payload["x"]), float(record.payload["y"])
+                        except (KeyError, TypeError, ValueError, OverflowError):
+                            continue
+                        if isfinite(x) and isfinite(y):
+                            positions.setdefault(designator, (sheet, x, y))
                 elif record.kind == "WIRE":
                     summary.wire_count += 1
             pairs.update(_explicit_pairs(records))
@@ -393,7 +408,7 @@ def _schematic_data(
         stream = RecordStream.load(path)
         for index in {record.doc_index for record in stream.records}:
             pairs.update(_explicit_pairs(stream.active_records(index)))
-    return summary, pairs
+    return summary, pairs, positions
 
 
 def resolve_project_files(project_path: str | Path) -> dict[str, Any]:
@@ -447,10 +462,10 @@ def load_board(path: str | Path) -> BoardIR:
     """Read a standalone PCB, or the first PCB and its schematics in a folder project."""
     path = Path(path)
     if path.suffix.lower() == ".epcb2":
-        return _extract(RecordStream.load(path), path, path.stem, path, SchematicSummary(), {})
+        return _extract(RecordStream.load(path), path, path.stem, path, SchematicSummary(), {}, {})
     if path.suffix.lower() != ".eprj3":
         raise ValueError(f"Expected an .eprj3 project or .epcb2 board: {path}")
     files = resolve_project_files(path)
-    summary, pairs = _schematic_data(files["sheet_paths"], files["config_paths"])
+    summary, pairs, positions = _schematic_data(files["sheet_paths"], files["config_paths"])
     pcb = files["pcb_path"]
-    return _extract(RecordStream.load(pcb), pcb, files["project_name"], path, summary, pairs)
+    return _extract(RecordStream.load(pcb), pcb, files["project_name"], path, summary, pairs, positions)

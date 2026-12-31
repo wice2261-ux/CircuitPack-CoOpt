@@ -718,6 +718,10 @@ class CPSATPlacementEngineV2(PlacementEngineV2):
                 ):
                     candidates[0] = refined
 
+        # Polishing can push a bypass outside its Euclidean radius. Keep a
+        # better seed available, with anchor overflow still taking precedence.
+        if polish and not board.tracks and contract.decoupling and len(candidates) > 1:
+            candidates.sort(key=lambda plan: -sum(d.geom_pass for d in report_for(plan).decoupling_reports))
         if hints and seed_turns:
             def overflow(plan):
                 poses = pose_map(board, plan)

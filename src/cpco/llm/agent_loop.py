@@ -36,6 +36,7 @@ from coopt_v2.protocol import (
     ComponentPoseV2,
     ConflictWitness,
     Contractv2,
+    DecouplingV2Constraint,
     EquityWaiver,
     NeckDownPolicyV2,
     NetClassV2,
@@ -46,7 +47,7 @@ from coopt_v2.protocol import (
     ZoneHint,
 )
 from coopt_v2.waivers import eligible_passives
-from cpco.pack.clustering import _edge_lock, classify_component, is_ground_net, is_power_net
+from cpco.pack.clustering import _DECOUPLING_TARGETS, _edge_lock, classify_component, is_ground_net, is_power_net
 
 from .constraints_compiler import anchor_refs, clamp_anchor
 
@@ -68,11 +69,13 @@ _UPSTREAM_SYSTEM = (
     '"neck_down":{"min_width_mm":0.18,"max_length_mm":1.25}}],'
     '"net_class_neck_down":[{"net_class_name":"NAME","min_width_mm":0.20,"max_length_mm":1.0}],'
     '"decoupling_max_dist_mm":{"CAP_REF":2.5},'
+    '"decoupling_targets":{"CAP_REF":"TARGET_IC_REF"},'
     '"diff_pair_max_vias":{"PAIR_NAME":2},'
     '"zone_hints":[{"hint_id":"...","targets":["pack_id_or_ref"],"preferred_zone":"NORTH|SOUTH|EAST|WEST|CENTER","repel_from":[]}],'
     '"rationale":"concise reason"}.\n'
     "Rules: Never change pin-net assignments. Reuse exact designator, net, pack_id, and net_class_name strings "
-    "from the digest. Use net_classes to split off a new class or add nets to an existing class, "
+    "from the digest. Audit decoupling_pairs and use decoupling_targets only for ICs on the same power net. "
+    "Use net_classes to split off a new class or add nets to an existing class, "
     "resizing all its members. Omit neck_down or use null for uniform width. "
     "Keep high-current main supply trunks wide. Separate low-current logic and sensor rails entering "
     "fine-pitch ICs (e.g. 0.20–0.254 mm nominal with 0.15–0.20 mm pad-entry neck_down) to preserve "
@@ -340,26 +343,31 @@ def build_upstream_digest(
         ],
         "layer_policy": base_contract.layer_policy.policy,
         "decoupling_count": len(base_contract.decoupling),
+        "decoupling_pairs": [],
         "top_nets": [
             {"net": n, "pins": cnt, "min_pitch": net_min_pitch.get(n), "cls": class_by_net[n].name if n in class_by_net else ""}
             for n, cnt in net_pin_counts.most_common(14)
         ],
     }
-    # Preserve a complete footprint inventory before spending tokens on titles.
+    # Budget for ownership before optional titles, preserving the footprint inventory.
     budget = max_tokens - estimate_tokens(_UPSTREAM_SYSTEM) - estimate_tokens(payload)
-    if estimate_tokens(comp_rows) >= budget:
+    pairs = [{"cap": d.cap_ref, "target": d.target_ic, "net": d.power_net}
+             for d in base_contract.decoupling[:24]]
+    if estimate_tokens(comp_rows) + estimate_tokens(pairs) >= budget:
         comp_rows = [{k: v for k, v in row.items() if k not in ("title", "pitch")} for row in comp_rows]
-    if estimate_tokens(comp_rows) >= budget:
+    if estimate_tokens(comp_rows) + estimate_tokens(pairs) >= budget:
         for row in comp_rows:
             if "pin_sides" in row:
                 row["pin_sides"] = {side: nets[:2] for side, nets in row["pin_sides"].items()}
             else:
                 row.pop("angle")
-    for row in comp_rows:
-        budget -= estimate_tokens(compact(row) + ",")
-        if budget <= 0:
-            break
-        payload["components"].append(row)
+    for key, rows in (("components", comp_rows), ("decoupling_pairs", pairs)):
+        for row in rows:
+            cost = estimate_tokens(compact(row) + ",")
+            if cost > budget:
+                break
+            budget -= cost
+            payload[key].append(row)
     return payload
 
 
@@ -449,6 +457,9 @@ def _apply_net_classes(board, contract, items, provenance, changes, warnings):
         if not nets:
             continue
         width, gap = item.get("width_mm"), item.get("clearance_mm", min_gap)
+        if dimension(gap, .95 * min_gap, 1.0) and 0 < gap < min_gap <= 1.0:
+            warnings.append(f"Clamped clearance_mm for net_class {name} from {gap} to board minimum {min_gap} mm")
+            gap = min_gap
         if not dimension(width, min_width, 2.5) or not dimension(gap, min_gap, 1.0):
             warnings.append(f"Ignored invalid width_mm or clearance_mm for net_class {name}")
             continue
@@ -489,6 +500,46 @@ def _apply_net_classes(board, contract, items, provenance, changes, warnings):
         if classes != contract.net_classes:
             contract.net_classes = classes
             changes.append(f"net_class:{name}({width:g}mm,{len(members)}nets)")
+
+
+def _apply_decoupling_targets(board, contract, targets, changes, warnings):
+    aliases = anchor_refs(board)
+    parts = {c.id: c for c in board.components}
+    for ref, target_ref in targets.items():
+        cap = parts.get(aliases.get(ref))
+        target = parts.get(aliases.get(target_ref)) if isinstance(target_ref, str) else None
+        context = f"Ignored decoupling_target {ref}->{target_ref}"
+        if (not cap or not target or cap is target
+                or classify_component(target) not in _DECOUPLING_TARGETS):
+            warnings.append(f"{context}: unknown component or invalid IC")
+            continue
+        pair = next((d for d in contract.decoupling if aliases.get(d.cap_ref) == cap.id), None)
+        nets = {p.net for p in cap.pads if p.net}
+        rail = pair.power_net if pair else ""
+        if (not rail and classify_component(cap) == "CAPACITOR" and len(cap.pads) == 2
+                and any(map(is_ground_net, nets))):
+            rail = next(filter(is_power_net, nets), "")
+        if not rail or rail not in nets or is_ground_net(rail):
+            warnings.append(f"{context}: no valid capacitor power net")
+            continue
+        pad = min((p for p in target.pads if p.net == rail),
+                  key=lambda p: (p.pad_number, p.pad_id), default=None)
+        if pad is None:
+            warnings.append(f"{context}: no target pad on {rail}")
+            continue
+        if pair is None:
+            pair = DecouplingV2Constraint(cap_ref=ref)
+            contract.decoupling.append(pair)
+        elif aliases.get(pair.target_ic) == target.id and pair.target_pin and pair.target_endpoint:
+            continue
+        # The resolver retains explicit endpoints and re-adds all referenced ones.
+        if pair.target_endpoint:
+            contract.endpoint_refs = [e for e in contract.endpoint_refs if e != pair.target_endpoint]
+        pair.power_net = rail
+        pair.target_ic = target_ref
+        pair.target_pin = pad.pad_number
+        pair.target_endpoint = None
+        changes.append(f"decoupling_target:{cap.designator}->{target.designator}")
 
 
 def apply_upstream_semantic_patch(
@@ -641,7 +692,9 @@ def apply_upstream_semantic_patch(
     if isinstance(patch.get("net_classes"), list):
         _apply_net_classes(board, contract, patch["net_classes"], provenance, changes, warnings)
 
-    # 5. Decoupling max distance budgets
+    # 5. Resolve ownership before applying per-capacitor distance budgets.
+    if isinstance(patch.get("decoupling_targets"), dict):
+        _apply_decoupling_targets(board, contract, patch["decoupling_targets"], changes, warnings)
     if isinstance(patch.get("decoupling_max_dist_mm"), dict):
         for target_key, val in patch["decoupling_max_dist_mm"].items():
             if not any(target_key in (d.cap_ref, d.power_net) for d in contract.decoupling):

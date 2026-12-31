@@ -146,7 +146,9 @@ def relative_pose(component: ComponentInstance, anchor: ComponentInstance) -> tu
     return component.x_mm - anchor.x_mm, component.y_mm - anchor.y_mm, (component.angle_deg - anchor.angle_deg) % 360
 
 
-def make_decoupling(cap: ComponentInstance, target: ComponentInstance, net: str) -> DecouplingConstraint:
+def make_decoupling(
+    cap: ComponentInstance, target: ComponentInstance, net: str, *, unplaced: bool = False,
+) -> DecouplingConstraint:
     cap_points = [_world_xy(cap, pad.rel_x_mm, pad.rel_y_mm) for pad in cap.pads if pad.net == net]
     if not cap_points:
         cap_points = [(cap.x_mm, cap.y_mm)]
@@ -157,7 +159,7 @@ def make_decoupling(cap: ComponentInstance, target: ComponentInstance, net: str)
     ), default=(_distance(cap, target), ""))
     return DecouplingConstraint(
         cap_ref=cap.designator, target_ic=target.designator, target_pin=pin, power_net=net,
-        max_dist_mm=round(max(2.5, min(6.0, distance + 0.5)), 2),
+        max_dist_mm=2.5 if unplaced else round(max(2.5, min(6.0, distance + 0.5)), 2),
     )
 
 
@@ -204,6 +206,7 @@ def _power_rule(board: BoardIR, nets: set[str]) -> NetClassConstraint:
 class _Connectivity:
     def __init__(self, board: BoardIR):
         self.board = board
+        self.use_schematic_coords = False
         self.parts = {part.designator: part for part in board.components}
         self.roles = {ref: classify_component(part) for ref, part in self.parts.items()}
         self.nets = {ref: _nets(part) for ref, part in self.parts.items()}
@@ -233,9 +236,18 @@ class _Connectivity:
 
     def nearest(self, ref: str, candidates: Iterable[str]) -> str | None:
         part = self.parts[ref]
-        return min(candidates, key=lambda other: (
-            not _same_group(part, self.parts[other]), _distance(part, self.parts[other]), other,
-        ), default=None)
+
+        def rank(other: str):
+            candidate = self.parts[other]
+            if (self.use_schematic_coords and part.sch_sheet and part.sch_sheet == candidate.sch_sheet
+                    and part.sch_x is not None and part.sch_y is not None
+                    and candidate.sch_x is not None and candidate.sch_y is not None):
+                distance = math.hypot(part.sch_x - candidate.sch_x, part.sch_y - candidate.sch_y)
+                if math.isfinite(distance):
+                    return (0, distance, other)
+            return (1 if _same_group(part, candidate) else 2, _distance(part, candidate), other)
+
+        return min(candidates, key=rank, default=None)
 
     def decoupling_rail(self, ref: str) -> str | None:
         nets = self.nets[ref]
@@ -340,7 +352,8 @@ def _absorb_passives(links: _Connectivity, owners: dict[str, str]) -> None:
                        if links.roles[other] != "CAPACITOR" and _same_group(links.parts[ref], links.parts[other])}
         active = {other for other in rail_members if links.roles[other] in _DECOUPLING_TARGETS}
         preferred = {other for other in active if owners[other] in same_groups}
-        if target := links.nearest(ref, preferred or active):
+        candidates = active if links.use_schematic_coords else preferred or active
+        if target := links.nearest(ref, candidates):
             owners[ref] = owners[target]
 
     for group in links.connected_groups(links.parts.keys() - owners.keys(), links.private):
@@ -499,7 +512,7 @@ def _constraints(
             target = links.nearest(ref, (other for other in links.users[net] & members
                                         if links.roles[other] in _DECOUPLING_TARGETS))
             if target:
-                contract.decoupling.append(make_decoupling(parts[ref], parts[target], net))
+                contract.decoupling.append(make_decoupling(parts[ref], parts[target], net, unplaced=unplaced))
         if links.board.board_outline_bbox and links.roles[ref] in _CONNECTORS | {"SWITCH"}:
             if lock := _edge_lock(parts[ref], links.board.board_outline_bbox, unplaced=unplaced):
                 contract.spatial_locks.append(lock)
@@ -601,15 +614,30 @@ def _placement_is_unplaced(links: _Connectivity, groups: Iterable[set[str]]) -> 
     return False
 
 
-def discover_modules(board: BoardIR, *, for_placement: bool = False) -> list[ModuleCandidate]:
-    """Partition all components into deterministic, nonoverlapping hardware packs."""
-    links = _Connectivity(board)
+def _group_components(links: _Connectivity) -> dict[str, set[str]]:
     owners = _seed_groups(links)
     _absorb_passives(links, owners)
     groups = defaultdict(set)
     for ref, anchor in owners.items():
         groups[anchor].add(ref)
-    unplaced = for_placement and _placement_is_unplaced(links, groups.values())
+    return groups
+
+
+def discover_modules(board: BoardIR, *, for_placement: bool = False) -> list[ModuleCandidate]:
+    """Partition all components into deterministic, nonoverlapping hardware packs."""
+    links = _Connectivity(board)
+    # One provisional group detects off-board imports and widespread overlap
+    # without treating an isolated intra-group collision as a blank board.
+    has_sheets = not board.tracks and any(p.sch_sheet for p in board.components)
+    links.use_schematic_coords = has_sheets and _placement_is_unplaced(links, [set(links.parts)])
+    groups = _group_components(links)
+    # Cross-group collisions and repeated sparse groups need actual ownership.
+    unplaced = links.use_schematic_coords or (
+        (for_placement or has_sheets) and _placement_is_unplaced(links, groups.values())
+    )
+    if unplaced and has_sheets and not links.use_schematic_coords:
+        links.use_schematic_coords = True
+        groups = _group_components(links)
     return sorted((_module(links, anchor, members, unplaced=unplaced)
                    for anchor, members in groups.items()), key=lambda m: m.pack_id)
 

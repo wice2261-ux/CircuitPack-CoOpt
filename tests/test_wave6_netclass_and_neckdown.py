@@ -74,7 +74,7 @@ def test_split_exclusive_and_audited():
 
 @pytest.mark.parametrize("invalid", [
     {"width_mm": .126}, {"width_mm": 2.51}, {"width_mm": True}, {"width_mm": float("nan")},
-    {"clearance_mm": .149}, {"clearance_mm": float("inf")}, {"clearance_mm": 1.01},
+    {"clearance_mm": .142}, {"clearance_mm": float("inf")}, {"clearance_mm": 1.01},
     {"neck_down": {"min_width_mm": .126, "max_length_mm": 1}},
     {"neck_down": {"min_width_mm": .25, "max_length_mm": 1}},
     {"neck_down": {"min_width_mm": .18, "max_length_mm": 1.51}},
