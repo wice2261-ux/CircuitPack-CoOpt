@@ -104,17 +104,17 @@ flowchart LR
 | **BoardB_MCU_Base** | `22 → 1` (**可修 `21 → 0`**) | `52/52` · `0` · `0` | `56.82%` | 45（可关） | 焊盘板边 `2.690 mm` · `U3-OSC1 6.15 mm` |
 | **BoardC_IMU_4L** (4层) | `10 → 1` (**可修 `9 → 0`**) | `244/244` (重铺一致) · `0` · `0` | `70.15%` | 174（可关） | `R5/C11/C12` 居中直连 · 45° 干净折角 · 差分 0 报错 |
 
-### 4. 真·纯原理图 → 空白 PCB 全链路大满贯（Wave 4–6.5，零原版 PCB 文件复用）
+### 4. 真·纯原理图 → 空白 PCB 全链路 + 高级 DFM/EMC 大满贯（Wave 4–7，零原版 PCB 文件复用）
 
-区别于“在已有原板上清线或打散”，系统已打通原生 **「纯原理图（仅 `sch/`）→ `cpco sch-to-pcb` 新建空白 2/4 层 PCB → 自动板框/层栈/铺铜 → 原理图空间去耦自动归属 → Agent Stage 1 语义规划（核心锚点 + 按电流分级电源线宽 + 敏感器件禁铜区）→ 双核摆布 + Rust 细间距主动降宽 → 原生重铺与 `PCB_Drc` 验收」** 全链路（彻底消除原板遗留幽灵禁铜区、原板铺铜复用与历史 `Netlist Error`）：
+区别于“在已有原板上清线或打散”，系统已打通原生 **「纯原理图（仅 `sch/`）→ `cpco sch-to-pcb` 新建空白 2/4 层 PCB → 自动板框/层栈/铺铜 → 原理图空间去耦自动归属 → 本体丝印框零冲突摆放（区分封装几何外形与位号文字）→ Agent Stage 1 语义规划（核心锚点 + 分级电源线宽 + 晶振禁铜区 + MEMS 传感底腹禁过孔）→ 双核摆布 + Rust 细间距主动降宽 → 空洞区自动补地孔 + 晶振外围包地线/护栏过孔 + 原生泪滴 → 原生重铺与 `PCB_Drc` 验收」** 全链路（彻底消除原板遗留幽灵禁铜区、原板铺铜复用与历史 `Netlist Error`）：
 
-| 基准板 | 模式 | 新建层栈 & 板框 | 连通端点 | 走线 / 过孔 | 关键硬件工艺验证 | 立创原生 `PCB_Drc` |
-| :--- | :--- | :--- | :---: | :---: | :--- | :---: |
-| **BoardA_USB_Power** (12 元件) | Wave 5 `rule` | 2L `[1,2]` · 自动 `24×18 mm` | **51/51 (100%)** | `166.2 mm` / 24 | USB1 底边朝外无阻挡 · 2L 自动 GND 铺铜一致 | **`0 Error / 0 Warning` (`passed`)** |
-| **BoardB_MCU_Base** (11 元件) | Wave 5 `rule` | 2L `[1,2]` · 自动 `23×17 mm` | **52/52 (100%)** | `141.2 mm` / 11 | `OSC1` 全层禁铜区自动居中 · 2L 自动 GND 铺铜一致 | **`0 Error / 0 Warning` (`passed`)** |
-| **BoardC_IMU_4L** (61 元件) | **Wave 6.5 Gemini Stage 1 + 双核** | **4L `[1,15,16,2]` · `50×36 mm`** | **244/244 (100%)** | **`894.7 mm` / 134** *(纯单面 0 底层器件)* | **4×IMU 共质心紧密对称 2×2** (`5.6×5.2 mm`) · **8/8 颗 IMU 去耦按原理图归属精准贴紧** (`C11/C12→U6` `2.51/3.18 mm`) · **分级电源线宽** (`3V3=0.20 mm` / `5V=0.40 mm`) · **L15 完整地平面 0 切割** · **`OSC1` 禁铜区居中** · **4L 自动铺铜重铺一致** | **`0 Error / 0 Warning` (`passed`)** |
+| 基准板 | 模式 | 新建层栈 & 板框 | 连通端点 | 丝印框重叠 / 传感底腹过孔 | 补地孔 / 晶振包地 (`孔/线`) | 关键硬件工艺验证 | 立创原生 `PCB_Drc` |
+| :--- | :--- | :--- | :---: | :---: | :---: | :--- | :---: |
+| **BoardA_USB_Power** (12 元件) | **Wave 7 `rule`** | 2L `[1,2]` · 自动 `24×18 mm` | **51/51 (100%)** | **0** / — | **18** / — | `USB1` 底边朝外无阻挡 · 0 底层器件 · 2L 自动 GND 铺铜一致 | **`0 Error / 0 Warning` (`passed`)** |
+| **BoardB_MCU_Base** (11 元件) | **Wave 7 `rule`** | 2L `[1,2]` · 自动 `23×17 mm` | **52/52 (100%)** | **0** / — | **12** / **2 / 0** | `OSC1` 全层禁铜区自动居中 · 0 底层器件 · 2L 自动 GND 铺铜一致 | **`0 Error / 0 Warning` (`passed`)** |
+| **BoardC_IMU_4L** (61 元件) | **Wave 7 Gemini Stage 1 + 双核** | **4L `[1,15,16,2]` · `50×36 mm`** | **244/244 (100%)** | **0** / **`U5: 0, U10: 0`** | **36** / **6 / 4** | **纯单面 0 底层器件** · **4×IMU 共质心对称 2×2** · **8/8 颗 IMU 去耦按原理图归属贴紧** (`C11/C12→U6` `3.02/3.32 mm`) · **分级电源/地扇出线宽** (`5V=0.40 / GND=0.25 / 3V3=0.20 mm`) · **L15 完整地平面 0 切割** (`1457.6 mm²`，L1 顶层 `904.0 mm²`) · **266 原生泪滴** · **4L 重铺一致** | **`0 Error / 0 Warning` (`passed`)** |
 
-> 完整演进对比与验收归档见 [WAVE5_VERIFICATION_REPORT.md](outputs/wave5-sch2pcb-showcase/WAVE5_VERIFICATION_REPORT.md) 与 [WAVE6_VERIFICATION_REPORT.md](outputs/wave6-boardc-244-perfect/WAVE6_VERIFICATION_REPORT.md)。
+> 完整演进对比与验收归档见 [WAVE5_VERIFICATION_REPORT.md](outputs/wave5-sch2pcb-showcase/WAVE5_VERIFICATION_REPORT.md)、[WAVE6_VERIFICATION_REPORT.md](outputs/wave6-boardc-244-perfect/WAVE6_VERIFICATION_REPORT.md) 与 [WAVE7_VERIFICATION_REPORT.md](outputs/wave7-dfm-emc-showcase/WAVE7_VERIFICATION_REPORT.md)。
 
 ### 5. 四大官方验收案例（`benchmarks/run_acceptance.py`）
 - `case1_imu_coopt`：**PASS**（61 器件 4 层 IMU 板，综合分 `0.00 → 58.95`，0 底层器件，0 验证错误）
@@ -165,9 +165,9 @@ cpco compile-constraints benchmarks/boards/BoardC_IMU_4L/BoardC_IMU_4L.eprj3 \
 cpco coopt benchmarks/boards/BoardC_IMU_4L/BoardC_IMU_4L.eprj3 \
   --agent-mode off --repour auto --time-budget 180 --out-dir ./outputs/demo_boardc --validate
 
-# 开启三段式 Agent 闭环与 G6 原生 PCB_Drc 违例汇总二轮修复（支持 rule / api / harness）
+# 开启三段式 Agent 闭环与 G6 原生 PCB_Drc 二轮修复（支持泪滴 / 空洞补地孔 / 晶振包地可开关选项）
 cpco coopt benchmarks/boards/BoardB_MCU_Base/BoardB_MCU_Base.eprj3 \
-  --agent-mode rule --native-drc --teardrops --out-dir ./outputs/demo_boardb_drc --validate
+  --agent-mode rule --native-drc --teardrops --stitch-vias --crystal-guard --out-dir ./outputs/demo_boardb_drc --validate
 
 # 通过宿主 Harness 协议接入 Antigravity (Gemini) / Codex (GPT)，无需原生 API Key
 cpco coopt benchmarks/boards/BoardC_IMU_4L/BoardC_IMU_4L.eprj3 \
@@ -191,7 +191,7 @@ python benchmarks/run_ladder_acceptance.py --levels 0,1,2,3,4,5,6,7 --out-dir ./
 python benchmarks/run_external_comparison.py --out ./work_temp/external_run
 python benchmarks/run_agent_closed_loop_benchmark.py --modes off,rule --out-dir ./work_temp/agent_bench
 
-# 全量自动化回归测试（Rust 174 项 & Python 470+ 项）
+# 全量自动化回归测试（Rust 175 项 & Python 540+ 项）
 cargo test --manifest-path nextgen_engine/rust/coopt-router-rs/Cargo.toml --offline
 pytest -q -p no:cacheprovider
 ```
