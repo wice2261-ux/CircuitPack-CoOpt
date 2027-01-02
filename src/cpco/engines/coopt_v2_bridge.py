@@ -237,8 +237,9 @@ def contract_v1_to_v2(board_v2: BoardIRv2, contract: ConstraintContract, *, deri
 
 
 def contract_v2_to_v1(contract: Contractv2) -> ConstraintContract:
-    """Project shared fields into v1, dropping v2-only resolution and audit metadata."""
-    return ConstraintContract.model_validate(contract.model_dump(exclude={"schema_version"}))
+    """Lossy compatibility view for V1 reports. Never use it to reconstruct V2."""
+    shared = set(ConstraintContract.model_fields) - {"schema_version"}
+    return ConstraintContract.model_validate(contract.model_dump(include=shared))
 
 
 def plan_v2_to_v1(plan: PlacementPlanV2, *, engine_name: str | None = None,

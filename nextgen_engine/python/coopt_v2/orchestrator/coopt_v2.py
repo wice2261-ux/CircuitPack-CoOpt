@@ -151,6 +151,9 @@ def accepts_trial(best: AuditReportV2, trial: AuditReportV2, source_audit=None, 
         return reject("complete_regression")
     # Match physical constraint identities even if reports were reordered.
     def cap_key(d):
+        # An explicit intent ID must not mask a substitution of physical pads.
+        if d.endpoint_digest:
+            return d.constraint_id, d.endpoint_digest
         return d.constraint_id or (d.cap_ref, d.target_ic, d.target_pin, d.power_net)
 
     def pair_key(p):
@@ -642,7 +645,7 @@ class CounterfactualOrchestratorV2:
             if not budget_left() or monotonic() >= deadline:
                 break
             counts = {w.signature: previous_counts.get(w.signature, 0) + 1 for w in observations}
-            best.benders_cuts.extend(proven_cuts(board, best.placement, observations, best.benders_cuts))
+            best.benders_cuts.extend(proven_cuts(board, best.placement, observations, best.benders_cuts, contract))
             clusters = conflict_clusters(board, best.placement, observations, best.audit, best.routing.result)
             selected = scheduler.select(clusters, best.audit, iteration)
             if not clusters and iteration == 1:

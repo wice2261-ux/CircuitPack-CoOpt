@@ -92,14 +92,16 @@ def test_native_width_and_clearance_floors():
     board = _board()
     board.native_rules = NativeRuleInventory(native_track_mm=.18, native_contact_mm=.17)
     base = _power("rail")
-    item = {"name": "logic_power", "nets": ["rail"], "width_mm": .25, "clearance_mm": .17}
-    for invalid in ({"width_mm": .17}, {"clearance_mm": .16},
-                    {"neck_down": {"min_width_mm": .17, "max_length_mm": 1}}):
+    item = {"name": "logic_power", "nets": ["rail"], "width_mm": .25, "clearance_mm": .18}
+    for invalid in ({"width_mm": .126}, {"clearance_mm": .17},
+                    {"neck_down": {"min_width_mm": .126, "max_length_mm": 1}}):
         contract, changes, warnings = apply_upstream_semantic_patch(board, base, {"net_classes": [item | invalid]})
         assert warnings and not changes and contract.net_classes == base.net_classes
-    item["width_mm"] = .18
+    item["width_mm"] = .17
+    item["neck_down"] = {"min_width_mm": .15, "max_length_mm": 1}
     contract, _, warnings = apply_upstream_semantic_patch(board, base, {"net_classes": [item]})
-    assert not warnings and contract.net_classes[0].width_mm == .18
+    assert not warnings and contract.net_classes[0].width_mm == .17
+    assert contract.net_classes[0].width_profile.neck_down.min_width_mm == .15
 
 
 def test_prompt_and_digest_expose_power_sizing_and_sensor_placement():

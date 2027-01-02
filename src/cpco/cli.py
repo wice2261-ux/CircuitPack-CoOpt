@@ -235,7 +235,7 @@ def _coopt_cli(args: argparse.Namespace) -> tuple[dict, str]:
         config=CoOptConfig(enable_teardrops=args.teardrops, enable_stitch_vias=args.stitch_vias,
                            enable_crystal_guard=args.crystal_guard),
         routing_engine_spec=args.routing_engine, max_iterations=args.iterations, out_dir=args.out_dir,
-        write_back=args.write_back, replace_unlocked_routes=not args.keep_existing_routes,
+        write_back=args.write_back, allow_partial_writeback=args.allow_partial_writeback, replace_unlocked_routes=not args.keep_existing_routes,
         emit_report_html=not args.no_report, run_validate=args.validate, run_native_drc=args.native_drc,
         time_budget_s=args.time_budget, placer_mode=args.placer, repour_mode=args.repour,
         agent_mode=args.agent_mode, agent_intents=tuple(args.agent_intent),
@@ -260,6 +260,11 @@ def _coopt_cli(args: argparse.Namespace) -> tuple[dict, str]:
         drc = report.native_drc_summary
         lines.append(f"Native PCB_Drc  {drc['native_drc_status']} | {drc['error_count']} errors, "
                      f"{drc['warning_count']} warnings")
+    if report.release_status:
+        lines.append(f"Release  {report.release_tier} | {report.release_status} "
+                     + ", ".join(report.release_blocking_reasons))
+    if report.candidate_pcb_path:
+        lines.append(f"Candidate  {report.candidate_pcb_path}")
     if report.agent_loop:
         al = report.agent_loop
         lines.append(
@@ -401,6 +406,8 @@ def _parser() -> argparse.ArgumentParser:
     coopt.add_argument("--agent-harness-dir", type=Path)
     coopt.add_argument("--out-dir", type=Path)
     coopt.add_argument("--write-back", action="store_true")
+    coopt.add_argument("--allow-partial-writeback", action="store_true",
+                       help="Permit --write-back to overwrite the source even when release checks fail")
     coopt.add_argument("--teardrops", action=argparse.BooleanOptionalAction, default=True,
                        help="Generate native copper tapers on clear router exits (default on)")
     coopt.add_argument("--stitch-vias", action=argparse.BooleanOptionalAction, default=True,

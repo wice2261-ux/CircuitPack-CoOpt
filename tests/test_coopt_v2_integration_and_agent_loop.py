@@ -192,7 +192,7 @@ def test_upstream_harness_matches_digest(tmp_path):
 def test_downstream_clean_and_validation_veto():
     board, base = _agent_case()
     client, _ = create_shared_agent_client("rule")
-    audit = AuditReportV2(connected_endpoints=2, total_endpoints=2)
+    audit = AuditReportV2(connected_endpoints=2, total_endpoints=2, manufacturing_status="resolved")
     for errors, expected in ((0, "approve"), (1, "escalate_to_human")):
         decision, _, revised = review_downstream_audit(
             board, PlacementPlanV2.from_board(board), RoutingResultV2(), base, audit,
@@ -256,7 +256,8 @@ def test_real_board_api(tmp_path):
                                llm_responder=responder, emit_report_html=False)
     _assert_connected(report.model_dump())
     summary = report.agent_loop
-    assert summary["downstream_verdict"] == "approve"
+    assert "unverified_manufacturing" in report.release_blocking_reasons
+    assert summary["downstream_verdict"] == "escalate_to_human"
     assert summary["estimated"] is False
     # Upstream + downstream always run; midstream runs only when Stage 2 hits a conflict.
     assert summary["total_api_calls"] == len(calls) >= 2
@@ -280,7 +281,8 @@ def test_real_board_cli_rule(tmp_path, capsys):
                  "--out-dir", str(tmp_path), "--no-report", "--json"]) == 0
     report = json.loads(capsys.readouterr().out)
     _assert_connected(report)
-    assert report["agent_loop"]["downstream_verdict"] == "approve"
+    assert "unverified_manufacturing" in report["release_blocking_reasons"]
+    assert report["agent_loop"]["downstream_verdict"] == "escalate_to_human"
     assert report["report_html_path"] is None and not (tmp_path / "report.html").exists()
 
 

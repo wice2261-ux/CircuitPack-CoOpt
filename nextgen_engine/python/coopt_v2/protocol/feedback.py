@@ -30,6 +30,9 @@ class ConflictWitness(ProtocolModel):
     capacity_mm: float = Field(default=0, ge=0)
     overflow_mm: float = Field(default=0, ge=0)
     pose_digest: str = ""
+    rule_digest: str = ""
+    region_digest: str = ""
+    dependent_comp_poses: dict[str, tuple[float, float, float]] = Field(default_factory=dict)
     assumptions: list[str] = Field(default_factory=list)
     blocking_comp_ids: list[str] = Field(default_factory=list)
     blocking_object_ids: list[str] = Field(default_factory=list)
@@ -74,6 +77,8 @@ class BendersCut(ProtocolModel):
     cut_id: str
     witness: ConflictWitness
     blocking_poses: dict[str, tuple[float, float, float]] = Field(default_factory=dict)
+    rule_digest: str = ""
+    dependent_comp_poses: dict[str, tuple[float, float, float]] = Field(default_factory=dict)
 
     @model_validator(mode="after")
     def require_proof(self):

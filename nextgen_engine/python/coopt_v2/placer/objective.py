@@ -125,8 +125,12 @@ def _functional_links(board, contract):
         for p in c.pads:
             if p.net:
                 targets[p.net].append((c, p))
-    constrained = {(d.cap_endpoint.comp_id, d.target_endpoint.comp_id)
-                   for d in contract.decoupling if d.cap_endpoint and d.target_endpoint}
+    refs = component_refs(board)
+    constrained = {
+        (d.cap_endpoint.comp_id if d.cap_endpoint else refs.get(d.cap_ref),
+         d.power_net or (d.cap_endpoint.net if d.cap_endpoint else ""))
+        for d in contract.decoupling
+    }
     for c in board.components:
         clock = len(c.pads) in (2, 4) and (
             roles[c.id] == "OSCILLATOR" or bool(re.search(r"crystal|xtal|\d\s*[kmg]?hz", c.value, re.I)))
@@ -136,6 +140,8 @@ def _functional_links(board, contract):
             continue
         for pad in c.pads:
             if not pad.net or is_ground_net(pad.net) or is_power_net(pad.net) != bool(bypass):
+                continue
+            if (c.id, pad.net) in constrained:
                 continue
             # A crystal can have two separate point-to-point signal nets. A
             # bypass can share its rail with several ICs. Prefer the original
@@ -150,8 +156,7 @@ def _functional_links(board, contract):
                 return not same, pad_center_world(pad, c).distance(pad_center_world(p, t)), t.id, p.pad_number
 
             t, p = min(candidates, key=rank)
-            if (c.id, t.id) not in constrained:
-                yield (c.id, pad.pad_number, pad.pad_id, pad.net), (t.id, p.pad_number, p.pad_id, p.net), clock
+            yield (c.id, pad.pad_number, pad.pad_id, pad.net), (t.id, p.pad_number, p.pad_id, p.net), clock
 
 
 def objective_terms(model, request, xy, rotations, bounds, scale, layers=None):

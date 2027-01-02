@@ -7,8 +7,10 @@ from typing import NamedTuple
 from .._geometry import pose_digest
 from .._timing import measure
 from ..eval import AuditReportV2
+from ..planner.channel_graph import current_cuts
 from ..planner.placement import component_refs, pose_map, resolve_mobility_policies
 from ..protocol import BBox2D, BendersCut, PlacementPlanV2, RoutingOutputV2
+from ..protocol.rules import resolve_effective_rules
 from ..protocol.spi import dispatch_deadline
 from .cpsat_placer import CPSATPlacementEngineV2, NoLegalPlacement, _blocks
 
@@ -80,10 +82,14 @@ def _positions(poses, ids):
     return {i: (poses[i].x_mm, poses[i].y_mm, poses[i].angle_deg) for i in sorted(ids)}
 
 
-def proven_cuts(board, plan, witnesses, existing):
+def proven_cuts(board, plan, witnesses, existing, contract=None):
     refs = component_refs(board)
     poses = pose_map(board, plan)
+    if contract is not None:
+        existing = current_cuts(board, contract, plan, existing)
     seen = {cut.cut_id for cut in existing}
+    candidates = []
+    digest = ""
     for witness in witnesses:
         if (witness.evidence_level != "CAPACITY_CUT_PROOF" or witness.kind == "solver_timeout"
                 or not witness.blocking_comp_ids or not all(i in refs for i in witness.blocking_comp_ids)):
@@ -91,8 +97,17 @@ def proven_cuts(board, plan, witnesses, existing):
         ids = {refs[i] for i in witness.blocking_comp_ids}
         key = f"{witness.signature}:{pose_digest(poses, ids)}"
         if key not in seen:
-            seen.add(key)
-            yield BendersCut(cut_id=key, witness=witness, blocking_poses=_positions(poses, ids))
+            if contract is not None and not witness.rule_digest and not digest:
+                digest = resolve_effective_rules(board, contract).effective_rule_digest
+            candidates.append(BendersCut(cut_id=key, witness=witness, blocking_poses=_positions(poses, ids),
+                                         rule_digest=witness.rule_digest or digest,
+                                         dependent_comp_poses=witness.dependent_comp_poses))
+    if contract is not None:
+        candidates = current_cuts(board, contract, plan, candidates)
+    for cut in candidates:
+        if cut.cut_id not in seen:
+            seen.add(cut.cut_id)
+            yield cut
 
 
 def solve_scoped_master_slave(request, router, best, witness, *, time_budget_s, max_blocks=4,
@@ -118,7 +133,8 @@ def solve_scoped_master_slave(request, router, best, witness, *, time_budget_s, 
         x, y, u, v = witness.region_bbox.bounds
         cx, cy = (x + u) / 2, (y + v) / 2
         window = BBox2D.from_bounds((cx - 6, cy - 6, cx + 6, cy + 6))
-    cuts = {c.cut_id: c for c in (*best.benders_cuts, *request.benders_cuts)}
+    valid = current_cuts(board, contract, best.placement, [*best.benders_cuts, *request.benders_cuts])
+    cuts = {c.cut_id: c for c in valid}
     request = request.model_copy(update=dict(mode="optimize", previous_placement=best.placement,
                                              local_window=window, benders_cuts=list(cuts.values())))
     scope = _select_scope(request, witness, max_blocks, sync_isomorphic)
@@ -189,6 +205,6 @@ def solve_scoped_master_slave(request, router, best, witness, *, time_budget_s, 
         if accept:
             return ScopedResult(plan, routing, audit, added, attempts)
         if routing is not None:
-            added.extend(proven_cuts(board, plan, routing.feedback.witnesses, local.benders_cuts))
+            added.extend(proven_cuts(board, plan, routing.feedback.witnesses, local.benders_cuts, contract))
         scope.exclusions.append(_positions(poses, scope.members))
     return ScopedResult(best.placement, best.routing, best.audit, added, attempts)

@@ -1,5 +1,6 @@
 """Conservative ground stitching and crystal shielding for native PCB writeback."""
 
+import re
 from collections import defaultdict
 from math import ceil, dist, floor, inf
 
@@ -8,7 +9,7 @@ from shapely.ops import polylabel, unary_union
 
 from cpco.eprj3.stream import RecordStream
 from cpco.eprj3.writer import apply_routing_to_epcb2
-from cpco.pack.clustering import is_ground_net
+from cpco.pack.clustering import _needs_clock_keepout, classify_component, is_ground_net
 from cpco.spi import RoutingResult
 
 from ..eval.copper import copper_primitives
@@ -17,6 +18,10 @@ from ..protocol.rules import resolve_effective_rules
 from .paths import polygon_parts
 
 _MAX_STITCHES = 36
+# The generic clock detector accepts a frequency alone (also common on RF parts).
+_NON_CLOCK = re.compile(
+    r"ANTENNA|\bANT(?![A-Z])|MAGNETOMETER|CREEPAGE|HIGH[ _-]?VOLTAGE|ANALOG|天线|磁力计|爬电|高压|模拟", re.I,
+)
 
 
 def _ground(board, guard_layers=()):
@@ -101,9 +106,9 @@ class _Layout:
                 if policy.region_bbox is None:
                     return Polygon()
                 blocked.append(box(*policy.region_bbox.bounds).buffer(radius + .01))
-        types = {"COPPER", "VIA" if via else "TRACK"}
+        operation = "VIA" if via else "TRACK"
         for r in self.keepouts:
-            if r.applies_to(layers) and (not r.prohibit_types or types.intersection(r.prohibit_types)):
+            if r.applies_to(layers) and (not r.prohibit_types or operation in map(str.upper, r.prohibit_types)):
                 blocked.append(r.polygon.buffer(radius + self.gap))
         for c in self.copper:
             if c.cavity is not None:
@@ -129,8 +134,9 @@ class _Layout:
                       and r.net == self.net and r.applies_to([layer])]
         if boundaries:
             pour = pour.intersection(unary_union(boundaries))
-        blocked = [r.polygon.buffer(self.gap + .12) for r in self.keepouts if r.applies_to([layer])
-                   and (not r.prohibit_types or {"POUR", "COPPER"}.intersection(r.prohibit_types))]
+        # A stitching land needs room inside its pour, even where drilling is legal.
+        blocked = [r.polygon.buffer(self.gap + self.dia / 2) for r in self.keepouts if r.applies_to([layer])
+                   and (not r.prohibit_types or {"POUR", "COPPER"}.intersection(map(str.upper, r.prohibit_types)))]
         anchors = []
         for c in self.copper:
             if layer not in c.layers:
@@ -279,14 +285,22 @@ def _join(a, b, side, zone):
 def insert_crystal_guards(stream, index, board, placement, routing, contract=None):
     board = board.with_placed_regions(placement, contract)
     poses = _poses(board, placement)
-    reasons = {k.comp_ref for k in getattr(contract, "component_keepouts", ())
-               if k.reason == "crystal_copper_keepout"}
+    reasons = defaultdict(set)
+    for spec in getattr(contract, "component_keepouts", ()):
+        reasons[spec.comp_ref].add(spec.reason)
+    components = {c.id: c for c in board.components}
     targets = defaultdict(list)
     for region in board.geometry_regions:
         pose = poses.get(region.bound_comp_id)
         if region.kind != "keepout" or not pose:
             continue
-        if "COPPER" in region.prohibit_types or reasons.intersection((pose.comp_id, pose.designator)):
+        comp = components[pose.comp_id]
+        labels = reasons[comp.id] | reasons[comp.designator]
+        if "crystal_copper_keepout" in labels or (
+            "COPPER" in map(str.upper, region.prohibit_types)
+            and not _NON_CLOCK.search(" ".join((comp.device_title, comp.package, comp.value, *labels)))
+            and _needs_clock_keepout(comp, classify_component(comp))
+        ):
             layer = 1 if pose.layer == "TOP" else 2
             targets[pose.comp_id, layer].append(region.polygon)
     if not targets:

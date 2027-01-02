@@ -4,6 +4,7 @@ from collections import defaultdict
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from heapq import heappop, heappush
+from hashlib import sha256
 from itertools import combinations
 from math import ceil, dist, floor, hypot, sqrt
 
@@ -13,7 +14,7 @@ from shapely import STRtree
 from shapely.geometry import LineString, Point, Polygon, box
 from shapely.ops import unary_union
 
-from ..protocol.rules import layer_allows_tracks, layer_cost_multiplier
+from ..protocol.rules import layer_allows_tracks, layer_cost_multiplier, resolve_effective_rules
 from .._geometry import courtyard_world, footprint_to_world, pose_digest
 from ..eval.auditor import _outline
 from ..eval.copper import _track_points, copper_primitives
@@ -325,20 +326,60 @@ def _portal_edges(graph, board, contract, poses, ports, nodes, lattice, track_al
     return terminals
 
 
-def _proofs(board, poses, contract, ports, widths, outline, cutouts):
-    """Certify immutable geometric separators using trace-width lower bounds."""
+def _proof_fixed(board, poses, contract):
     fixed = {c.id for c in board.components if c.locked}
     refs = {c.designator: c.id for c in board.components} | {c.id: c.id for c in board.components}
     fixed.update(refs.get(lock.comp_ref, lock.comp_ref) for lock in contract.spatial_locks if lock.lock_type == "fixed")
     originals = _pose_map(board, None)
-    fixed = {ref for ref in fixed if ref in originals and pose_digest([poses[ref]]) == pose_digest([originals[ref]])}
-    if len(fixed) < 2:
-        return []
-    relevant = [
+    return {ref for ref in fixed if ref in originals and pose_digest([poses[ref]]) == pose_digest([originals[ref]])}
+
+
+def _proof_regions(board, fixed):
+    return [
         r for r in board.geometry_regions
         if r.kind in {"board_outline", "cutout", "route_keepin"}
-        or _blocks_routing(r, "TRACK", "VIA")
+        or (_blocks_routing(r, "TRACK", "VIA") and (
+            r.bound_comp_id in fixed or (not r.bound_comp_id and r.mutation_policy != "component_bound")))
     ]
+
+
+def _region_digest(regions):
+    return sha256("\n".join(sorted(r.model_dump_json() for r in regions)).encode()).hexdigest()
+
+
+def current_cuts(board, contract, placement, cuts):
+    """Validate proof premises before either scoring or excluding placements."""
+    if not cuts:
+        return []
+    poses = _pose_map(board, placement)
+    fixed = _proof_fixed(board, poses, contract)
+    digest = resolve_effective_rules(board, contract).effective_rule_digest
+    regions = None
+    valid = []
+    for cut in cuts:
+        proof = cut.witness
+        if any(d and d != digest for d in (cut.rule_digest, proof.rule_digest)):
+            continue
+        if any(i not in fixed or (poses[i].x_mm, poses[i].y_mm, poses[i].angle_deg) != expected
+               for deps in (cut.dependent_comp_poses, proof.dependent_comp_poses)
+               for i, expected in deps.items()):
+            continue
+        if proof.region_digest:
+            if regions is None:
+                projected = board.with_placed_regions(placement or PlacementPlanV2.from_board(board), contract)
+                regions = _region_digest(_proof_regions(projected, fixed))
+            if regions != proof.region_digest or pose_digest(poses, proof.dependent_comp_poses) != proof.pose_digest:
+                continue
+        valid.append(cut)
+    return valid
+
+
+def _proofs(board, poses, contract, ports, widths, outline, cutouts):
+    """Certify immutable geometric separators using trace-width lower bounds."""
+    fixed = _proof_fixed(board, poses, contract)
+    if len(fixed) < 2:
+        return []
+    relevant = _proof_regions(board, fixed)
     # The graph can use approximations, but a permanent cut must use exact boundaries.
     if any(not region.exact for region in relevant):
         return []
@@ -346,8 +387,13 @@ def _proofs(board, poses, contract, ports, widths, outline, cutouts):
     keepouts = [r for r in relevant if r.kind in {"keepout", "cutout"}]
     if not keepouts:
         return []
-    track_space = _restrictions(board, outline, cutouts, "TRACK")
-    via_space = _restrictions(board, outline, cutouts, "VIA")
+    # Use the same immutable subset for both station selection and cross-sections.
+    barriers = board.model_copy(update={"geometry_regions": relevant})
+    track_space = _restrictions(barriers, outline, cutouts, "TRACK")
+    via_space = _restrictions(barriers, outline, cutouts, "VIA")
+    owners = {r.bound_comp_id for r in keepouts if r.bound_comp_id in fixed}
+    rule_digest = resolve_effective_rules(board, contract).effective_rule_digest
+    region_digest = _region_digest(relevant)
     comps = {c.id: c for c in board.components}
     all_traces = defaultdict(list)
     for item in board.tracks:
@@ -389,12 +435,15 @@ def _proofs(board, poses, contract, ports, widths, outline, cutouts):
             if demand <= capacity + _EPS:
                 continue
             ids = sorted({p.comp_id for net in charged for p in stable[net][0]})
+            dependencies = sorted(owners.union(ids))
             bbox = BBox2D.from_bounds(cut.bounds)
             result.append(ConflictWitness(
                 witness_id=f"capacity-cut:{axis}:{at:g}", kind="channel_overflow", evidence_level="CAPACITY_CUT_PROOF",
                 object_refs=sorted(set(ids + charged)), layer_ids=board.active_copper_layers, region_bbox=bbox,
                 demand_mm=demand, capacity_mm=capacity, overflow_mm=demand - capacity,
-                pose_digest=pose_digest(poses, ids), blocking_comp_ids=ids, assumptions=[
+                rule_digest=rule_digest, region_digest=region_digest,
+                dependent_comp_poses={i: (poses[i].x_mm, poses[i].y_mm, poses[i].angle_deg) for i in dependencies},
+                pose_digest=pose_digest(poses, dependencies), blocking_comp_ids=ids, assumptions=[
                     f"Fixed endpoint pads of {', '.join(sorted(charged))} lie on opposite sides of the full separator.",
                     "The exact outline, cutouts and copper restrictions persist across placement trials.",
                     "The sum of open cross-sections on every active copper layer is an upper bound on track capacity.",

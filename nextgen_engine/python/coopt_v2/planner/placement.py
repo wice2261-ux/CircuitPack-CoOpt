@@ -17,7 +17,7 @@ from ..protocol import (
 from ..protocol.constraints import policy_fixed_ids
 from ..protocol.rules import resolve_effective_rules
 from ..waivers import effective_contract
-from .channel_graph import build_channel_graph, price_channel_congestion
+from .channel_graph import build_channel_graph, current_cuts, price_channel_congestion
 from .mating import plug_access_clear, resolve_edge_locks
 from .topology import evaluate_port_inversions, rotate_rigid_group
 
@@ -117,8 +117,11 @@ class PlacementScorer:
     def __init__(self, request):
         from ..placer.packing import preserved_via_bounds
 
-        self.request = request
         self.board, self.contract = request.board, effective_contract(request.board, request.contract)
+        self.request = request
+        if request.benders_cuts:
+            valid = current_cuts(self.board, self.contract, request.previous_placement, request.benders_cuts)
+            self.request = request.model_copy(update={"benders_cuts": valid})
         self._via_obstacles = [box(*bounds) for bounds in preserved_via_bounds(self.board)]
         self.mobility = resolve_mobility_policies(self.board, self.contract)
         self.outline, self.cutouts = _outline(self.board)

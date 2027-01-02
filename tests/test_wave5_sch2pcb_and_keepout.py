@@ -157,8 +157,12 @@ def test_bound_keepout_projection_and_preservation(tmp_path, shape):
     preview = RoutingRequestV2(board=source, placement=plan, contract=contract).board
     saved = load_board_v2(writeback_v2(pcb, plan, RoutingResultV2(), tmp_path / "moved.epcb2", contract=contract))
     for board in (preview, saved):
-        region, = [r for r in board.geometry_regions if r.bound_comp_id]
-        assert region.region_id == "follow"
+        bound = [r for r in board.geometry_regions if r.bound_comp_id]
+        assert sorted(r.region_id for r in bound) == ["cpco_ko_chip", "follow"]
+        region = next(r for r in bound if r.region_id == "follow")
+        expanded = next(r for r in bound if r.region_id == "cpco_ko_chip")
+        assert expanded.bbox.bounds == pytest.approx((part.x_mm-.75, part.y_mm-.75,
+                                                       part.x_mm+.75, part.y_mm+.75))
         assert region.polygon.disjoint(old)
         assert region.polygon.symmetric_difference(expected).area < 1e-8
     assert not audit_board_v2(saved, baseline_board=source).preserved_feature_violations
@@ -230,7 +234,8 @@ def test_digest_pin_frames():
     part = ComponentV2(id="a", designator="A", angle_deg=90, pads=[
         PadV2(pad_number=str(i), net=n, rel_x_mm=x, rel_y_mm=y) for i, (n, x, y) in enumerate(signals)])
     contract = Contractv2(component_keepouts=[ComponentKeepoutV2(comp_ref="a")])
-    digest = build_upstream_digest(BoardIRv2(components=[part], vias=[_via()]), contract)
+    hole = _via().model_copy(update={"feature_role": "mounting_hole"})
+    digest = build_upstream_digest(BoardIRv2(components=[part], vias=[hole]), contract)
     assert digest["mounting_holes"] == [dict(x_mm=5, y_mm=5, drill_mm=2, dia_mm=3)]
     assert digest["component_keepouts"][0]["comp_ref"] == "a"
     assert digest["components"][0]["pin_sides"] == dict(E=["tx"], W=["rx"], N=["bus"], S=["sync"])

@@ -9,18 +9,13 @@ from time import perf_counter
 from ..planner.placement import component_refs, fixed_components
 from ..planner.urban import derive_urban_zone_hints
 from ..protocol import EquityWaiver, ZoneHint
-from ..waivers import eligible_passives
+from ..waivers import WAIVER_DEFAULTS as _PARAMS, eligible_passives, waiver_allowed
 from .client import OpenAICompatibleClient, compact, estimate_tokens, estimate_usage, parse_object
 from .models import AdvisorConfig, AdvisorDecisionLog, TokenUsage
 
 _URBAN = 'Return JSON {"zones":[{"hint_id":"...","targets":["pack_id"],"preferred_zone":"NORTH|SOUTH|EAST|WEST|CENTER"}]}.'
 _RANK = 'Rank competitive choices by intent, then lower delta. Return JSON {"case":"same case","try_first":"choice id"}.'
 _EQUITY = 'Choose one allowed exception. Return JSON {"case":"same case","waived_rule":"rule","target_refs":["target"]}.'
-_PARAMS = {
-    "relax_decoupling_mm": {"delta_mm": 0.5},
-    "allow_extra_diff_via": {"extra_vias": 1},
-    "allow_power_neck_down": {"min_width_mm": 0.20, "max_length_mm": 1.0},
-}
 
 
 def blocking_nets_for_witness(board, routing, witness, *, radius_mm: float = 1.35) -> tuple[list[str], list[str]]:
@@ -97,7 +92,8 @@ def _docket(board, contract, witness, failed, intents, *, routing=None, audit=No
         (2*c.x_mm-x0-x1)**2 + (2*c.y_mm-y0-y1)**2, c.id))[:8]
     affected = {refs.get(r) for r in involved}
     affected.update(c.id for c in board.components if any(p.net in involved for p in c.pads))
-    groups = [g.pack_id for g in contract.module_groups if g.mode == "rigid" and (
+    groups = [g.pack_id for g in contract.module_groups
+              if g.mode == "rigid" and waiver_allowed(g, "rigid_to_elastic") and (
         g.pack_id in involved or any(refs.get(r) in affected for r in g.members))][:8]
     eligible = eligible_passives(board, contract)
     passives = [c.id for c in nearby if c.id in eligible and c.layer == "TOP"]
@@ -106,14 +102,16 @@ def _docket(board, contract, witness, failed, intents, *, routing=None, audit=No
     if witness.kind == "decoupling_detour":
         allowed["relax_decoupling_mm"] = [
             d.cap_endpoint.comp_id if d.cap_endpoint else d.cap_ref for d in contract.decoupling
-            if refs.get(d.cap_ref, d.cap_ref) in affected or (d.cap_endpoint and d.cap_endpoint.comp_id in affected)
+            if waiver_allowed(d, "relax_decoupling_mm") and (
+                refs.get(d.cap_ref, d.cap_ref) in affected or (d.cap_endpoint and d.cap_endpoint.comp_id in affected))
         ][:8]
     allowed["allow_extra_diff_via"] = [p.name for p in contract.diff_pairs
-                                       if {p.name, p.positive_net, p.negative_net} & involved][:8]
-    if contract.layer_policy.policy == "top_only":
+                                       if {p.name, p.positive_net, p.negative_net} & involved
+                                       and waiver_allowed(p, "allow_extra_diff_via")][:8]
+    if contract.layer_policy.policy == "top_only" and waiver_allowed(contract.layer_policy, "top_only_allow_bottom"):
         allowed["top_only_allow_bottom"] = passives
     allowed["rigid_to_elastic"] = groups
-    if contract.layer_policy.policy == "prefer_top":
+    if contract.layer_policy.policy == "prefer_top" and waiver_allowed(contract.layer_policy, "layer_preference_override"):
         allowed["layer_preference_override"] = passives
     choked_nets = set(involved) | set(blocking_nets)
     if audit is not None:
@@ -122,6 +120,7 @@ def _docket(board, contract, witness, failed, intents, *, routing=None, audit=No
         nc.name for nc in contract.net_classes
         if nc.width_mm > 0.25 and (nc.width_profile is None or nc.width_profile.neck_down is None)
         and (set(nc.nets) & choked_nets)
+        and waiver_allowed(nc, "allow_power_neck_down")
     ][:6]
     if neck_candidates:
         allowed["allow_power_neck_down"] = neck_candidates

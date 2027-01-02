@@ -159,6 +159,7 @@ class ManufacturingProfileV2(ProtocolModel):
 
 
 class ResolvedRuleSet(ManufacturingProfileV2):
+    fab_min_track_width_mm: float = Field(default=0.127, gt=0)
     # Primitive-specific routing floors. Keep distinct from blanket profile
     # rules, which also apply to existing fills and fixed primitives.
     native_contact_mm: float = Field(default=0, ge=0)
@@ -190,7 +191,7 @@ def feature_fingerprint(item) -> str:
 
 def resolve_effective_rules(board, contract) -> ResolvedRuleSet:
     native = board.native_rules
-    result = ResolvedRuleSet()
+    result = ResolvedRuleSet(fab_min_track_width_mm=min(0.127, board.default_track_width_mm))
     bounds = [f"via_{limit}_{quantity}_mm" for quantity in ("diameter", "drill") for limit in ("min", "max")]
     if native:
         result.native_contact_mm = native.native_contact_mm

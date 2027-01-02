@@ -1,10 +1,15 @@
 """Run the placement/routing feedback loop and publish its winning PCB."""
 
+from __future__ import annotations
+
+import json
+import warnings
 from itertools import combinations
 from math import isfinite
 from pathlib import Path
+from shutil import copyfile
 from time import monotonic, perf_counter
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from pydantic import BaseModel
 
@@ -22,8 +27,12 @@ from cpco.viz import render_coopt_report_html
 
 from .metrics import IterationMetrics, evaluate_iteration
 
+if TYPE_CHECKING:
+    from coopt_v2.protocol import Contractv2
+
 
 class CoOptConfig(BaseModel):
+    allow_partial_writeback: bool = False
     enable_teardrops: bool = True
     enable_stitch_vias: bool = True
     enable_crystal_guard: bool = True
@@ -62,7 +71,73 @@ class CoOptReport(BaseModel):
     endpoint_connectivity_ratio: float | None = None
     repour_summary: dict[str, Any] | None = None
     agent_loop: dict[str, Any] | None = None
+    release_tier: str | None = None
+    release_eligible: bool | None = None
+    release_status: str | None = None
+    release_blocking_reasons: list[str] = []
+    candidate_pcb_path: str | None = None
     native_drc_summary: dict[str, Any] | None = None
+
+
+def evaluate_release_gate(audit, val_summary, native_drc_summary, *,
+                          run_validate: bool = False, run_native_drc: bool = False) -> dict[str, Any]:
+    reasons = []
+    if audit is None:
+        reasons.append("physical_audit_missing")
+    else:
+        tier0, tier1 = audit.lexicographic_key()[:2]
+        if tier0:
+            reasons.append("tier0_violations")
+        if not audit.pin_net_invariant:
+            reasons.append("pin_net_invariant_failed")
+        if audit.unconnected_endpoints or audit.connected_endpoints < audit.total_endpoints:
+            reasons.append("unconnected_endpoints")
+        if audit.unrouted_nets:
+            reasons.append("unrouted_nets")
+    if (val_summary or {}).get("error", 0):
+        reasons.append("validation_errors")
+    preview = bool(reasons)
+    if run_validate and (val_summary or {}).get("error") is None:
+        reasons.append("validation_not_verified")
+    if audit is not None:
+        from coopt_v2.orchestrator.coopt_v2 import complete as is_complete
+
+        if tier1:
+            reasons.append("tier1_violations")
+        if audit.manufacturing_status not in {"resolved", "fallback_used"} or audit.unverified_manufacturing_checks:
+            reasons.append("unverified_manufacturing")
+        if any(d.length_uncertain for d in audit.decoupling_reports):
+            reasons.append("decoupling_length_uncertain")
+        if not is_complete(audit) and not reasons:
+            reasons.append("incomplete_audit")
+    if not run_native_drc or native_drc_summary is None:
+        reasons.append("native_drc_not_verified")
+    elif native_drc_summary.get("native_drc_available") is not True:
+        reasons.append("native_drc_unavailable")
+    elif native_drc_summary.get("error_count") is None:
+        reasons.append("native_drc_not_verified")
+    elif native_drc_summary["error_count"] != 0:
+        reasons.append("native_drc_errors")
+    return {
+        "release_tier": "preview" if preview else "engineering_candidate" if reasons else "release",
+        "release_eligible": not reasons,
+        "release_status": "CANDIDATE_NOT_RELEASE_ELIGIBLE" if reasons else "RELEASE_ELIGIBLE",
+        "blocking_reasons": reasons,
+    }
+
+
+def _publish_candidate(candidate: Path, pcb: Path, output: Path | None, write_back: bool,
+                       gate: dict[str, Any], config: CoOptConfig) -> tuple[str | None, str | None]:
+    if output is not None:
+        diagnostic = output / f"{pcb.stem}_coopt.epcb2"
+        if not write_back:
+            candidate.replace(diagnostic)
+            return str(diagnostic), None
+        copyfile(candidate, diagnostic)
+    if write_back and (gate["release_eligible"] or config.allow_partial_writeback):
+        candidate.replace(pcb)
+        return str(pcb), None
+    return None, str(candidate)
 
 
 def _check_written_pcb(project: Path, pcb: Path) -> dict[str, Any]:
@@ -184,6 +259,74 @@ def derive_default_contract(board: BoardIR) -> ConstraintContract:
     return contract
 
 
+def _overlay_contract(board: BoardIR, contract: ConstraintContract | Contractv2):
+    """Replace matching default entries while retaining unrelated board constraints."""
+    defaults = derive_default_contract(board).model_dump(exclude={"schema_version"})
+    data = contract.model_dump()
+    keys = {
+        "module_groups": ("pack_id",), "net_classes": ("name",),
+        "diff_pairs": ("positive_net", "negative_net"),
+        "decoupling": ("cap_ref", "target_ic", "target_pin", "power_net"),
+        "component_keepouts": ("comp_ref",), "anchor_hints": ("comp_ref",),
+        "spatial_locks": ("comp_ref", "lock_type"),
+    }
+    for field, attrs in keys.items():
+        def identity(item):
+            return tuple(item[attr] for attr in attrs)
+
+        replaced = {identity(item) for item in data[field]}
+        data[field] = [item for item in defaults[field] if identity(item) not in replaced] + data[field]
+    data["layer_policy"] = defaults["layer_policy"] | contract.layer_policy.model_dump(exclude_unset=True)
+    data["notes"] = defaults["notes"] + data["notes"]
+    return type(contract).model_validate(data)
+
+
+def _contract_views(board: BoardIR, contract: ConstraintContract | Contractv2, overlay: bool):
+    if overlay:
+        contract = _overlay_contract(board, contract)
+    if isinstance(contract, ConstraintContract):
+        if contract.schema_version != "1.0":
+            raise ValueError("Expected a V1 contract or an unprojected Contractv2")
+        return contract, None
+    from coopt_v2.protocol import Contractv2
+    from cpco.engines.coopt_v2_bridge import contract_v2_to_v1
+
+    if not isinstance(contract, Contractv2):
+        raise TypeError("Expected ConstraintContract or Contractv2")
+    return contract_v2_to_v1(contract), contract
+
+
+def load_contract_file(
+    path: Path, board: BoardIR, *, contract_overlay: bool = False,
+) -> tuple[ConstraintContract, Any | None, list[str]]:
+    raw = json.loads(path.read_bytes())
+    if not isinstance(raw, dict):
+        raise ValueError("Expected a JSON contract object")
+    mode = raw.pop("contract_mode", "full")
+    if mode not in ("full", "overlay"):
+        raise ValueError(f"Unsupported contract_mode: {mode!r}")
+    version = raw.get("schema_version", "1.0")
+    messages = []
+    if isinstance(version, str) and version.startswith("2."):
+        from coopt_v2.protocol import Contractv2
+
+        unknown = sorted(set(raw) - set(Contractv2.model_fields))
+        if unknown:
+            raise ValueError(f"Unknown Contractv2 field(s): {', '.join(unknown)}")
+        if version != "2.0":
+            messages.append(f"Reading schema_version {version!r} as Contractv2 2.0")
+            raw["schema_version"] = "2.0"
+        contract = Contractv2.model_validate(raw)
+    elif version == "1.0":
+        unknown = sorted(set(raw) - set(ConstraintContract.model_fields))
+        messages.extend(f"Ignored unknown ConstraintContract field: {key!r}" for key in unknown)
+        contract = ConstraintContract.model_validate(raw)
+    else:
+        raise ValueError(f"Unsupported contract schema_version: {version!r}")
+    v1, v2 = _contract_views(board, contract, contract_overlay or mode == "overlay")
+    return v1, v2, messages
+
+
 def build_coopt_report_payload(board: BoardIR, contract: ConstraintContract, report: CoOptReport) -> dict[str, Any]:
     data = board.model_dump(mode="json", include={
         "project_name": True, "project_path": True, "copper_layer_count": True,
@@ -239,6 +382,7 @@ def _run_coopt_v2_pipeline(
     llm_responder: Any,
     started: float,
     derived_contract: bool = False,
+    explicit_contract_v2: Contractv2 | None = None,
     config: CoOptConfig,
     run_native_drc: bool = False,
 ) -> CoOptReport:
@@ -267,7 +411,7 @@ def _run_coopt_v2_pipeline(
     from coopt_v2.placer.alignment import apply_tex_box_glue_alignment
     from coopt_v2.placer.cpsat_placer import CPSATPlacementEngineV2, NoLegalPlacement
     from coopt_v2.planner.placement import PlacementScorer, PortChannelPlacerV2
-    from coopt_v2.protocol import PlacementPlanV2, PlacementRequestV2, RoutingRequestV2
+    from coopt_v2.protocol import PlacementPlanV2, PlacementRequestV2, RoutingRequestV2, RoutingResultV2
     from coopt_v2.router import RustRoutingEngineV2, resolve_routing_engine
 
     wall_start = monotonic()
@@ -281,9 +425,14 @@ def _run_coopt_v2_pipeline(
     working_v2 = clear_unlocked_routing(
         source_v2, retention="replace_authorized" if replace_unlocked_routes else "preserve_existing",
     )
-    # Derive widths from source copper before unlocked routing is discarded.
-    contract_v2 = contract_v1_to_v2(source_v2 if derived_contract else working_v2, contract_v1,
-                                    derived=derived_contract)
+    if explicit_contract_v2 is not None:
+        from coopt_v2.adapters.resolve import resolve_contract_v2
+
+        contract_v2, _ = resolve_contract_v2(working_v2, explicit_contract_v2)
+    else:
+        # Derive widths from source copper before unlocked routing is discarded.
+        contract_v2 = contract_v1_to_v2(source_v2 if derived_contract else working_v2, contract_v1,
+                                        derived=derived_contract)
 
     has_pours = any(r.feature_role == "pour_intent" for r in working_v2.geometry_regions)
     native_available = (repour_mode == "native" or (repour_mode == "auto" and run_validate and has_pours)) and (
@@ -312,7 +461,8 @@ def _run_coopt_v2_pipeline(
         )
         contract_v2, up_rec, up_changes, up_warnings = compile_upstream_semantic_contract(
             working_v2, contract_v2, mode=agent_mode, client=shared_client,
-            schematic_summary=board_v1.schematic.model_dump(), harness_dir=agent_harness_dir,
+            schematic_summary=board_v1.schematic.model_dump(include={"sheet_count", "component_count", "wire_count"}),
+            agent_intents=agent_intents, harness_dir=agent_harness_dir,
         )
         agent_summary.stages.append(up_rec)
         agent_summary.upstream_changes.extend(up_changes)
@@ -445,13 +595,15 @@ def _run_coopt_v2_pipeline(
                 winner_obj.audit = checked
         repour_info: dict[str, Any] = {"mode": repour_mode, "status": "off"}
         val_summary: dict[str, Any] | None = None
-        written_path: str | None = None
+        cand_active = None
+        materialized_board = working_v2
+        materialized_routing = _published_routes(winner_obj.routing.result)
         final_audit = winner_obj.audit
         if final_dest is not None:
             final_dest.parent.mkdir(parents=True, exist_ok=True)
             source_pcb = files["pcb_path"]
             cand = final_dest.with_suffix(".candidate.epcb2")
-            writeback_v2(source_pcb, winner_obj.placement, _published_routes(winner_obj.routing.result), cand,
+            writeback_v2(source_pcb, winner_obj.placement, materialized_routing, cand,
                          replace_unlocked=replace_unlocked_routes, clear_unlocked_fills=True,
                          enable_teardrops=config.enable_teardrops, contract=active_contract,
                          enable_stitch_vias=config.enable_stitch_vias,
@@ -463,6 +615,8 @@ def _run_coopt_v2_pipeline(
             else:
                 cand_active = cand
             reloaded = load_board_v2(cand_active)
+            materialized_board = reloaded
+            materialized_routing = RoutingResultV2.from_board(reloaded)
             final_audit = audit_board_v2(
                 reloaded, contract=active_contract, baseline_board=working_v2,
                 rigid_edge_unlocks=winner_obj.rigid_edge_unlocks, pour_realization_mode="disabled",
@@ -478,14 +632,12 @@ def _run_coopt_v2_pipeline(
                         and sorted(winner_obj.audit.unconnected_endpoints) == sorted(final_audit.unconnected_endpoints)
                     ),
                 )
-            if cand_active.resolve() != final_dest.resolve():
-                cand_active.replace(final_dest)
-            if cand.exists() and cand.resolve() != final_dest.resolve():
-                cand.unlink(missing_ok=True)
-            written_path = str(final_dest)
+            if cand_active != cand:
+                cand_active.replace(cand)
+                cand_active = cand
             if run_validate:
-                val_summary = LcedaCli().validate_file(final_dest, lenient=True)["summary"]
-        return final_audit, repour_info, val_summary, written_path
+                val_summary = LcedaCli().validate_file(cand_active, lenient=True)["summary"]
+        return final_audit, repour_info, val_summary, cand_active, materialized_board, materialized_routing
 
     # Stage 2: Main CoOpt-v2 execution (+ Midstream TwoTierAdvisor when agent_mode != "off")
     iter1_start = perf_counter()
@@ -519,10 +671,10 @@ def _run_coopt_v2_pipeline(
         pcb = files["pcb_path"]
         pcb_dest = pcb if write_back else output_dir / f"{pcb.stem}_coopt.epcb2"
 
-    final_audit, repour_info, val_summary, written_path = _materialize_and_audit(
+    final_audit, repour_info, val_summary, candidate, materialized_board, materialized_routing = _materialize_and_audit(
         winner, pcb_dest, contract_v2,
     )
-    native_summary = _check_written_pcb(project_path, pcb_dest) if run_native_drc and pcb_dest else None
+    native_summary = _check_written_pcb(project_path, candidate) if run_native_drc and candidate else None
 
     if agent_summary is not None:
         mid_stages, mid_waivers = summarize_midstream_advisor(advisor, agent_mode)
@@ -530,9 +682,11 @@ def _run_coopt_v2_pipeline(
         agent_summary.midstream_waivers_applied.extend(mid_waivers)
 
     def _snapshot_from(idx: int, win_obj, aud_obj, elapsed_ms_val: float) -> IterationSnapshot:
-        pl_v1 = plan_v2_to_v1(win_obj.placement, engine_name=placer_name, iteration=idx)
-        rt_v1 = routing_v2_to_v1(_published_routes(win_obj.routing.result), engine_name=router_name)
-        fb_v1 = build_v1_feedback(board_v1, pl_v1, contract_v1, aud_obj, win_obj.routing, iteration=idx)
+        plan = PlacementPlanV2.from_board(materialized_board) if candidate else win_obj.placement
+        pl_v1 = plan_v2_to_v1(plan, engine_name=placer_name, iteration=idx)
+        rt_v1 = routing_v2_to_v1(materialized_routing, engine_name=router_name)
+        fb_v1 = build_v1_feedback(board_v1, pl_v1, contract_v1, aud_obj,
+                                  win_obj.routing.model_copy(update={"result": materialized_routing}), iteration=idx)
         mt = evaluate_iteration(
             board_v1, pl_v1, RoutingOutput(result=rt_v1, feedback=fb_v1), contract_v1,
             elapsed_ms=elapsed_ms_val, audit=aud_obj,
@@ -545,25 +699,24 @@ def _run_coopt_v2_pipeline(
     for _ in range(review_rounds):
         if agent_summary is None or shared_client is None:
             break
-        review_routes = _published_routes(winner.routing.result) if native_summary else winner.routing.result
+        review_plan = PlacementPlanV2.from_board(materialized_board) if candidate else winner.placement
         decision, rev_rec, revised_contract = review_downstream_audit(
-            working_v2, winner.placement, review_routes,
-            contract_v2, final_audit, native_drc_summary=native_summary,
+            materialized_board, review_plan, materialized_routing,
+            contract_v2, final_audit, native_drc_summary=native_summary, agent_intents=agent_intents,
             mode=agent_mode, client=shared_client, repour_summary=repour_info,
-            validation_errors=val_summary["error"] if val_summary is not None else None,
+            validation_errors=val_summary.get("error") if val_summary is not None else None,
             harness_dir=agent_harness_dir,
         )
         agent_summary.stages.append(rev_rec)
         agent_summary.downstream_verdict = decision.verdict
         agent_summary.downstream_rationale = decision.rationale
-        native_errors = (native_summary or {}).get("error_count", 0)
-        if revised_contract is not None and (final_audit.unconnected_endpoints or native_errors):
+        if revised_contract is not None:
             agent_summary.downstream_revision_applied = True
             iter2_start = perf_counter()
             rev_budget = max(6.0, min(35.0, time_budget_s * 0.45))
             rev_winner = _run_coopt_stage(revised_contract, winner.placement, rev_budget, None)
             rev_dest = pcb_dest.with_suffix(".rev.epcb2") if pcb_dest is not None else None
-            rev_audit, rev_repour, rev_val, _ = _materialize_and_audit(
+            rev_audit, rev_repour, rev_val, rev_candidate, rev_board, rev_routing = _materialize_and_audit(
                 rev_winner, rev_dest, revised_contract,
             )
             rev_changes = rev_audit.compare_defects(source_audit)
@@ -572,10 +725,10 @@ def _run_coopt_v2_pipeline(
                             or rev_audit.preserved_feature_violations or rev_audit.locked_copper_violations)
             rev_better = rev_safe and rev_audit.lexicographic_key() < final_audit.lexicographic_key()
             # Only spend a native check on a revision that passed the physical gate.
-            if rev_better and native_summary is not None and rev_dest is not None:
-                rev_native = _check_written_pcb(project_path, rev_dest)
-                rev_better = (rev_native["native_drc_available"]
-                              and rev_native["error_count"] <= native_summary["error_count"])
+            if rev_better and run_native_drc and rev_candidate is not None:
+                rev_native = _check_written_pcb(project_path, rev_candidate)
+                rev_better = (rev_native and rev_native["native_drc_available"]
+                              and rev_native["error_count"] <= (native_summary or {}).get("error_count", 0))
                 if rev_better:
                     native_summary = rev_native
             if rev_better:
@@ -585,21 +738,25 @@ def _run_coopt_v2_pipeline(
                 final_audit = rev_audit
                 repour_info = rev_repour
                 val_summary = rev_val
-                if rev_dest is not None and pcb_dest is not None and rev_dest.exists():
-                    rev_dest.replace(pcb_dest)
+                materialized_board, materialized_routing = rev_board, rev_routing
+                if rev_candidate is not None:
+                    rev_candidate.replace(candidate)
                 snapshots.append(_snapshot_from(len(snapshots), winner, final_audit, (perf_counter() - iter2_start) * 1000.0))
                 continue
-            elif rev_dest is not None and rev_dest.exists():
-                rev_dest.unlink(missing_ok=True)
+            elif rev_candidate is not None:
+                rev_candidate.unlink(missing_ok=True)
         break
     if agent_summary is not None:
         agent_summary.finalize()
 
     # The published snapshot must describe the PCB that passed the v2 audit.
     best_snap = snapshots[-1]
-    if pcb_dest is not None:
+    gate = evaluate_release_gate(final_audit, val_summary, native_summary,
+                                 run_validate=run_validate, run_native_drc=run_native_drc)
+    written_path = candidate_path = None
+    if candidate is not None:
         from cpco.ir import mil_to_mm
-        stream = RecordStream.load(pcb_dest)
+        stream = RecordStream.load(candidate)
         for record in stream.active_records(next(stream.sections("PCB")).doc_index):
             if record.kind == "TEARDROP" and record.id.startswith("cpco_td_"):
                 data = record.payload
@@ -607,10 +764,18 @@ def _run_coopt_v2_pipeline(
                 best_snap.teardrops.append(dict(layer_id=data["layerId"], net=data["netName"],
                                                 points=list(zip(coords[::2], coords[1::2]))))
 
+        written_path, candidate_path = _publish_candidate(
+            candidate, pcb, output_dir, write_back, gate, config)
+
     report = CoOptReport(
+        release_tier=gate["release_tier"], release_eligible=gate["release_eligible"],
+        release_status=gate["release_status"], release_blocking_reasons=gate["blocking_reasons"],
+        candidate_pcb_path=candidate_path,
         project_name=board_v1.project_name, project_path=board_v1.project_path,
         placement_engine=placer_name, routing_engine=router_name,
-        best_iteration=best_snap.iteration, converged=is_complete(final_audit),
+        best_iteration=best_snap.iteration, converged=bool(
+            is_complete(final_audit) and not (val_summary or {}).get("error")
+            and not (native_summary or {}).get("error_count")),
         total_elapsed_ms=(perf_counter() - started) * 1000.0,
         baseline_metrics=snapshots[0].metrics, best_metrics=best_snap.metrics,
         iterations=snapshots, writeback_pcb_path=written_path,
@@ -637,9 +802,11 @@ def _run_coopt_v2_pipeline(
 
 def run_coopt_project(
     project_path: str | Path, *, contract_path: str | Path | None = None,
-    contract: ConstraintContract | None = None, placement_engine_spec: str = "builtin",
+    contract: ConstraintContract | Contractv2 | None = None, contract_overlay: bool = False,
+    placement_engine_spec: str = "builtin",
     routing_engine_spec: str = "builtin", max_iterations: int = 3, out_dir: str | Path | None = None,
-    write_back: bool = False, replace_unlocked_routes: bool = True, emit_report_html: bool = True,
+    write_back: bool = False, allow_partial_writeback: bool = False,
+    replace_unlocked_routes: bool = True, emit_report_html: bool = True,
     run_validate: bool = False, time_budget_s: float = 45.0,
     placer_mode: Literal["cpsat", "port_channel"] = "cpsat",
     repour_mode: Literal["off", "auto", "native"] = "auto",
@@ -658,16 +825,25 @@ def run_coopt_project(
         raise ValueError("time budget must be finite and positive")
     if review_rounds < 0:
         raise ValueError("review rounds must be nonnegative")
+    config = config or CoOptConfig()
+    if allow_partial_writeback:
+        config = config.model_copy(update={"allow_partial_writeback": True})
     project = Path(project_path)
     files = resolve_project_files(project)
     board = load_board(project)
     derived_contract = False
-    if contract is None:
+    explicit_contract_v2 = None
+    if contract is not None:
+        contract, explicit_contract_v2 = _contract_views(board, contract, contract_overlay)
+    else:
         default_path = files["root"] / "cpco_constraints.json"
-        if contract_path is not None:
-            contract = ConstraintContract.model_validate_json(Path(contract_path).read_bytes())
-        elif default_path.is_file():
-            contract = ConstraintContract.model_validate_json(default_path.read_bytes())
+        if contract_path is not None or default_path.is_file():
+            contract, explicit_contract_v2, messages = load_contract_file(
+                Path(contract_path) if contract_path is not None else default_path, board,
+                contract_overlay=contract_overlay,
+            )
+            for message in messages:
+                warnings.warn(message, stacklevel=2)
         else:
             contract = derive_default_contract(board)
             derived_contract = True
@@ -678,7 +854,8 @@ def run_coopt_project(
         return _run_coopt_v2_pipeline(
             project, files, board, contract,
             derived_contract=derived_contract,
-            config=config or CoOptConfig(),
+            explicit_contract_v2=explicit_contract_v2,
+            config=config,
             placement_engine_spec=placement_engine_spec, routing_engine_spec=routing_engine_spec,
             max_iterations=max_iterations, out_dir=Path(out_dir) if out_dir is not None else None,
             write_back=write_back, replace_unlocked_routes=replace_unlocked_routes,
@@ -690,6 +867,8 @@ def run_coopt_project(
             llm_responder=llm_responder, started=started,
         )
 
+    if explicit_contract_v2 is not None:
+        raise ValueError("Contractv2 requires a V2 pipeline and a non-empty board")
     report = CoOptOrchestrator(
         load_placement_engine(placement_engine_spec), load_routing_engine(routing_engine_spec), max_iterations,
     ).run(board, contract)
@@ -699,16 +878,26 @@ def run_coopt_project(
         output.mkdir(parents=True, exist_ok=True)
     if write_back or output is not None:
         pcb = files["pcb_path"]
-        destination = pcb if write_back else output / f"{pcb.stem}_coopt.epcb2"
+        destination = (pcb if write_back else output / f"{pcb.stem}_coopt.epcb2").with_suffix(".candidate.epcb2")
         best = report.iterations[report.best_iteration]
         stream = RecordStream.load(pcb)
         apply_placement_to_epcb2(stream, best.placement)
         apply_routing_to_epcb2(stream, best.routing, destination, replace_unlocked=replace_unlocked_routes)
-        report.writeback_pcb_path = str(destination)
         if run_validate:
             report.validation_summary = LcedaCli().validate_file(destination, lenient=True)["summary"]
         if run_native_drc:
             report.native_drc_summary = _check_written_pcb(project, destination)
+    gate = evaluate_release_gate(None, report.validation_summary, report.native_drc_summary,
+                                 run_validate=run_validate, run_native_drc=run_native_drc)
+    if (report.validation_summary or {}).get("error") or (report.native_drc_summary or {}).get("error_count"):
+        report.converged = False
+    report.release_tier = gate["release_tier"]
+    report.release_eligible = gate["release_eligible"]
+    report.release_status = gate["release_status"]
+    report.release_blocking_reasons = gate["blocking_reasons"]
+    if write_back or output is not None:
+        report.writeback_pcb_path, report.candidate_pcb_path = _publish_candidate(
+            destination, pcb, output, write_back, gate, config)
     report.total_elapsed_ms = (perf_counter() - started) * 1000
 
     if output is not None:

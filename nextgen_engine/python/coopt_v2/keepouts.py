@@ -2,7 +2,7 @@
 
 from collections import defaultdict
 
-from shapely import affinity
+from shapely import affinity, unary_union
 from shapely.geometry import Point, box
 
 from cpco.ir import mm_to_mil
@@ -62,7 +62,7 @@ def generate_keepouts(board, regions, poses, specs):
     refs.update((c.id, c) for c in board.components)
     existing = defaultdict(list)
     for region in regions:
-        if region.bound_comp_id:
+        if region.kind == "keepout" and region.bound_comp_id:
             existing[region.bound_comp_id].append(region)
     used = {r.region_id for r in regions}
     for spec in specs:
@@ -72,10 +72,17 @@ def generate_keepouts(board, regions, poses, specs):
         body = courtyard_world(comp, poses[comp.id])
         x, y, u, v = body.bounds
         m = spec.margin_mm
+        requested_box = box(x - m, y - m, u + m, v + m)
+        interior = requested_box.buffer(-1e-6)
+        flags = set(map(str.upper, spec.prohibit_types))
         for layer in dict.fromkeys(spec.layer_ids):
             requested = board.active_copper_layers if layer == 12 else [layer]
-            covered = {n for r in existing[comp.id] if set(spec.prohibit_types) <= set(r.prohibit_types)
-                       for n in requested if r.applies_to([n])}
+            covered = set()
+            for n in requested:
+                shapes = [r.polygon for r in existing[comp.id]
+                          if r.applies_to([n]) and flags.issubset(map(str.upper, r.prohibit_types))]
+                if shapes and unary_union(shapes).covers(interior):
+                    covered.add(n)
             remaining = [n for n in requested if n not in covered] if covered else [layer]
             for n in remaining:
                 key = PREFIX + comp.id
@@ -93,7 +100,7 @@ def generate_keepouts(board, regions, poses, specs):
                     region_id=key, kind="keepout", feature_role="keepout", layer_ids=[n],
                     bound_comp_id=comp.id, mutation_policy="component_bound",
                     prohibit_types=spec.prohibit_types,
-                    outer_ring_mm=list(box(x-m, y-m, u+m, v+m).exterior.coords),
+                    outer_ring_mm=list(requested_box.exterior.coords),
                 )
                 existing[comp.id].append(region)
                 yield region

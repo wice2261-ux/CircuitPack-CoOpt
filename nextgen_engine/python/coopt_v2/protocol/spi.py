@@ -80,6 +80,7 @@ class ComponentPoseV2(ProtocolModel):
 
 
 class PlacementPlanV2(ProtocolModel):
+    metrics: dict[str, float] = Field(default_factory=dict)
     engine_name: str = ""
     iteration: int = 0
     poses: list[ComponentPoseV2] = Field(default_factory=list)

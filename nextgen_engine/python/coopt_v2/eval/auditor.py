@@ -42,6 +42,8 @@ class DecouplingAuditItem(ProtocolModel):
     routed_pass: bool
     length_uncertain: bool = False
     constraint_id: str = ""
+    parameter_digest: str = ""
+    endpoint_digest: str = ""
 
 
 class DiffPairAuditItem(ProtocolModel):
@@ -329,6 +331,8 @@ def _placement_checks(board, baseline, poses, contract, outline, cutouts, report
         ):
             report.layer_policy_violations.append(ref)
         for region, geometry in keepouts:
+            if region.bound_comp_id and region.bound_comp_id == ref:
+                continue
             if region.applies_to([1 if side == "TOP" else 2]) and (
                 not region.prohibit_types or "COMPONENT" in {p.upper() for p in region.prohibit_types}
             ) and shape.intersects(geometry):
@@ -495,12 +499,13 @@ def _width_checks(baseline, routing, contract, graph, report):
     return effective
 
 
-def _copper_checks(board, contract, copper, outline, cutouts, report, rules, track_clearances):
+def _copper_checks(board, contract, copper, outline, cutouts, report, rules, track_clearances, generated_tracks):
     clearance = {}
     for rule in contract.net_classes:
         for net in rule.nets:
             clearance[net] = max(rule.clearance_mm, clearance.get(net, 0))
-    radius = max(CONTACT_TOL_MM, board.default_clearance_mm, *clearance.values())
+    radius = max(CONTACT_TOL_MM, board.default_clearance_mm, rules.native_track_mm,
+                 rules.native_contact_mm, *clearance.values())
     active = set(board.active_copper_layers)
     keepouts = [(r, r.polygon, set(map(str.upper, r.prohibit_types)))
                 for r in board.geometry_regions if r.kind == "keepout"]
@@ -546,6 +551,12 @@ def _copper_checks(board, contract, copper, outline, cutouts, report, rules, tra
             continue
         gap = copper_gap(a, b)
         minimum = max(requirement(a), requirement(b))
+        if ((a.kind == "TRACK" and a.ref in generated_tracks)
+                or (b.kind == "TRACK" and b.ref in generated_tracks)):
+            if a.kind == b.kind == "TRACK":
+                minimum = max(minimum, rules.native_track_mm)
+            elif a.kind in {"PAD", "VIA"} or b.kind in {"PAD", "VIA"}:
+                minimum = max(minimum, rules.native_contact_mm)
         short = gap == 0
         # Footprint pin pitch is governed by the land pattern; still detect pad-to-pad shorts.
         if short or (a.kind != "PAD" or b.kind != "PAD") and gap + GEOMETRY_EPS_MM < minimum:
@@ -596,8 +607,14 @@ def _connectivity_checks(view, routing, contract, report, target_nets, target_en
             if not uncertain:
                 measurement = lengths.measure(cap, target)
                 routed_len, uncertain = measurement.length_mm, measurement.uncertain
+        cap_identity = (cap.comp_id, cap.pad_number, cap.pad_id) if cap else pair.cap_ref
+        target_identity = ((target.comp_id, target.pad_number, target.pad_id) if target
+                           else (pair.target_ic, pair.target_pin))
+        endpoint_digest = digest(["decoupling", cap_identity, target_identity, pair.power_net])
         report.decoupling_reports.append(DecouplingAuditItem(
-            constraint_id=digest(["decoupling", pair.model_dump()]),
+            constraint_id=pair.intent_id or endpoint_digest,
+            endpoint_digest=endpoint_digest,
+            parameter_digest=digest(["decoupling_params", pair.max_dist_mm, max_routed]),
             cap_ref=pair.cap_ref or (cap.designator if cap else ""),
             target_ic=pair.target_ic or (target.designator if target else ""),
             target_pin=target.pad_number if target else pair.target_pin, power_net=pair.power_net,
@@ -699,7 +716,8 @@ def audit_board_v2(
     )
     graph = ElectricalConnectivityView(copper, baseline_copper=baseline_copper)
     clearances = _width_checks(baseline, routing, contract, graph.certain, report)
-    _copper_checks(board, contract, copper, outline, cutouts, report, rules, clearances)
+    generated_tracks = {t.id for t in routing.tracks if t.ownership == "router_generated"}
+    _copper_checks(board, contract, copper, outline, cutouts, report, rules, clearances, generated_tracks)
     report.electrical_partition_digest = digest(graph.electrical_partition())
     _connectivity_checks(graph, routing, contract, report, target_nets, target_endpoints)
     locked = {item.id: item for item in (*baseline.tracks, *baseline.vias) if item.locked}

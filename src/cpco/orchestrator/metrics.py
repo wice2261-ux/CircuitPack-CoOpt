@@ -113,6 +113,7 @@ def evaluate_iteration(
     congestion_penalty = hotspots
     if audit is not None:
         # Exact polygons and permitted overhangs supersede the SPI bounding-box estimates.
+        vias = audit.via_count
         overlaps = len(audit.overlap_pairs)
         outside = len(audit.out_of_board_comps)
         keepouts = len(audit.component_keepout_violations) + len(audit.copper_keepout_violations)

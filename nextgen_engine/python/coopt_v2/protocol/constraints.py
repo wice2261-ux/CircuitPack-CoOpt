@@ -9,6 +9,16 @@ from .consistency import LengthMetricKind
 from .rules import LayerOperationPolicyV2, ManufacturingProfileV2, RunPolicyV2
 from .board import BBox2D, ProtocolModel, Side
 
+ConstraintStrength = Literal["H0", "H1", "S1", "S2"]
+
+
+class _ConstraintIntent(ProtocolModel):
+    # Keep legacy serialized payloads stable when no policy was supplied.
+    intent_id: str = Field(default="", exclude_if=lambda value: value == "")
+    strength: ConstraintStrength = Field(default="S1", exclude_if=lambda value: value == "S1")
+    relax_policy: dict[str, Any] | None = Field(default=None, exclude_if=lambda value: value is None)
+
+
 EndpointRole = Literal[
     "diff_pos_in", "diff_pos_out", "diff_neg_in", "diff_neg_out", "decoupling_cap_pwr",
     "decoupling_cap_gnd", "ic_power_pin", "ic_gnd_pin", "bus_master", "bus_slave", "generic",
@@ -30,7 +40,7 @@ class DiffPairStageRef(ProtocolModel):
     endpoint_refs: list[TypedEndpointRef] = Field(default_factory=list)
 
 
-class ComponentKeepoutV2(ProtocolModel):
+class ComponentKeepoutV2(_ConstraintIntent):
     """Exclusion area following the placed courtyard. Layer 12 spans all layers."""
 
     comp_ref: str = Field(min_length=1)
@@ -52,7 +62,7 @@ class AnchorHintV2(ProtocolModel):
     priority: Literal["core", "peripheral"] = "core"
 
 
-class ModuleGroupV2(ProtocolModel):
+class ModuleGroupV2(_ConstraintIntent):
     pack_id: str
     members: list[str]
     mode: Literal["rigid", "elastic"] = "rigid"
@@ -69,7 +79,7 @@ class ModuleGroupV2(ProtocolModel):
         return self.allow_edge_fallback_elastic and designator.startswith(("C", "R", "L", "FB"))
 
 
-class DiffPairV2Constraint(ProtocolModel):
+class DiffPairV2Constraint(_ConstraintIntent):
     intent_status: Literal["resolved", "ambiguous"] = "resolved"
     name: str
     positive_net: str
@@ -83,7 +93,7 @@ class DiffPairV2Constraint(ProtocolModel):
     max_vias: int = Field(default=2, ge=0)
 
 
-class DecouplingV2Constraint(ProtocolModel):
+class DecouplingV2Constraint(_ConstraintIntent):
     cap_ref: str = ""
     target_ic: str = ""
     target_pin: str = ""
@@ -94,13 +104,13 @@ class DecouplingV2Constraint(ProtocolModel):
     target_endpoint: TypedEndpointRef | None = None
 
 
-class LayerPolicyV2(ProtocolModel):
+class LayerPolicyV2(_ConstraintIntent):
     policy: Literal["top_only", "prefer_top", "both"] = "prefer_top"
     bottom_penalty: float = Field(default=50, ge=0)
     locked_layers: dict[str, Side] = Field(default_factory=dict)
 
 
-class SpatialLockV2(ProtocolModel):
+class SpatialLockV2(_ConstraintIntent):
     comp_ref: str
     lock_type: Literal["fixed", "board_edge", "forbid_zone"]
     edge: Literal["LEFT", "RIGHT", "TOP", "BOTTOM", "ANY"] | None = None
@@ -165,7 +175,7 @@ class WidthProfileV2(ProtocolModel):
     provenance: str = ""
 
 
-class NetClassV2(ProtocolModel):
+class NetClassV2(_ConstraintIntent):
     name: str
     nets: list[str]
     width_mm: float = Field(gt=0)
