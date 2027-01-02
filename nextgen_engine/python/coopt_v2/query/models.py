@@ -129,8 +129,11 @@ class _Release(_Input):
 
 
 class _DomainAnalysis(_Page):
-    """Analyze decoupling, current loops, diff pairs, return paths, thermal, arrays or RF."""
-    mode: Literal["decoupling", "loop", "diff_pair", "return_path", "thermal", "array", "rf"]
+    """Analyze decoupling, loops, diff pairs, return paths, thermal, arrays, RF, impedance, PDN, 3D assembly or DFT."""
+    mode: Literal[
+        "decoupling", "loop", "diff_pair", "return_path", "thermal", "array", "rf",
+        "impedance", "pdn", "assembly_3d", "dft",
+    ]
     comp_refs: list[str] | None = None
     nets: list[str] | None = None
     intent_id: str | None = None
@@ -138,6 +141,24 @@ class _DomainAnalysis(_Page):
     endpoints: list[dict[str, Any] | str] | None = None
     rows: int | None = Field(default=None, ge=1)
     cols: int | None = Field(default=None, ge=1)
+    confirmed_stackup: dict[str, Any] | None = None
+    freq_ghz: float | None = Field(default=None, gt=0)
+    target_z0_ohm: float | None = Field(default=None, gt=0)
+    power_w_by_ref: dict[str, float] | None = None
+    theta_ja_by_ref: dict[str, float] | None = None
+    max_temp_c_by_ref: dict[str, float] | None = None
+    sink_currents_a: dict[str, float] | None = None
+    source_ref: str | None = None
+    ambient_temp_c: float | None = None
+    max_ir_drop_mv: float | None = Field(default=None, gt=0)
+    obstacles: list[dict[str, Any]] | None = None
+    component_models: list[dict[str, Any]] | None = None
+    board_thickness_mm: float | None = Field(default=None, gt=0)
+    min_clearance_mm: float | None = Field(default=None, ge=0)
+    probe_side: Literal["TOP", "BOTTOM", "ANY"] | None = None
+    min_probe_pitch_mm: float | None = Field(default=None, gt=0)
+    min_pad_diameter_mm: float | None = Field(default=None, gt=0)
+    plugin_name: str | None = None
 
 
 class _EcoPlan(_Page):
@@ -163,8 +184,9 @@ INPUTS = {
     "check_release_readiness": _Release,
     "analyze_domain": _DomainAnalysis, "plan_eco": _EcoPlan,
 }
-P1_TOOL_NAMES = tuple(INPUTS)
-ALL_TOOL_NAMES = P1_TOOL_NAMES
+P2_TOOL_NAMES = tuple(INPUTS)
+P1_TOOL_NAMES = P2_TOOL_NAMES
+ALL_TOOL_NAMES = P2_TOOL_NAMES
 P0C_TOOL_NAMES = tuple(name for name in INPUTS if name not in ("analyze_domain", "plan_eco"))
 P0_TOOL_NAMES = P0C_TOOL_NAMES
 P0B_TOOL_NAMES = tuple(name for name in P0C_TOOL_NAMES if name != "evaluate_placement")

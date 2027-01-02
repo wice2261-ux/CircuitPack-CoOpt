@@ -224,7 +224,7 @@ def test_analyze_domain_all_7_modes_and_readonly():
     # 5. thermal
     r_th = api.analyze_domain(mode="thermal")
     assert r_th.evidence_level == "HEURISTIC_ESTIMATE"
-    assert "thermal_resistance_network_and_cfd_planned_p2" in r_th.unknowns
+    assert "missing_power_dissipation_for_thermal_network" in r_th.unknowns
     assert len(r_th.data["thermal_relations"]) == 1
     assert r_th.data["thermal_relations"][0]["separation_pass"] is True
 
@@ -239,7 +239,7 @@ def test_analyze_domain_all_7_modes_and_readonly():
     # 7. rf
     r_rf = api.analyze_domain(mode="rf")
     assert r_rf.evidence_level == "HEURISTIC_ESTIMATE"
-    assert "rf_em_field_and_controlled_impedance_simulation_planned_p2" in r_rf.unknowns
+    assert "missing_frequency_ghz_for_rf_physics" in r_rf.unknowns
     assert len(r_rf.data["rf_items"]) == 1
     assert r_rf.data["rf_items"][0]["ref_or_id"] == "shield_rf"
 
@@ -320,4 +320,4 @@ def test_preview_sketch_includes_channel_congestion_and_capabilities():
     for name in ("analyze_domain", "plan_eco", "EcoRequest", "CurrentLoop", "SidePolicy", "diff_pair_skew_audit"):
         assert caps[name]["status"] == "SUPPORTED" and caps[name]["phase"] == "P1"
     for name in ("controlled_impedance", "thermal_physics", "STEP"):
-        assert caps[name]["status"] == "UNSUPPORTED" and caps[name]["phase"] == "P2"
+        assert caps[name]["status"] == "SUPPORTED" and caps[name]["phase"] == "P2"

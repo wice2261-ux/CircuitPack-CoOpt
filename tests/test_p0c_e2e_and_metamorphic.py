@@ -77,8 +77,8 @@ def test_all_p0_tools_stdio_read_only(project):
     capabilities = results[0].data["capabilities"]
     for name in ("analyze_domain", "plan_eco", "EcoRequest"):
         assert capabilities[name]["status"] == "SUPPORTED"
-    for name in ("controlled_impedance", "thermal", "STEP"):
-        assert name not in names and capabilities[name]["status"] == "UNSUPPORTED"
+    for name in ("controlled_impedance", "thermal_physics", "STEP"):
+        assert name not in names and capabilities[name]["status"] == "SUPPORTED" and capabilities[name]["phase"] == "P2"
     assert "candidate_regions" in results[3].data and "candidate_sites" in results[4].data
     assert results[6].data["out_of_board_comps"]
     assert results[7].data["receipts"][0]["intent_id"] == "neighbors"

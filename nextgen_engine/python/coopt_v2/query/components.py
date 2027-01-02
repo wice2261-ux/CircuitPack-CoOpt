@@ -231,10 +231,14 @@ class ComponentsMixin:
         result = self.page([dict(comp_id=c.id, designator=c.designator) for c in matches.values()],
                            cursor, limit, "components", unknowns=unknowns, assumptions=assumptions,
                            evidence_level="HEURISTIC_ESTIMATE" if "ownership" in sections else "ELECTRICAL_CONNECTIVITY")
+        kb = getattr(self.session, "component_kb", None)
         for row in result.data["components"]:
             c = matches[row["comp_id"]]
             if "bom" in sections:
-                row["bom"] = _bom(c, index.roles[c.id])
+                bom_row = _bom(c, index.roles[c.id])
+                if kb is not None:
+                    bom_row["kb_enrichment"] = kb.enrich_component_facts(c)
+                row["bom"] = bom_row
             if "pins" in sections:
                 row["pins"] = [dict(**p.model_dump(include=_PIN), world_side=_world_side(c, p),
                                     **index.flags(p.net))

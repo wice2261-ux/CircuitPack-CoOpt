@@ -107,7 +107,7 @@ def test_stale_precondition_is_atomic(board, guard):
 def test_future_kinds_are_reported(board):
     result = compile_intent_patch(board, Contractv2(), {
         "eco_request": [{"intent_id": "eco"}],
-        "intents": [dict(kind="impedance_target", intent_id="imp"), NEAR],
+        "intents": [dict(kind="future_custom_intent", intent_id="imp"), NEAR],
     }, allow_unsupported_passthrough=True)
     assert sorted(r.status for r in result.receipts) == ["COMPILED", "UNSUPPORTED", "UNSUPPORTED"]
     assert len(result.contract.intents) == 1

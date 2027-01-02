@@ -27,13 +27,14 @@ _PRIMITIVES = {
     "thermal_relations": "thermal_relation",
     "height_regions": "height_region",
     "side_policies": "side_policy",
+    "impedance_targets": "impedance_target",
+    "test_accesses": "test_access",
+    "assembly_3d_checks": "assembly_3d",
 }
-_FUTURE = {
-    "impedance_targets": "P2",
-}
+_FUTURE: dict[str, str] = {}
 _LISTS = {"anchor_hints", "component_keepouts", "spatial_locks", "module_groups", "net_classes",
           "net_class_neck_down", "zone_hints", "diff_pairs"}
-_MAPS = {"layer_policy", "decoupling_max_dist_mm", "decoupling_targets", "diff_pair_max_vias"}
+_MAPS = {"layer_policy", "decoupling_max_dist_mm", "decoupling_targets", "diff_pair_max_vias", "confirmed_stackup"}
 
 
 def _check_waivers(contract, requests, errors):

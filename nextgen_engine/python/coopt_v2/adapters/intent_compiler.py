@@ -8,7 +8,7 @@ from pydantic import Field, TypeAdapter, ValidationError
 
 from cpco.pack.clustering import is_ground_net
 from ..protocol import (
-    AnchorHintV2, BoardIRv2, ComponentKeepoutV2, Contractv2, DecouplingV2Constraint,
+    AnchorHintV2, BoardIRv2, ComponentKeepoutV2, ConfirmedStackupSpec, Contractv2, DecouplingV2Constraint,
     DiffPairV2Constraint, EquityWaiver, IntentMeta, IntentPatch, IntentPrimitive, IntentReceipt,
     LayerOperationPolicyV2, LayerPolicyV2, LengthBudgetSpec, ManufacturingProfileV2,
     MobilityPolicy, ModuleGroupV2, NetClassV2, RunPolicyV2, SpatialLockV2, ZoneHint,
@@ -29,16 +29,18 @@ class IntentCompileResult(ProtocolModel):
     errors: list[str] = Field(default_factory=list)
 
 
-_FUTURE = {"eco_request", "impedance_targets"}
+_FUTURE = {"eco_request"}
 _SUPPORTED_INTENT_KINDS = (
     "spatial_relation", "symmetry_array", "region_constraint",
     "current_loop", "electrical_path", "power_branch", "return_reference",
     "copper_pour_intent", "via_pattern", "shield_boundary", "ground_domain",
     "thermal_relation", "height_region", "side_policy",
+    "impedance_target", "test_access", "assembly_3d",
 )
 _PRIMITIVE = TypeAdapter(IntentPrimitive)
 _SINGLE = {"manufacturing": ManufacturingProfileV2, "named_fab_preset": ManufacturingProfileV2,
-           "layer_policy": LayerPolicyV2, "run_policy": RunPolicyV2}
+           "layer_policy": LayerPolicyV2, "run_policy": RunPolicyV2,
+           "confirmed_stackup": ConfirmedStackupSpec}
 _LIST = {
     "module_groups": (ModuleGroupV2, "pack_id"), "mobility_policies": (MobilityPolicy, "comp_ref"),
     "spatial_locks": (SpatialLockV2, "comp_ref"), "diff_pairs": (DiffPairV2Constraint, "name"),
@@ -379,7 +381,8 @@ class _Compiler:
             check_edit(old, None, receipt)
             if section in ("manufacturing", "named_fab_preset"):
                 raise ValueError("H0_RULE_CONFLICT: cannot remove manufacturing limits")
-            self.store(section, old, model() if section in _SINGLE else None, receipt)
+            replacement = None if section == "confirmed_stackup" else (model() if section in _SINGLE else None)
+            self.store(section, old, replacement, receipt)
             return receipt
         if old and getattr(old, "intent_id", "") and old.intent_id != receipt.intent_id:
             raise ValueError("Conflicting intent_id for existing record")
@@ -395,6 +398,8 @@ class _Compiler:
         self.store(section, old, item, receipt)
         if section in ("net_classes", "diff_pairs", "layer_policies", "component_keepouts"):
             receipt.consumers = ["rust_router", "independent_auditor"]
+        elif section == "confirmed_stackup":
+            receipt.consumers = ["physics_plugins", "independent_auditor"]
         elif section in ("run_policy", "manufacturing", "named_fab_preset", "equity_waivers"):
             receipt.consumers = ["orchestrator"]
         else:

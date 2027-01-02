@@ -7,11 +7,12 @@ from pydantic import Field, model_validator
 
 from .consistency import LengthMetricKind
 from .intents import (
-    CopperPourIntent, CurrentLoop, ElectricalPath, GroundDomain, HeightRegion,
-    IntentMeta, IntentPrimitive, IntentStrength, PowerBranch, RegionConstraint,
+    Assembly3DCheck, CopperPourIntent, CurrentLoop, ElectricalPath, GroundDomain, HeightRegion,
+    ImpedanceTarget, IntentMeta, IntentPrimitive, IntentStrength, PowerBranch, RegionConstraint,
     ReturnReference, ShieldBoundary, SidePolicy, SpatialRelation, SymmetryArray,
-    ThermalRelation, ViaPattern,
+    TestAccess, ThermalRelation, ViaPattern,
 )
+from .physics import ConfirmedStackupSpec
 from .rules import LayerOperationPolicyV2, ManufacturingProfileV2, RunPolicyV2
 from .board import BBox2D, ProtocolModel, Side
 
@@ -267,6 +268,7 @@ class Contractv2(ProtocolModel):
     notes: list[str] = Field(default_factory=list)
     intents: list[IntentPrimitive] = Field(default_factory=list, exclude_if=lambda v: not v)
     intent_meta: dict[str, IntentMeta] = Field(default_factory=dict, exclude_if=lambda v: not v)
+    confirmed_stackup: ConfirmedStackupSpec | None = Field(default=None, exclude_if=lambda v: v is None)
 
     @property
     def spatial_relations(self) -> list[SpatialRelation]:
@@ -323,6 +325,18 @@ class Contractv2(ProtocolModel):
     @property
     def side_policies(self) -> list[SidePolicy]:
         return [item for item in self.intents if isinstance(item, SidePolicy)]
+
+    @property
+    def impedance_targets(self) -> list[ImpedanceTarget]:
+        return [item for item in self.intents if isinstance(item, ImpedanceTarget)]
+
+    @property
+    def test_accesses(self) -> list[TestAccess]:
+        return [item for item in self.intents if isinstance(item, TestAccess)]
+
+    @property
+    def assembly_3d_checks(self) -> list[Assembly3DCheck]:
+        return [item for item in self.intents if isinstance(item, Assembly3DCheck)]
 
     def with_length_budget(self, source: TypedEndpointRef, target: TypedEndpointRef,
                            max_routed_len_mm: float, *, max_dist_mm: float | None = None,

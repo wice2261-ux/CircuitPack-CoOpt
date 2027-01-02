@@ -13,6 +13,7 @@ from cpco.pack.clustering import is_ground_net, is_power_net
 from .._geometry import courtyard_world, footprint_to_world, packing_footprint_world, pad_center_world
 from ..intent_geometry import slots
 from ..placer.halo import compute_routing_halos_mm
+from ..plugins import default_registry, extract_confirmed_stackup
 from ..protocol.board import GeometryRegion
 from ..protocol.intents import SymmetryArray
 from ..protocol.rules import dedicated_plane_nets, resolve_effective_rules
@@ -42,8 +43,12 @@ def _capabilities():
         "ThermalRelation", "HeightRegion", "SidePolicy", "diff_pair_skew_audit",
     ):
         items[name] = {"status": "SUPPORTED", "phase": "P1"}
-    for name in ("controlled_impedance", "thermal_physics", "thermal", "STEP"):
-        items[name] = {"status": "UNSUPPORTED", "phase": "P2"}
+    for name in (
+        "controlled_impedance", "thermal_physics", "STEP", "pdn_ir_drop",
+        "rf_physics", "irregular_common_centroid", "test_access_dft", "component_kb",
+    ):
+        items[name] = {"status": "SUPPORTED", "phase": "P2", "plugin_backed": True}
+    items["plugins"] = default_registry().list_plugins()
     return items
 
 
@@ -302,12 +307,20 @@ class SpaceMixin:
             )
         if "stackup" in sections:
             stack = board.model_dump(mode="json", include={"active_copper_layers", "layer_stack", "layer_phys_raw"})
+            confirmed, stackup_missing = extract_confirmed_stackup(board, contract.confirmed_stackup)
             missing = [] if board.layer_phys_raw else ["missing_layer_phys_raw"]
             for layer in stack["layer_phys_raw"]:
                 if layer["layer_role"] == "dielectric" and not layer["permittivity_raw"]:
                     missing.append(f"layer:{layer['layer_id']}:permittivity_unknown")
                 missing.extend(f"layer:{layer['layer_id']}:{u}" for u in layer["unknowns"])
-            data["stackup"] = dict(stack, impedance_calculation_supported=False, unknowns=missing)
+            if confirmed is not None:
+                missing = []
+            elif not missing:
+                missing = list(stackup_missing)
+            stackup_data = dict(stack, impedance_calculation_supported=(confirmed is not None), unknowns=missing)
+            if confirmed is not None:
+                stackup_data["confirmed_stackup"] = confirmed.model_dump(mode="json")
+            data["stackup"] = stackup_data
             unknowns.extend(missing)
         if "rules" in sections:
             rules = resolve_effective_rules(board, contract)

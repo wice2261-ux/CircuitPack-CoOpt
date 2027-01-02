@@ -1,11 +1,12 @@
 """Strict intent inputs and separate compilation and evaluation evidence."""
 
-from typing import Annotated, Any, Literal, Union
+from typing import Annotated, Any, ClassVar, Literal, Union
 
 from pydantic import ConfigDict, Field, model_validator
 
 from .base import BBox2D, ProtocolModel
 from .board import Side
+from .physics import Component3DModel, EnclosureObstacle3D
 
 IntentStrength = Literal["H0", "H1", "S1", "S2"]
 IntentCompileStatus = Literal["COMPILED", "PARTIALLY_COMPILED", "CONFLICTED", "UNSUPPORTED"]
@@ -79,6 +80,9 @@ class SymmetryArray(_IntentInput):
     tolerance_mm: float = Field(default=0.15, ge=0)
     center_hint_mm: tuple[float, float] | None = None
     layout_slots: list[tuple[int, int]] | None = None
+    member_weights: dict[str, float] = Field(default_factory=dict, exclude_if=lambda v: not v)
+    group_assignments: dict[str, str] = Field(default_factory=dict, exclude_if=lambda v: not v)
+    max_centroid_offset_mm: float | None = Field(default=None, ge=0, exclude_if=lambda v: v is None)
 
     @model_validator(mode="after")
     def check_layout(self):
@@ -88,6 +92,20 @@ class SymmetryArray(_IntentInput):
                              ("y", self.min_pitch_y_mm, self.max_pitch_y_mm)):
             if lo is not None and hi is not None and lo > hi:
                 raise ValueError(f"min_pitch_{axis}_mm exceeds max_pitch_{axis}_mm")
+        member_set = set(self.members)
+        if self.member_weights:
+            bad_keys = sorted(set(self.member_weights) - member_set)
+            if bad_keys:
+                raise ValueError(f"member_weights keys must be subset of members: {bad_keys}")
+            for ref, weight in self.member_weights.items():
+                if weight <= 0:
+                    raise ValueError(f"member_weights[{ref!r}] must be > 0, got {weight}")
+        if self.group_assignments:
+            bad_keys = sorted(set(self.group_assignments) - member_set)
+            if bad_keys:
+                raise ValueError(f"group_assignments keys must be subset of members: {bad_keys}")
+            if len(set(self.group_assignments.values())) < 2:
+                raise ValueError("group_assignments must define at least 2 distinct groups")
         return self
 
 
@@ -249,12 +267,68 @@ class SidePolicy(_IntentInput):
     require_same_side_with: list[str] = Field(default_factory=list)
 
 
+class ImpedanceTarget(_IntentInput):
+    kind: Literal["impedance_target"] = "impedance_target"
+    mode: Literal["single_ended", "differential"] = "single_ended"
+    net: str = ""
+    diff_pair_name: str = ""
+    positive_net: str = ""
+    negative_net: str = ""
+    target_ohm: float = Field(gt=0)
+    tolerance_pct: float = Field(default=10.0, gt=0, le=50.0)
+    layer_ids: list[int] = Field(default_factory=list)
+    max_delay_ps: float | None = Field(default=None, gt=0)
+    max_delay_skew_ps: float | None = Field(default=None, ge=0)
+
+    @model_validator(mode="after")
+    def check_target_nets(self):
+        if self.mode == "single_ended":
+            if not self.net:
+                raise ValueError("single_ended ImpedanceTarget requires net")
+        else:
+            if not self.diff_pair_name and not (self.positive_net and self.negative_net):
+                raise ValueError(
+                    "differential ImpedanceTarget requires diff_pair_name or both positive_net and negative_net"
+                )
+        return self
+
+
+class TestAccess(_IntentInput):
+    __test__: ClassVar[bool] = False
+    kind: Literal["test_access"] = "test_access"
+    fixture_type: Literal["flying_probe", "bed_of_nails", "swd_debug"] = "flying_probe"
+    target_nets: list[str] = Field(default_factory=list)
+    probe_side: Literal["TOP", "BOTTOM", "ANY"] = "BOTTOM"
+    min_probe_pitch_mm: float = Field(default=1.27, gt=0)
+    min_pad_diameter_mm: float = Field(default=0.8, gt=0)
+    probe_keepout_radius_mm: float = Field(default=0.5, ge=0)
+    debug_connector_ref: str = ""
+    max_stub_mm: float | None = Field(default=None, gt=0)
+
+    @model_validator(mode="after")
+    def check_access_targets(self):
+        if not self.target_nets and not self.debug_connector_ref:
+            raise ValueError("TestAccess requires target_nets or debug_connector_ref")
+        return self
+
+
+class Assembly3DCheck(_IntentInput):
+    kind: Literal["assembly_3d"] = "assembly_3d"
+    board_thickness_mm: float = Field(default=1.6, gt=0)
+    min_clearance_mm: float = Field(default=0.5, ge=0)
+    obstacles: list[EnclosureObstacle3D] = Field(default_factory=list)
+    component_models: list[Component3DModel] = Field(default_factory=list)
+    target_refs: list[str] = Field(default_factory=list)
+    except_refs: list[str] = Field(default_factory=list)
+
+
 IntentPrimitive = Annotated[
     Union[
         SpatialRelation, SymmetryArray, RegionConstraint,
         CurrentLoop, ElectricalPath, PowerBranch, ReturnReference,
         CopperPourIntent, ViaPattern, ShieldBoundary, GroundDomain,
         ThermalRelation, HeightRegion, SidePolicy,
+        ImpedanceTarget, TestAccess, Assembly3DCheck,
     ],
     Field(discriminator="kind"),
 ]
@@ -348,3 +422,4 @@ class IntentPatch(ProtocolModel):
     anchor_hints: list[dict[str, Any]] | None = None
     component_keepouts: list[dict[str, Any]] | None = None
     equity_waivers: list[dict[str, Any]] | None = None
+    confirmed_stackup: dict[str, Any] | None = None

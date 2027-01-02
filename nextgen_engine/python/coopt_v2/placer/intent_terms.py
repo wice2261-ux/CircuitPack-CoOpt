@@ -22,6 +22,54 @@ def _contain(rect, region):
 
 
 def _array(model, array, board, outline, refs, poses, xy, rotations, scale, constrain, costs):
+    if array.pattern == "common_centroid" and array.group_assignments:
+        members = [refs[m] for m in array.members]
+        groups: dict[str, list[tuple[str, str, int]]] = {}
+        for ref, cid in zip(array.members, members):
+            gname = array.group_assignments.get(ref)
+            if gname is None:
+                continue
+            w = max(1, round(array.member_weights.get(ref, 1.0) * 100))
+            groups.setdefault(gname, []).append((ref, cid, w))
+        if len(groups) < 2:
+            model.add(False)
+            return
+        tol_mm = (
+            array.max_centroid_offset_mm
+            if array.max_centroid_offset_mm is not None
+            else array.tolerance_mm
+        )
+        for d in range(2):
+            center = model.new_int_var(
+                ceil(outline.bounds[d] * scale),
+                floor(outline.bounds[d + 2] * scale),
+                "hetero_centroid",
+            )
+            for group_members in groups.values():
+                total_w = sum(w for _, _, w in group_members)
+                weighted_sum = 0
+                for ref, cid, w in group_members:
+                    pose = poses[cid]
+                    offsets = [
+                        round(scale * sensitive_offset(array, ref, pose.angle_deg + 90 * k, pose.layer)[d])
+                        for k in range(4)
+                    ]
+                    weighted_sum += w * (xy[cid][d] + _select(rotations[cid], offsets))
+                delta = weighted_sum - total_w * center
+                # Triangle inequality: bounding each group within tol_mm/2 of the shared
+                # center strictly guarantees pairwise group centroid offset <= tol_mm.
+                tol = floor(0.5 * tol_mm * scale * total_w + 1e-8)
+                constrain(array, [delta - tol, -delta - tol], factor=total_w)
+        if array.orientation_mode == "uniform":
+            first = members[0]
+            for cid in members[1:]:
+                angle = poses[first].angle_deg - poses[cid].angle_deg
+                shift = round(angle / 90)
+                if abs(shift * 90 - angle) > 1e-6:
+                    model.add(False)
+                for k, bit in enumerate(rotations[first]):
+                    model.add(bit == rotations[cid][(k + shift) % 4])
+        return
     layout = slots(array)
     members = [refs[m] for m in array.members]
     for d in range(2):

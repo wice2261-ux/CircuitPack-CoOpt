@@ -314,6 +314,9 @@ def hierarchical_seed(scorer, blocks, components, original, layers, outline, avo
         for array in contract.symmetry_arrays:
             ids = [refs[r] for r in array.members]
             protected.update(ids)
+            # Heterogeneous common-centroid arrays do not share a uniform pitch template.
+            if array.pattern == "common_centroid" and array.group_assignments:
+                continue
             # Rigid packs and edge locks retain their native placement rules.
             if any(i not in pending or i in shell or len(pending[i].offsets) > 1 for i in ids if i not in seed):
                 continue

@@ -302,7 +302,7 @@ def test_full_intent_draft_preview():
             "spatial_relation", "symmetry_array"} <= {r["kind"] for r in data["receipts"]}
     stale = check(dict(draft, base_revision=99)).data
     assert not stale["valid"] and stale["conflicts"] and stale["receipts"][0]["status"] == "CONFLICTED"
-    unsupported = check(dict(intents=[near, dict(kind="impedance_target")])).data
+    unsupported = check(dict(intents=[near, dict(kind="future_custom_intent")])).data
     assert not unsupported["valid"] and {r["status"] for r in unsupported["receipts"]} == {"COMPILED", "UNSUPPORTED"}
     assert not check(dict(spatial_locks=[dict(lock_type="fixed", comp_ref="U1", edge_tolerance_mm="1")])).data["valid"]
     assert not session.contract.intents and session.contract.preserve_schematic_pins

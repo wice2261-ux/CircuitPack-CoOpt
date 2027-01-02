@@ -64,7 +64,7 @@ def test_schema_and_envelopes(session):
     for name in ("evaluate_placement", "fit_group", "fit_array", "analyze_domain", "plan_eco"):
         assert capabilities[name]["status"] == "SUPPORTED"
     for name in ("controlled_impedance", "thermal_physics", "STEP"):
-        assert capabilities[name]["status"] == "UNSUPPORTED"
+        assert capabilities[name]["status"] == "SUPPORTED" and capabilities[name]["phase"] == "P2"
     assert dispatch_tool(session, "nonexistent_tool").status == "error"
     assert capabilities["analyze_space"]["status"] == "SUPPORTED"
 
@@ -151,9 +151,7 @@ def test_draft(api, session):
              "decoupling_targets": {"missing": {"target_ic": "U2", "target_pin": "999"}}}
     data = api.validate_intent_draft(draft).data
     assert not data["valid"] and data["unknown_keys"] == ["typo"]
-    assert {item["phase"] for item in data["unsupported_items"]} == {"P2"}
-    assert {item["key"] for item in data["unsupported_items"] if item["phase"] == "P2"} == {
-        "impedance_targets"}
+    assert data["unsupported_items"] == []
     for reason in ("H0_RULE_CONFLICT", "outside board", "Unknown component"):
         assert reason in str(data["errors"])
     c = next(c for c in session.board.components if c.designator == "U2")

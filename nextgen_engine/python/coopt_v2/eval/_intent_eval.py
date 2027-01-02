@@ -1,8 +1,9 @@
 """Post-placement intent evidence, computed from world geometry, without solver variables."""
 
 from collections import Counter
-from itertools import pairwise, product
+from itertools import combinations, pairwise, product
 from math import hypot, isfinite, sqrt
+from types import SimpleNamespace
 
 from shapely import get_parts, get_rings
 from shapely.geometry import LineString, Point, Polygon, box
@@ -11,10 +12,10 @@ from shapely.ops import unary_union
 from .._geometry import pad_center_world
 from ..intent_geometry import direction, facing_vector, pitch_bounds, reflected, sensitive_offset, slots
 from ..protocol import (
-    CopperPourIntent, CurrentLoop, DecouplingV2Constraint, DiffPairV2Constraint,
-    ElectricalPath, GroundDomain, HeightRegion, IntentEvaluation, PowerBranch,
+    Assembly3DCheck, CopperPourIntent, CurrentLoop, DecouplingV2Constraint, DiffPairV2Constraint,
+    ElectricalPath, GroundDomain, HeightRegion, ImpedanceTarget, IntentEvaluation, PowerBranch,
     RegionConstraint, ReturnReference, ShieldBoundary, SidePolicy, SpatialRelation,
-    SymmetryArray, ThermalRelation, ViaPattern, ZoneHint,
+    SymmetryArray, TestAccess, ThermalRelation, ViaPattern, ZoneHint,
 )
 
 _EPS = 1e-8
@@ -78,6 +79,71 @@ def _fit_axis(values, coeffs, lo, hi):
 
 
 def _array(item, board, poses, refs):
+    if item.pattern == "common_centroid" and item.group_assignments:
+        points = {}
+        angles = {}
+        groups: dict[str, list[tuple[str, float]]] = {}
+        for name in item.members:
+            ref = refs[name]
+            p = poses[ref]
+            ox, oy = sensitive_offset(item, name, p.angle_deg, p.layer)
+            points[ref] = (p.x_mm + ox, p.y_mm + oy)
+            angles[ref] = round(p.angle_deg % 360, 7) % 360
+            gname = item.group_assignments.get(name)
+            if gname is not None:
+                weight = float(item.member_weights.get(name, 1.0))
+                groups.setdefault(gname, []).append((ref, weight))
+        if len(groups) < 2:
+            return _result(
+                item, {}, dict(sensitive_centers_mm=points, group_centroids_mm={}),
+                status="CONFLICTED", reasons=["insufficient_groups_for_common_centroid"],
+            )
+        group_centroids: dict[str, tuple[float, float]] = {}
+        for gname, gmembers in sorted(groups.items()):
+            wsum = sum(w for _, w in gmembers)
+            cx = sum(w * points[r][0] for r, w in gmembers) / wsum
+            cy = sum(w * points[r][1] for r, w in gmembers) / wsum
+            group_centroids[gname] = (cx, cy)
+        max_offset = 0.0
+        max_linf = 0.0
+        max_euclid = 0.0
+        bad_groups: set[str] = set()
+        limit = item.max_centroid_offset_mm if item.max_centroid_offset_mm is not None else item.tolerance_mm
+        for ga, gb in combinations(sorted(group_centroids), 2):
+            ax, ay = group_centroids[ga]
+            bx, by = group_centroids[gb]
+            d_linf = max(abs(ax - bx), abs(ay - by))
+            d_euc = hypot(ax - bx, ay - by)
+            max_linf = max(max_linf, d_linf)
+            max_euclid = max(max_euclid, d_euc)
+            max_offset = max(max_offset, d_linf)
+            if d_linf > limit + _EPS:
+                bad_groups.add(ga)
+                bad_groups.add(gb)
+        excess = max(0.0, max_offset - limit)
+        errors = {}
+        if excess > _EPS:
+            for gname in bad_groups:
+                for ref, _ in groups[gname]:
+                    errors[ref] = excess
+        common = Counter(angles.values()).most_common(1)[0][0]
+        wrong = [i for i, angle in angles.items() if item.orientation_mode == "uniform" and angle != common]
+        evidence = dict(
+            group_centroids_mm=group_centroids,
+            max_centroid_offset_mm=max_offset,
+            max_centroid_linf_mm=max_linf,
+            max_centroid_euclidean_mm=max_euclid,
+            limit_mm=limit,
+            residual_mm=excess,
+            sensitive_centers_mm=points,
+            orientation_consistent=not wrong,
+        )
+        result = _result(item, errors, evidence)
+        if wrong:
+            result.status = "VIOLATED"
+            result.violated_refs = sorted(set(result.violated_refs).union(wrong))
+            result.blocking_reasons.append("orientation_mismatch")
+        return result
     layout = slots(item)
     points, angles = {}, {}
     for name, slot in zip(item.members, layout):
@@ -714,7 +780,462 @@ def _side_policy(item: SidePolicy, board, poses, bodies, refs):
         reasons=list(dict.fromkeys(reasons)))
 
 
-def primitive_evaluation(intent, board, poses, courtyards, *, copper=None, routing=None, lengths=None, contract=None):
+def _impedance_target(item: ImpedanceTarget, board, contract, routing):
+    from ..plugins.impedance import ImpedancePlugin
+
+    spec: dict = {
+        "name": item.intent_id or item.diff_pair_name or item.net or f"{item.positive_net}/{item.negative_net}",
+        "mode": item.mode,
+        "target_ohm": item.target_ohm,
+        "tolerance_pct": item.tolerance_pct,
+    }
+    if item.mode == "single_ended":
+        spec["net"] = item.net
+    else:
+        pos_net = item.positive_net
+        neg_net = item.negative_net
+        matched_pair = None
+        if contract is not None:
+            for dp in contract.diff_pairs:
+                if (item.diff_pair_name and dp.name == item.diff_pair_name) or (
+                    pos_net and neg_net and dp.positive_net == pos_net and dp.negative_net == neg_net
+                ):
+                    matched_pair = dp
+                    break
+        if matched_pair is not None:
+            pos_net = pos_net or matched_pair.positive_net
+            neg_net = neg_net or matched_pair.negative_net
+            spec["gap_mm"] = matched_pair.gap_mm
+            spec["width_mm"] = matched_pair.width_mm
+        elif item.diff_pair_name and not (pos_net and neg_net):
+            for dp in board.diff_pairs:
+                if dp.name == item.diff_pair_name:
+                    pos_net = dp.positive_net
+                    neg_net = dp.negative_net
+                    break
+        if not (pos_net and neg_net):
+            return IntentEvaluation(
+                intent_id=item.intent_id,
+                strength=item.strength,
+                kind=item.kind,
+                status="UNVERIFIED",
+                target=item.model_dump(mode="json", exclude_none=True),
+                measured={},
+                blocking_reasons=[f"unresolved_diff_pair:{item.diff_pair_name}"],
+                evidence_level="UNVERIFIED",
+            )
+        spec["positive_net"] = pos_net
+        spec["negative_net"] = neg_net
+        if item.max_delay_skew_ps is not None:
+            spec["max_skew_ps"] = item.max_delay_skew_ps
+
+    eff_routing = routing
+    if item.layer_ids:
+        layer_set = set(item.layer_ids)
+        src_tracks = routing.tracks if routing is not None else board.tracks
+        src_vias = routing.vias if routing is not None else board.vias
+        eff_routing = SimpleNamespace(
+            tracks=[t for t in src_tracks if t.layer_id in layer_set],
+            vias=list(src_vias),
+        )
+
+    plugin_res = ImpedancePlugin().analyze(
+        board,
+        contract=contract,
+        placement=None,
+        routing=eff_routing,
+        targets=[spec],
+        confirmed_stackup=contract.confirmed_stackup if contract is not None else None,
+    )
+    if plugin_res.evidence_level == "UNVERIFIED" or not plugin_res.items:
+        return IntentEvaluation(
+            intent_id=item.intent_id,
+            strength=item.strength,
+            kind=item.kind,
+            status="UNVERIFIED",
+            target=item.model_dump(mode="json", exclude_none=True),
+            measured={
+                "stackup_confirmed": bool(plugin_res.metrics.get("stackup_confirmed")),
+                "unknowns": list(plugin_res.unknowns),
+                "assumptions": list(plugin_res.assumptions),
+            },
+            blocking_reasons=list(plugin_res.unknowns) or ["unverified_impedance"],
+            evidence_level="UNVERIFIED",
+        )
+    entry = dict(plugin_res.items[0])
+    if entry.get("passed") is None:
+        return IntentEvaluation(
+            intent_id=item.intent_id,
+            strength=item.strength,
+            kind=item.kind,
+            status="UNVERIFIED",
+            target=item.model_dump(mode="json", exclude_none=True),
+            measured=entry,
+            blocking_reasons=list(plugin_res.unknowns) or ["missing_routed_copper"],
+            evidence_level="UNVERIFIED",
+        )
+
+    passed = bool(entry.get("passed"))
+    reasons: list[str] = []
+    tol_ohm = item.target_ohm * (item.tolerance_pct / 100.0)
+    if item.mode == "differential":
+        z_meas = entry.get("z_diff_ohm")
+        if z_meas is not None and abs(z_meas - item.target_ohm) > tol_ohm + _EPS:
+            reasons.append("impedance_out_of_tolerance")
+        if (
+            item.max_delay_skew_ps is not None
+            and entry.get("delay_skew_ps") is not None
+            and entry["delay_skew_ps"] > item.max_delay_skew_ps + _EPS
+        ):
+            reasons.append("delay_skew_exceeded")
+        delay_vals = [
+            v for v in (entry.get("total_delay_pos_ps"), entry.get("total_delay_neg_ps")) if v is not None
+        ]
+        max_delay = max(delay_vals) if delay_vals else None
+        bad_refs = [spec["positive_net"], spec["negative_net"]]
+    else:
+        z_meas = entry.get("z0_ohm")
+        if z_meas is not None and abs(z_meas - item.target_ohm) > tol_ohm + _EPS:
+            reasons.append("impedance_out_of_tolerance")
+        max_delay = entry.get("total_delay_ps")
+        bad_refs = [spec["net"]]
+
+    if item.max_delay_ps is not None and max_delay is not None and max_delay > item.max_delay_ps + _EPS:
+        passed = False
+        reasons.append("delay_exceeded")
+    if not passed and not reasons:
+        reasons.append("impedance_target_violated")
+
+    entry["assumptions"] = list(plugin_res.assumptions)
+    entry["unknowns"] = list(plugin_res.unknowns)
+    return IntentEvaluation(
+        intent_id=item.intent_id,
+        strength=item.strength,
+        kind=item.kind,
+        status="SATISFIED" if passed else "VIOLATED",
+        target=item.model_dump(mode="json", exclude_none=True),
+        measured=entry,
+        residual_mm=0.0 if passed else None,
+        violated_refs=[] if passed else bad_refs,
+        blocking_reasons=list(dict.fromkeys(reasons)),
+        evidence_level=plugin_res.evidence_level,
+    )
+
+
+def _pad_physical_sides(pad, comp_layer: str) -> set[str]:
+    if (
+        pad.is_through_hole
+        or pad.layer_id == 11
+        or 11 in pad.layer_ids
+        or (1 in pad.layer_ids and 2 in pad.layer_ids)
+    ):
+        return {"TOP", "BOTTOM"}
+    sides: set[str] = set()
+    layer_ids = [pad.layer_id, *pad.layer_ids]
+    for lid in layer_ids:
+        if lid == 1:
+            sides.add("TOP" if comp_layer == "TOP" else "BOTTOM")
+        elif lid == 2:
+            sides.add("BOTTOM" if comp_layer == "TOP" else "TOP")
+    return sides
+
+
+def _is_testpoint_component(comp) -> bool:
+    des = (comp.designator or "").upper()
+    if des.startswith("TP"):
+        return True
+    tags = {t.lower() for t in comp.tags}
+    if "testpoint" in tags or "test_point" in tags:
+        return True
+    text = f"{comp.package} {comp.description} {comp.symbol_title}".lower()
+    return "testpoint" in text or "test point" in text
+
+
+def _test_access(item: TestAccess, board, poses, bodies, refs, routing):
+    allowed_sides = {"TOP", "BOTTOM"} if item.probe_side == "ANY" else {item.probe_side}
+    vias = list(routing.vias) if routing is not None else list(board.vias)
+    bodies_by_side = {
+        "TOP": [(cid, poly) for cid, poly in bodies.items() if poses[cid].layer == "TOP"],
+        "BOTTOM": [(cid, poly) for cid, poly in bodies.items() if poses[cid].layer == "BOTTOM"],
+    }
+
+    def _is_unshadowed(x: float, y: float, candidate_sides: set[str], owner_id: str | None) -> list[str]:
+        pt = Point(x, y)
+        clear_sides: list[str] = []
+        for side in sorted(candidate_sides & allowed_sides):
+            blocked = False
+            for other_id, poly in bodies_by_side[side]:
+                if owner_id is not None and other_id == owner_id:
+                    continue
+                if item.probe_keepout_radius_mm > 0:
+                    if poly.distance(pt) < item.probe_keepout_radius_mm - _EPS:
+                        blocked = True
+                        break
+                elif poly.intersects(pt):
+                    blocked = True
+                    break
+            if not blocked:
+                clear_sides.append(side)
+        return clear_sides
+
+    candidates_by_net: dict[str, list[dict]] = {net: [] for net in item.target_nets}
+    shadowed_nets: set[str] = set()
+    target_set = set(item.target_nets)
+
+    for comp in board.components:
+        cid = comp.id
+        pose = poses[cid]
+        is_tp = _is_testpoint_component(comp)
+        for pad in comp.pads:
+            if pad.net not in target_set:
+                continue
+            sides = _pad_physical_sides(pad, pose.layer)
+            if not (sides & allowed_sides):
+                continue
+            diam = min(pad.width_mm, pad.height_mm)
+            if diam + _EPS < item.min_pad_diameter_mm:
+                continue
+            pt = pad_center_world(pad, pose)
+            clear_sides = _is_unshadowed(pt.x, pt.y, sides, cid)
+            if not clear_sides:
+                shadowed_nets.add(pad.net)
+                continue
+            candidates_by_net[pad.net].append({
+                "kind": "testpoint" if is_tp else "pad",
+                "rank": 0 if is_tp else 2,
+                "ref": f"{comp.designator or cid}.{pad.pad_number or pad.pad_id}",
+                "x_mm": float(pt.x),
+                "y_mm": float(pt.y),
+                "diameter_mm": float(diam),
+                "sides": clear_sides,
+            })
+
+    for via in vias:
+        if via.net not in target_set:
+            continue
+        vtype = (via.via_type or "").upper()
+        if "NPTH" in vtype or "NON_PLATED" in vtype or "NON-PLATED" in vtype:
+            continue
+        if via.diameter_mm + _EPS < item.min_pad_diameter_mm:
+            continue
+        if via.layer_ids:
+            vsides: set[str] = set()
+            if 1 in via.layer_ids or 11 in via.layer_ids:
+                vsides.add("TOP")
+            if 2 in via.layer_ids or 11 in via.layer_ids:
+                vsides.add("BOTTOM")
+        else:
+            vsides = {"TOP", "BOTTOM"}
+        if not (vsides & allowed_sides):
+            continue
+        clear_sides = _is_unshadowed(via.x_mm, via.y_mm, vsides, None)
+        if not clear_sides:
+            shadowed_nets.add(via.net)
+            continue
+        candidates_by_net[via.net].append({
+            "kind": "via",
+            "rank": 1,
+            "ref": via.id,
+            "x_mm": float(via.x_mm),
+            "y_mm": float(via.y_mm),
+            "diameter_mm": float(via.diameter_mm),
+            "sides": clear_sides,
+        })
+
+    for net in candidates_by_net:
+        candidates_by_net[net].sort(
+            key=lambda c: (c["rank"], -c["diameter_mm"], c["ref"], c["x_mm"], c["y_mm"])
+        )
+
+    missing_nets = sorted(net for net in item.target_nets if not candidates_by_net[net])
+    available_nets = sorted(
+        (net for net in item.target_nets if candidates_by_net[net]),
+        key=lambda n: (len(candidates_by_net[n]), n),
+    )
+
+    def _pitch_ok(cand_a: dict, cand_b: dict) -> bool:
+        return hypot(cand_a["x_mm"] - cand_b["x_mm"], cand_a["y_mm"] - cand_b["y_mm"]) >= item.min_probe_pitch_mm - _EPS
+
+    selected: dict[str, dict] = {}
+    greedy_conflict = False
+    for net in available_nets:
+        chosen = None
+        for cand in candidates_by_net[net]:
+            if all(_pitch_ok(cand, prev) for prev in selected.values()):
+                chosen = cand
+                break
+        if chosen is None:
+            greedy_conflict = True
+            chosen = candidates_by_net[net][0]
+        selected[net] = chosen
+
+    if greedy_conflict and len(available_nets) <= 20:
+        nodes = [0]
+        bt_sel: dict[str, dict] = {}
+
+        def _backtrack(idx: int) -> bool:
+            if idx == len(available_nets):
+                return True
+            if nodes[0] >= 500:
+                return False
+            nodes[0] += 1
+            net = available_nets[idx]
+            for cand in candidates_by_net[net]:
+                if all(_pitch_ok(cand, prev) for prev in bt_sel.values()):
+                    bt_sel[net] = cand
+                    if _backtrack(idx + 1):
+                        return True
+                    bt_sel.pop(net, None)
+            return False
+
+        if _backtrack(0):
+            selected = bt_sel
+
+    pitch_violations: list[dict] = []
+    max_pitch_deficit = 0.0
+    sel_nets = sorted(selected)
+    for net_a, net_b in combinations(sel_nets, 2):
+        pa, pb = selected[net_a], selected[net_b]
+        dist = hypot(pa["x_mm"] - pb["x_mm"], pa["y_mm"] - pb["y_mm"])
+        if dist + _EPS < item.min_probe_pitch_mm:
+            deficit = item.min_probe_pitch_mm - dist
+            max_pitch_deficit = max(max_pitch_deficit, deficit)
+            pitch_violations.append({
+                "net_a": net_a,
+                "net_b": net_b,
+                "probe_a": pa["ref"],
+                "probe_b": pb["ref"],
+                "distance_mm": round(dist, 5),
+                "min_pitch_mm": item.min_probe_pitch_mm,
+                "deficit_mm": round(deficit, 5),
+            })
+
+    reasons: list[str] = []
+    violated_refs: list[str] = []
+    if missing_nets:
+        reasons.append("missing_test_access_pad")
+        violated_refs.extend(missing_nets)
+    if pitch_violations:
+        reasons.append("probe_pitch_violation")
+        for v in pitch_violations:
+            violated_refs.extend([v["net_a"], v["net_b"]])
+
+    debug_connector_ok: bool | None = None
+    if item.debug_connector_ref:
+        conn_cid = refs.get(item.debug_connector_ref)
+        if conn_cid is None or conn_cid not in bodies:
+            debug_connector_ok = False
+            reasons.append("missing_debug_connector")
+            violated_refs.append(item.debug_connector_ref)
+        else:
+            conn_layer = poses[conn_cid].layer
+            conn_body = bodies[conn_cid]
+            overlaps = [
+                other_id
+                for other_id, other_body in bodies.items()
+                if other_id != conn_cid
+                and poses[other_id].layer == conn_layer
+                and conn_body.intersection(other_body).area > 1e-4
+            ]
+            if overlaps:
+                debug_connector_ok = False
+                reasons.append("debug_connector_blocked")
+                violated_refs.extend([conn_cid, *overlaps])
+            else:
+                debug_connector_ok = True
+
+    passed = not reasons
+    measured = {
+        "fixture_type": item.fixture_type,
+        "probe_side": item.probe_side,
+        "probes_by_net": selected,
+        "missing_nets": missing_nets,
+        "shadowed_nets": sorted(shadowed_nets & set(missing_nets)),
+        "pitch_violations": pitch_violations,
+        "debug_connector_ok": debug_connector_ok,
+    }
+    residual = max_pitch_deficit if pitch_violations else (0.0 if passed else None)
+    return IntentEvaluation(
+        intent_id=item.intent_id,
+        strength=item.strength,
+        kind=item.kind,
+        status="SATISFIED" if passed else "VIOLATED",
+        target=item.model_dump(mode="json", exclude_none=True),
+        measured=measured,
+        residual_mm=residual,
+        violated_refs=sorted(set(violated_refs)),
+        blocking_reasons=list(dict.fromkeys(reasons)),
+        evidence_level="EXACT_GEOMETRY",
+    )
+
+
+def _assembly_3d(item: Assembly3DCheck, board, contract, placement, routing):
+    from ..plugins.step3d import Step3DPlugin
+
+    plugin_res = Step3DPlugin().analyze(
+        board,
+        contract=contract,
+        placement=placement,
+        routing=routing,
+        obstacles=item.obstacles,
+        component_models=item.component_models,
+        board_thickness_mm=item.board_thickness_mm,
+        min_clearance_mm=item.min_clearance_mm,
+        target_refs=item.target_refs or None,
+        except_refs=item.except_refs or None,
+    )
+    if plugin_res.evidence_level == "UNVERIFIED" or plugin_res.passed is None:
+        return IntentEvaluation(
+            intent_id=item.intent_id,
+            strength=item.strength,
+            kind=item.kind,
+            status="UNVERIFIED",
+            target=item.model_dump(mode="json", exclude_none=True),
+            measured={
+                "metrics": dict(plugin_res.metrics),
+                "collisions": [],
+                "unknowns": list(plugin_res.unknowns),
+                "assumptions": list(plugin_res.assumptions),
+            },
+            blocking_reasons=list(plugin_res.unknowns) or ["missing_3d_geometry"],
+            evidence_level="UNVERIFIED",
+        )
+    collisions = list(plugin_res.items)
+    passed = bool(plugin_res.passed)
+    violated_refs = sorted({
+        str(col["comp_ref"]) for col in collisions if col.get("comp_ref")
+    })
+    max_pen = max((float(col.get("penetration_mm", 0.0)) for col in collisions), default=0.0)
+    max_clr_deficit = max(
+        (
+            max(0.0, float(col.get("min_clearance_mm", 0.0)) - float(col.get("clearance_mm", 0.0)))
+            for col in collisions
+            if col.get("penetration_mm", 0.0) <= 0.0
+        ),
+        default=0.0,
+    )
+    reasons = list(dict.fromkeys(str(col.get("check_kind", "collision_3d")) for col in collisions))
+    return IntentEvaluation(
+        intent_id=item.intent_id,
+        strength=item.strength,
+        kind=item.kind,
+        status="SATISFIED" if passed else "VIOLATED",
+        target=item.model_dump(mode="json", exclude_none=True),
+        measured={
+            "metrics": dict(plugin_res.metrics),
+            "collisions": collisions,
+            "unknowns": list(plugin_res.unknowns),
+            "assumptions": list(plugin_res.assumptions),
+        },
+        residual_mm=0.0 if passed else max(max_pen, max_clr_deficit),
+        violated_refs=violated_refs,
+        blocking_reasons=reasons,
+        evidence_level=plugin_res.evidence_level,
+    )
+
+
+def primitive_evaluation(intent, board, poses, courtyards, *, copper=None, routing=None, lengths=None, contract=None,
+                         placement=None):
     refs = _refs(board)
     try:
         if isinstance(intent, SpatialRelation):
@@ -745,6 +1266,12 @@ def primitive_evaluation(intent, board, poses, courtyards, *, copper=None, routi
             return _height_region(intent, board, poses, courtyards, refs)
         if isinstance(intent, SidePolicy):
             return _side_policy(intent, board, poses, courtyards, refs)
+        if isinstance(intent, ImpedanceTarget):
+            return _impedance_target(intent, board, contract, routing)
+        if isinstance(intent, TestAccess):
+            return _test_access(intent, board, poses, courtyards, refs, routing)
+        if isinstance(intent, Assembly3DCheck):
+            return _assembly_3d(intent, board, contract, placement, routing)
         return _result(intent, {}, {}, status="UNSUPPORTED", reasons=[f"unsupported_kind:{intent.kind}"])
     except KeyError as exc:
         return _result(intent, {}, {}, status="UNVERIFIED", reasons=[f"unknown_reference:{exc.args[0]}"])
@@ -830,7 +1357,7 @@ def evaluate_intents(board, contract, placement, poses, bodies, outline, report,
 
     for index, item in enumerate(contract.intents):
         result = primitive_evaluation(item, board, poses, bodies, copper=copper, routing=routing,
-                                      lengths=lengths, contract=contract)
+                                      lengths=lengths, contract=contract, placement=placement)
         if isinstance(item, SpatialRelation):
             names = item.subject_refs+item.object_refs
         elif isinstance(item, SymmetryArray):
@@ -858,6 +1385,10 @@ def evaluate_intents(board, contract, placement, poses, bodies, outline, report,
             names = [*item.heat_source_refs, *item.sensitive_refs]
         elif isinstance(item, SidePolicy):
             names = [*item.comp_refs, *item.require_same_side_with]
+        elif isinstance(item, TestAccess):
+            names = [item.debug_connector_ref] if item.debug_connector_ref else []
+        elif isinstance(item, Assembly3DCheck):
+            names = list(dict.fromkeys([*item.target_refs, *(m.comp_ref for m in item.component_models)]))
         else:
             names = result.violated_refs
         emit(result, names, evaluation_id(item, index))

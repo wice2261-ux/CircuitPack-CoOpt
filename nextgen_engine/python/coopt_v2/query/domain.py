@@ -15,9 +15,11 @@ from cpco.pack.clustering import is_ground_net, is_power_net
 
 from .._geometry import courtyard_world, pad_center_world
 from ..eval.copper import copper_primitives
+from ..eval._intent_eval import primitive_evaluation
 from ..eval.views import ElectricalConnectivityView, RoutedLengthView
 from ..planner.placement import pose_map
-from ..protocol import DiffPairV2Constraint, RoutingResultV2
+from ..plugins import default_registry, extract_confirmed_stackup
+from ..protocol import DiffPairV2Constraint, RoutingResultV2, TestAccess
 
 _CAP_RE = re.compile(r"^(?:C|CP)\d", re.IGNORECASE)
 _RF_TAG_RE = re.compile(r"(?:rf|ant|antenna|clk|clock|xtal|osc|ble|wifi|gps|lora|2\.4g|5g|50ohm)", re.IGNORECASE)
@@ -89,6 +91,19 @@ def _infer_ground_net(board, contract):
     return "GND"
 
 
+def _resolve_plugin(domain: str, plugin_name: str | None = None):
+    reg = default_registry()
+    if plugin_name:
+        plugin = reg.get(plugin_name)
+        if plugin is None:
+            raise ValueError(f"Unknown analysis plugin: {plugin_name}")
+        return plugin
+    plugins = reg.for_domain(domain)
+    if not plugins:
+        raise ValueError(f"No analysis plugin registered for domain: {domain}")
+    return plugins[0]
+
+
 class DomainAnalysisMixin:
     def analyze_domain(
         self,
@@ -100,6 +115,24 @@ class DomainAnalysisMixin:
         endpoints=None,
         rows=None,
         cols=None,
+        confirmed_stackup=None,
+        freq_ghz=None,
+        target_z0_ohm=None,
+        power_w_by_ref=None,
+        theta_ja_by_ref=None,
+        max_temp_c_by_ref=None,
+        sink_currents_a=None,
+        source_ref=None,
+        ambient_temp_c=None,
+        max_ir_drop_mv=None,
+        obstacles=None,
+        component_models=None,
+        board_thickness_mm=None,
+        min_clearance_mm=None,
+        probe_side=None,
+        min_probe_pitch_mm=None,
+        min_pad_diameter_mm=None,
+        plugin_name=None,
         cursor=None,
         limit=20,
     ):
@@ -108,15 +141,40 @@ class DomainAnalysisMixin:
         if mode == "loop":
             return self._domain_loop(comp_refs, nets, intent_id, endpoints, cursor, limit)
         if mode == "diff_pair":
-            return self._domain_diff_pair(nets, intent_id, cursor, limit)
+            return self._domain_diff_pair(nets, intent_id, confirmed_stackup, cursor, limit)
         if mode == "return_path":
             return self._domain_return_path(nets, intent_id, reference_net, cursor, limit)
         if mode == "thermal":
-            return self._domain_thermal(comp_refs, intent_id, cursor, limit)
+            return self._domain_thermal(
+                comp_refs, intent_id, power_w_by_ref, theta_ja_by_ref, max_temp_c_by_ref,
+                ambient_temp_c, board_thickness_mm, plugin_name, cursor, limit,
+            )
         if mode == "array":
             return self._domain_array(comp_refs, intent_id, rows, cols, cursor, limit)
         if mode == "rf":
-            return self._domain_rf(comp_refs, intent_id, cursor, limit)
+            return self._domain_rf(
+                comp_refs, nets, intent_id, freq_ghz, target_z0_ohm, confirmed_stackup,
+                plugin_name, cursor, limit,
+            )
+        if mode == "impedance":
+            return self._domain_impedance(
+                nets, confirmed_stackup, target_z0_ohm, plugin_name, cursor, limit,
+            )
+        if mode == "pdn":
+            return self._domain_pdn(
+                nets, source_ref, sink_currents_a, ambient_temp_c, max_ir_drop_mv,
+                confirmed_stackup, board_thickness_mm, plugin_name, cursor, limit,
+            )
+        if mode == "assembly_3d":
+            return self._domain_assembly_3d(
+                comp_refs, obstacles, component_models, board_thickness_mm,
+                min_clearance_mm, plugin_name, cursor, limit,
+            )
+        if mode == "dft":
+            return self._domain_dft(
+                nets, intent_id, probe_side, min_probe_pitch_mm, min_pad_diameter_mm,
+                cursor, limit,
+            )
         raise ValueError(f"Unsupported analyze_domain mode: {mode}")
 
     def _domain_decoupling(self, comp_refs, nets, intent_id, cursor, limit):
@@ -334,7 +392,7 @@ class DomainAnalysisMixin:
             unknowns=unknowns,
         )
 
-    def _domain_diff_pair(self, nets, intent_id, cursor, limit):
+    def _domain_diff_pair(self, nets, intent_id, confirmed_stackup, cursor, limit):
         session = self.session
         board = session.board.model_copy(deep=True)
         contract = session.contract.model_copy(deep=True)
@@ -400,6 +458,27 @@ class DomainAnalysisMixin:
                     "polarity_crossings": 0,
                     "flow_chain_pass": None,
                 })
+
+        eff_stackup = confirmed_stackup if confirmed_stackup is not None else contract.confirmed_stackup
+        confirmed, _ = extract_confirmed_stackup(board, eff_stackup)
+        if confirmed is not None and items:
+            imp_plugin = _resolve_plugin("impedance")
+            imp_res = imp_plugin.analyze(
+                board,
+                contract=contract,
+                placement=session.placement,
+                routing=routing,
+                confirmed_stackup=confirmed,
+                nets=nets,
+            )
+            imp_by_name = {
+                str(it.get("name") or it.get("diff_pair_name") or ""): it
+                for it in imp_res.items
+                if it.get("mode") == "differential"
+            }
+            for row in items:
+                if row["name"] in imp_by_name:
+                    row["impedance"] = imp_by_name[row["name"]]
 
         return self.page(
             items, cursor, limit, "diff_pairs",
@@ -493,7 +572,10 @@ class DomainAnalysisMixin:
             assumptions=["Reference plane coverage and split crossings are measured geometrically against copper_zone polygons."],
         )
 
-    def _domain_thermal(self, comp_refs, intent_id, cursor, limit):
+    def _domain_thermal(
+        self, comp_refs, intent_id, power_w_by_ref, theta_ja_by_ref, max_temp_c_by_ref,
+        ambient_temp_c, board_thickness_mm, plugin_name, cursor, limit,
+    ):
         session = self.session
         board = session.board.model_copy(deep=True)
         contract = session.contract.model_copy(deep=True)
@@ -501,7 +583,6 @@ class DomainAnalysisMixin:
         routing = _routing_for_session(session)
         _, by_ref = _comp_lookup(board.components)
         filter_ids, unknowns = _resolve_filter_comps(board.components, comp_refs)
-        unknowns.append("thermal_resistance_network_and_cfd_planned_p2")
 
         courtyards = {c.id: courtyard_world(c, poses[c.id]) for c in board.components}
         pours = [r for r in board.geometry_regions if r.kind == "copper_zone"]
@@ -553,6 +634,44 @@ class DomainAnalysisMixin:
                     "thermal_via_count": via_cnt,
                 })
 
+        if power_w_by_ref is not None or plugin_name is not None:
+            plugin = _resolve_plugin("thermal", plugin_name)
+            opts: dict[str, Any] = {
+                "power_w_by_ref": power_w_by_ref,
+                "theta_ja_by_ref": theta_ja_by_ref,
+                "max_temp_c_by_ref": max_temp_c_by_ref,
+            }
+            if ambient_temp_c is not None:
+                opts["ambient_temp_c"] = ambient_temp_c
+            if board_thickness_mm is not None:
+                opts["board_thickness_mm"] = board_thickness_mm
+            plugin_res = plugin.analyze(
+                board,
+                contract=contract,
+                placement=session.placement,
+                routing=routing,
+                **opts,
+            )
+            merged_unknowns = list(dict.fromkeys([*unknowns, *plugin_res.unknowns]))
+            return self.page(
+                items, cursor, limit, "thermal_relations",
+                data={
+                    "thermal_network": {
+                        "plugin_name": plugin_res.plugin_name,
+                        "passed": plugin_res.passed,
+                        "metrics": plugin_res.metrics,
+                        "nodes": plugin_res.items,
+                    },
+                },
+                evidence_level=plugin_res.evidence_level,
+                assumptions=[
+                    "Geometric courtyard separation, nearby copper pour area (2mm halo), and via count.",
+                    *plugin_res.assumptions,
+                ],
+                unknowns=merged_unknowns,
+            )
+
+        unknowns.append("missing_power_dissipation_for_thermal_network")
         return self.page(
             items, cursor, limit, "thermal_relations",
             evidence_level="HEURISTIC_ESTIMATE",
@@ -624,7 +743,10 @@ class DomainAnalysisMixin:
             unknowns=unknowns,
         )
 
-    def _domain_rf(self, comp_refs, intent_id, cursor, limit):
+    def _domain_rf(
+        self, comp_refs, nets, intent_id, freq_ghz, target_z0_ohm, confirmed_stackup,
+        plugin_name, cursor, limit,
+    ):
         session = self.session
         board = session.board.model_copy(deep=True)
         contract = session.contract.model_copy(deep=True)
@@ -632,7 +754,6 @@ class DomainAnalysisMixin:
         routing = _routing_for_session(session)
         _, by_ref = _comp_lookup(board.components)
         filter_ids, unknowns = _resolve_filter_comps(board.components, comp_refs)
-        unknowns.append("rf_em_field_and_controlled_impedance_simulation_planned_p2")
 
         courtyards = {c.id: courtyard_world(c, poses[c.id]) for c in board.components}
         keepouts = [r for r in board.geometry_regions if r.kind == "keepout"]
@@ -697,9 +818,221 @@ class DomainAnalysisMixin:
                     "matching_chain_l1_mm": chain_l1,
                 })
 
+        if freq_ghz is not None or plugin_name is not None:
+            plugin = _resolve_plugin("rf", plugin_name)
+            eff_stackup = confirmed_stackup if confirmed_stackup is not None else contract.confirmed_stackup
+            opts: dict[str, Any] = {
+                "freq_ghz": freq_ghz,
+                "confirmed_stackup": eff_stackup,
+                "nets": nets,
+                "comp_refs": comp_refs,
+            }
+            if target_z0_ohm is not None:
+                opts["target_z0_ohm"] = target_z0_ohm
+            plugin_res = plugin.analyze(
+                board,
+                contract=contract,
+                placement=session.placement,
+                routing=routing,
+                **opts,
+            )
+            merged_unknowns = list(dict.fromkeys([*unknowns, *plugin_res.unknowns]))
+            evidence = plugin_res.evidence_level if plugin_res.evidence_level != "UNVERIFIED" else "HEURISTIC_ESTIMATE"
+            return self.page(
+                items, cursor, limit, "rf_items",
+                data={
+                    "rf_physics": {
+                        "plugin_name": plugin_res.plugin_name,
+                        "passed": plugin_res.passed,
+                        "metrics": plugin_res.metrics,
+                        "lines": plugin_res.items,
+                    },
+                },
+                evidence_level=evidence,
+                assumptions=[
+                    "Geometric keepout clearance, copper pour proximity, shield fence via count, and L1 pad chain.",
+                    *plugin_res.assumptions,
+                ],
+                unknowns=merged_unknowns,
+            )
+
+        unknowns.append("missing_frequency_ghz_for_rf_physics")
         return self.page(
             items, cursor, limit, "rf_items",
             evidence_level="HEURISTIC_ESTIMATE",
             assumptions=["Geometric keepout clearance, copper pour proximity, shield fence via count, and L1 pad chain only."],
             unknowns=unknowns,
+        )
+
+    def _domain_impedance(self, nets, confirmed_stackup, target_z0_ohm, plugin_name, cursor, limit):
+        session = self.session
+        board = session.board.model_copy(deep=True)
+        contract = session.contract.model_copy(deep=True)
+        routing = _routing_for_session(session)
+        plugin = _resolve_plugin("impedance", plugin_name)
+        eff_stackup = confirmed_stackup if confirmed_stackup is not None else contract.confirmed_stackup
+        opts: dict[str, Any] = {
+            "confirmed_stackup": eff_stackup,
+            "nets": nets,
+        }
+        if target_z0_ohm is not None:
+            opts["default_target_z0_ohm"] = target_z0_ohm
+        res = plugin.analyze(
+            board,
+            contract=contract,
+            placement=session.placement,
+            routing=routing,
+            **opts,
+        )
+        return self.page(
+            res.items, cursor, limit, "items",
+            data={
+                "plugin_name": res.plugin_name,
+                "passed": res.passed,
+                "metrics": res.metrics,
+            },
+            evidence_level=res.evidence_level,
+            assumptions=res.assumptions,
+            unknowns=res.unknowns,
+        )
+
+    def _domain_pdn(
+        self, nets, source_ref, sink_currents_a, ambient_temp_c, max_ir_drop_mv,
+        confirmed_stackup, board_thickness_mm, plugin_name, cursor, limit,
+    ):
+        session = self.session
+        board = session.board.model_copy(deep=True)
+        contract = session.contract.model_copy(deep=True)
+        routing = _routing_for_session(session)
+        plugin = _resolve_plugin("pdn", plugin_name)
+        eff_stackup = confirmed_stackup if confirmed_stackup is not None else contract.confirmed_stackup
+        opts: dict[str, Any] = {
+            "nets": nets,
+            "source_ref": source_ref,
+            "sink_currents_a": sink_currents_a,
+            "confirmed_stackup": eff_stackup,
+        }
+        if nets and len(nets) == 1:
+            opts["net"] = nets[0]
+        if ambient_temp_c is not None:
+            opts["ambient_temp_c"] = ambient_temp_c
+        if max_ir_drop_mv is not None:
+            opts["max_ir_drop_mv"] = max_ir_drop_mv
+        if board_thickness_mm is not None:
+            opts["board_thickness_mm"] = board_thickness_mm
+        res = plugin.analyze(
+            board,
+            contract=contract,
+            placement=session.placement,
+            routing=routing,
+            **opts,
+        )
+        return self.page(
+            res.items, cursor, limit, "items",
+            data={
+                "plugin_name": res.plugin_name,
+                "passed": res.passed,
+                "metrics": res.metrics,
+            },
+            evidence_level=res.evidence_level,
+            assumptions=res.assumptions,
+            unknowns=res.unknowns,
+        )
+
+    def _domain_assembly_3d(
+        self, comp_refs, obstacles, component_models, board_thickness_mm,
+        min_clearance_mm, plugin_name, cursor, limit,
+    ):
+        session = self.session
+        board = session.board.model_copy(deep=True)
+        contract = session.contract.model_copy(deep=True)
+        routing = _routing_for_session(session)
+        plugin = _resolve_plugin("assembly_3d", plugin_name)
+
+        merged_obstacles = list(obstacles) if obstacles is not None else []
+        merged_models = list(component_models) if component_models is not None else []
+        eff_thickness = board_thickness_mm
+        eff_clearance = min_clearance_mm
+        if not merged_obstacles and not merged_models and contract.assembly_3d_checks:
+            for chk in contract.assembly_3d_checks:
+                merged_obstacles.extend(chk.obstacles)
+                merged_models.extend(chk.component_models)
+                if eff_thickness is None:
+                    eff_thickness = chk.board_thickness_mm
+                if eff_clearance is None:
+                    eff_clearance = chk.min_clearance_mm
+
+        opts: dict[str, Any] = {
+            "obstacles": merged_obstacles,
+            "component_models": merged_models,
+            "target_refs": comp_refs,
+        }
+        if eff_thickness is not None:
+            opts["board_thickness_mm"] = eff_thickness
+        if eff_clearance is not None:
+            opts["min_clearance_mm"] = eff_clearance
+
+        res = plugin.analyze(
+            board,
+            contract=contract,
+            placement=session.placement,
+            routing=routing,
+            **opts,
+        )
+        return self.page(
+            res.items, cursor, limit, "items",
+            data={
+                "plugin_name": res.plugin_name,
+                "passed": res.passed,
+                "metrics": res.metrics,
+            },
+            evidence_level=res.evidence_level,
+            assumptions=res.assumptions,
+            unknowns=res.unknowns,
+        )
+
+    def _domain_dft(
+        self, nets, intent_id, probe_side, min_probe_pitch_mm, min_pad_diameter_mm,
+        cursor, limit,
+    ):
+        session = self.session
+        board = session.board.model_copy(deep=True)
+        contract = session.contract.model_copy(deep=True)
+        poses = pose_map(board, session.placement)
+        routing = _routing_for_session(session)
+        courtyards = {c.id: courtyard_world(c, poses[c.id]) for c in board.components}
+
+        specs: list[TestAccess] = []
+        for ta in contract.test_accesses:
+            if intent_id is not None and ta.intent_id != intent_id:
+                continue
+            specs.append(ta)
+
+        if not specs and intent_id is None:
+            target_nets = list(nets) if nets else sorted({
+                n.name for n in board.nets if n.name
+            } | {
+                p.net for c in board.components for p in c.pads if p.net
+            })
+            if target_nets:
+                specs.append(TestAccess(
+                    intent_id="ad_hoc_dft",
+                    target_nets=target_nets,
+                    probe_side=probe_side or "BOTTOM",
+                    min_probe_pitch_mm=min_probe_pitch_mm if min_probe_pitch_mm is not None else 1.27,
+                    min_pad_diameter_mm=min_pad_diameter_mm if min_pad_diameter_mm is not None else 0.8,
+                ))
+
+        items: list[dict[str, Any]] = []
+        for spec in specs:
+            ev = primitive_evaluation(
+                spec, board, poses, courtyards,
+                routing=routing, contract=contract, placement=session.placement,
+            )
+            items.append(ev.model_dump(mode="json"))
+
+        return self.page(
+            items, cursor, limit, "items",
+            evidence_level="EXACT_GEOMETRY",
+            assumptions=["DFT probe access evaluates exposed pads/vias, probe pitch, and component courtyard shadowing."],
         )

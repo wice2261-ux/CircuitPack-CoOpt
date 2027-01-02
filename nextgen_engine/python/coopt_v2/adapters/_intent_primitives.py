@@ -9,11 +9,11 @@ from shapely.geometry import Polygon, box
 
 from ..eval.auditor import _outline
 from ..protocol import (
-    BoardIRv2, ComponentKeepoutV2, Contractv2, CopperPourIntent, CurrentLoop,
-    ElectricalPath, GroundDomain, HeightRegion, IntentPrimitive, IntentReceipt,
+    Assembly3DCheck, BoardIRv2, ComponentKeepoutV2, Contractv2, CopperPourIntent, CurrentLoop,
+    ElectricalPath, GroundDomain, HeightRegion, ImpedanceTarget, IntentPrimitive, IntentReceipt,
     LayerOperationPolicyV2, LoopEndpoint, NeckDownPolicyV2, NetClassV2, PowerBranch,
     RegionConstraint, ReturnReference, ShieldBoundary, SidePolicy, SpatialRelation,
-    SymmetryArray, ThermalRelation, ViaPattern, WidthProfileV2,
+    SymmetryArray, TestAccess, ThermalRelation, ViaPattern, WidthProfileV2,
 )
 from ..waivers import bottom_exemptions
 from ._intent_rules import check_routing
@@ -74,7 +74,16 @@ def _canonical(board, contract, primitive):
         p.sensitive_offsets_mm = {resolve(ref): offset for ref, offset in p.sensitive_offsets_mm.items()}
         if len(p.sensitive_offsets_mm) != len(primitive.sensitive_offsets_mm):
             raise ValueError("Duplicate references in sensitive_offsets_mm")
-        key = (p.pattern, sorted(p.members), p.axis)
+        p.member_weights = {resolve(ref): weight for ref, weight in p.member_weights.items()}
+        if len(p.member_weights) != len(primitive.member_weights):
+            raise ValueError("Duplicate references in member_weights")
+        p.group_assignments = {resolve(ref): grp for ref, grp in p.group_assignments.items()}
+        if len(p.group_assignments) != len(primitive.group_assignments):
+            raise ValueError("Duplicate references in group_assignments")
+        key = (
+            p.pattern, sorted(p.members), p.axis,
+            sorted(p.group_assignments.items()), sorted(p.member_weights.items()),
+        )
     elif isinstance(p, RegionConstraint):
         if p.owner_ref:
             p.owner_ref = resolve(p.owner_ref)
@@ -132,6 +141,25 @@ def _canonical(board, contract, primitive):
         p.allowed_layers = list(dict.fromkeys(p.allowed_layers))
         p.require_same_side_with = list(dict.fromkeys(map(resolve, p.require_same_side_with)))
         key = (p.kind, sorted(p.comp_refs), sorted(p.allowed_layers))
+    elif isinstance(p, ImpedanceTarget):
+        p.layer_ids = list(dict.fromkeys(p.layer_ids))
+        key = (p.kind, p.mode, p.net, p.diff_pair_name, p.positive_net, p.negative_net, sorted(p.layer_ids))
+    elif isinstance(p, TestAccess):
+        p.target_nets = list(dict.fromkeys(p.target_nets))
+        if p.debug_connector_ref:
+            p.debug_connector_ref = resolve(p.debug_connector_ref)
+        key = (p.kind, p.fixture_type, p.probe_side, sorted(p.target_nets), p.debug_connector_ref)
+    elif isinstance(p, Assembly3DCheck):
+        p.target_refs = list(dict.fromkeys(map(resolve, p.target_refs)))
+        p.except_refs = list(dict.fromkeys(map(resolve, p.except_refs)))
+        p.component_models = [
+            m.model_copy(update={"comp_ref": resolve(m.comp_ref)})
+            for m in p.component_models
+        ]
+        key = (
+            p.kind, sorted(p.target_refs), sorted(p.except_refs),
+            sorted(o.obstacle_id for o in p.obstacles),
+        )
     else:
         raise ValueError(f"Unsupported intent primitive kind: {getattr(p, 'kind', type(p).__name__)}")
     if not p.intent_id:
@@ -202,6 +230,19 @@ def _check_array(board, p):
         raise ValueError("Array members must be distinct components")
     if not p.sensitive_offsets_mm.keys() <= set(p.members):
         raise ValueError("sensitive_offsets_mm must reference array members")
+    if not p.member_weights.keys() <= set(p.members):
+        raise ValueError("member_weights must reference array members")
+    if not p.group_assignments.keys() <= set(p.members):
+        raise ValueError("group_assignments must reference array members")
+    is_hetero_centroid = p.pattern == "common_centroid" and bool(p.group_assignments)
+    if is_hetero_centroid:
+        for axis in ("x", "y"):
+            fixed = getattr(p, f"pitch_{axis}_mm")
+            low = getattr(p, f"min_pitch_{axis}_mm")
+            high = getattr(p, f"max_pitch_{axis}_mm")
+            if fixed and ((low and fixed < low) or (high and fixed > high)):
+                raise ValueError(f"pitch_{axis}_mm outside requested pitch bounds")
+        return
     p.cols = p.cols or ceil(len(p.members) / p.rows)
     if p.rows * p.cols < len(p.members):
         raise ValueError("Insufficient rows * cols for array members")
@@ -453,6 +494,38 @@ def compile_primitive(board: BoardIRv2, contract: Contractv2, primitive: IntentP
         _check_side_policy(board, contract, p, refs_map)
         refs = list(dict.fromkeys([*p.comp_refs, *p.require_same_side_with]))
         consumers = ["cpsat_placer", "independent_auditor"]
+    elif isinstance(p, ImpedanceTarget):
+        if p.mode == "single_ended":
+            _check_nets(board, [p.net], "net")
+        else:
+            pair_nets = []
+            if p.positive_net and p.negative_net:
+                pair_nets = [p.positive_net, p.negative_net]
+                _check_nets(board, pair_nets, "diff_pair nets")
+            if p.diff_pair_name:
+                known_pairs = {dp.name for dp in contract.diff_pairs} | {dp.name for dp in board.diff_pairs}
+                if p.diff_pair_name not in known_pairs and not pair_nets:
+                    raise ValueError(f"Unknown diff_pair_name: {p.diff_pair_name!r}")
+        if p.layer_ids:
+            _check_layers(board, p.layer_ids, allow_all=False)
+        from ..plugins.impedance import extract_confirmed_stackup
+
+        stackup, _ = extract_confirmed_stackup(board, contract.confirmed_stackup)
+        if stackup is None:
+            warnings.append("requires_confirmed_stackup_for_physics_audit")
+            assumptions.append("requires_confirmed_stackup_for_physics_audit")
+        refs = []
+        consumers = ["physics_plugins", "independent_auditor"]
+    elif isinstance(p, TestAccess):
+        if p.target_nets:
+            _check_nets(board, p.target_nets, "target_nets")
+        refs = [p.debug_connector_ref] if p.debug_connector_ref else []
+        consumers = ["independent_auditor"]
+    elif isinstance(p, Assembly3DCheck):
+        refs = list(dict.fromkeys([
+            *p.target_refs, *p.except_refs, *(m.comp_ref for m in p.component_models),
+        ]))
+        consumers = ["physics_plugins", "independent_auditor"]
     else:
         raise ValueError(f"Unsupported intent primitive kind: {getattr(p, 'kind', type(p).__name__)}")
 

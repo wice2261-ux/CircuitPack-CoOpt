@@ -9,12 +9,15 @@ from .board import (
     BBox2D, BoardIRv2, ComponentV2, DiffPairV2, GeometryRegion, NetV2, PadV2,
     Point2D, TrackV2, ViaV2,
 )
+from .physics import (
+    Box3D, Component3DModel, ConfirmedLayerDielectric, ConfirmedStackupSpec, EnclosureObstacle3D,
+)
 from .intents import (
-    CopperPourIntent, CurrentLoop, ElectricalPath, GroundDomain, HeightRegion,
-    IntentCompileStatus, IntentEvaluation, IntentEvalStatus, IntentMeta, IntentPatch, IntentPrimitive,
-    IntentReceipt, IntentStrength, LengthBudgetSpec, LoopEndpoint, PatchOperation, PowerBranch,
-    RegionConstraint, ReturnReference, ShieldBoundary, SidePolicy, SpatialRelation, SymmetryArray,
-    ThermalRelation, ViaPattern,
+    Assembly3DCheck, CopperPourIntent, CurrentLoop, ElectricalPath, GroundDomain, HeightRegion,
+    ImpedanceTarget, IntentCompileStatus, IntentEvaluation, IntentEvalStatus, IntentMeta, IntentPatch,
+    IntentPrimitive, IntentReceipt, IntentStrength, LengthBudgetSpec, LoopEndpoint, PatchOperation,
+    PowerBranch, RegionConstraint, ReturnReference, ShieldBoundary, SidePolicy, SpatialRelation,
+    SymmetryArray, TestAccess, ThermalRelation, ViaPattern,
 )
 from .constraints import (
     ContractV21,
@@ -42,6 +45,8 @@ __all__ = [
     "CopperPourIntent", "CurrentLoop", "ElectricalPath", "GroundDomain", "HeightRegion",
     "LoopEndpoint", "PowerBranch", "ReturnReference", "ShieldBoundary", "SidePolicy",
     "ThermalRelation", "ViaPattern",
+    "Assembly3DCheck", "ImpedanceTarget", "TestAccess",
+    "Box3D", "Component3DModel", "ConfirmedLayerDielectric", "ConfirmedStackupSpec", "EnclosureObstacle3D",
     "ContactEvidence", "DefectDiff", "DefectKey", "LengthMetricKind", "SolveStatus",
     "RuleValue", "NativeRuleInventory", "LayerPhysEntryV2", "LayerSpecV2", "LayerOperationPolicyV2",
     "SourceSnapshotV2", "ManufacturingProfileV2", "RunPolicyV2", "ResolvedRuleSet", "resolve_effective_rules",

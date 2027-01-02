@@ -41,11 +41,13 @@ def _source_digest(path, contract_path):
 class EngineeringSession:
     revision = 1
     _source = None
+    component_kb = None
 
     @classmethod
     def from_path(cls, project_or_pcb_path, *, contract_path=None, contract=None, contract_overlay=False,
                   placement=None, routing=None, audit=None, native_drc_summary=None,
-                  validation_summary=None, baseline_audit=None, run_validate=False, run_native_drc=False):
+                  validation_summary=None, baseline_audit=None, run_validate=False, run_native_drc=False,
+                  component_kb=None):
         if contract_path is not None and contract is not None:
             raise ValueError("Specify only one of contract or contract_path")
         path = Path(project_or_pcb_path).resolve()
@@ -67,7 +69,8 @@ class EngineeringSession:
             contract = current or legacy
         session = cls.from_board(board, contract, placement=placement, routing=routing, audit=audit,
                                  native_drc_summary=native_drc_summary, validation_summary=validation_summary,
-                                 baseline_audit=baseline_audit, run_validate=run_validate, run_native_drc=run_native_drc)
+                                 baseline_audit=baseline_audit, run_validate=run_validate, run_native_drc=run_native_drc,
+                                 component_kb=component_kb)
         if source != _source_digest(path, contract_path):
             raise ValueError("Project changed while reading snapshot")
         session._source = path, options
@@ -78,7 +81,7 @@ class EngineeringSession:
     @classmethod
     def from_board(cls, board, contract=None, *, placement=None, routing=None, audit=None,
                    native_drc_summary=None, validation_summary=None, baseline_audit=None,
-                   run_validate=False, run_native_drc=False):
+                   run_validate=False, run_native_drc=False, component_kb=None):
         session = cls()
         session.board = board.model_copy(deep=True)
         session.contract, session.warnings = resolve_contract_v2(session.board, contract)
@@ -94,6 +97,7 @@ class EngineeringSession:
         session.baseline_audit = deepcopy(baseline_audit)
         session.run_validate = run_validate
         session.run_native_drc = run_native_drc
+        session.component_kb = component_kb
         return session
 
     def reload_if_changed(self) -> bool:
@@ -103,7 +107,8 @@ class EngineeringSession:
         if _source_digest(path, options["contract_path"]) == self.source_digest:
             return False
         fresh = self.from_path(path, **options, baseline_audit=self.baseline_audit,
-                               run_validate=self.run_validate, run_native_drc=self.run_native_drc)
+                               run_validate=self.run_validate, run_native_drc=self.run_native_drc,
+                               component_kb=self.component_kb)
         fresh.revision = self.revision + 1
         self.__dict__.update(vars(fresh))
         return True
@@ -115,7 +120,8 @@ class EngineeringSession:
         return self.audit
 
     def with_snapshot(self, *, contract=None, placement=None, routing=None, audit=None, native_drc_summary=None,
-                      validation_summary=None, baseline_audit=None, run_validate=None, run_native_drc=None):
+                      validation_summary=None, baseline_audit=None, run_validate=None, run_native_drc=None,
+                      component_kb=None):
         # Do not authorize a changed design using evidence from a previous snapshot.
         changed = any(value is not None for value in (contract, placement, routing, audit))
 
@@ -132,6 +138,7 @@ class EngineeringSession:
             baseline_audit=self.baseline_audit if baseline_audit is None else baseline_audit,
             run_validate=self.run_validate if run_validate is None else run_validate,
             run_native_drc=self.run_native_drc if run_native_drc is None else run_native_drc,
+            component_kb=self.component_kb if component_kb is None else component_kb,
         )
         child.revision = self.revision + 1
         child.source_digest = self.source_digest
