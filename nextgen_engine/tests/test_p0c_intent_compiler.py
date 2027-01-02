@@ -106,8 +106,8 @@ def test_stale_precondition_is_atomic(board, guard):
 
 def test_future_kinds_are_reported(board):
     result = compile_intent_patch(board, Contractv2(), {
-        "thermal_relations": [{"intent_id": "heat"}],
-        "intents": [dict(kind="current_loop", intent_id="loop"), NEAR],
+        "eco_request": [{"intent_id": "eco"}],
+        "intents": [dict(kind="impedance_target", intent_id="imp"), NEAR],
     }, allow_unsupported_passthrough=True)
     assert sorted(r.status for r in result.receipts) == ["COMPILED", "UNSUPPORTED", "UNSUPPORTED"]
     assert len(result.contract.intents) == 1
@@ -152,8 +152,10 @@ def test_diff_pairs_and_independent_zone_dimensions(board):
     stages = [dict(comp_id=f"id-{ref}", designator=ref) for ref in PAIR["flow_chain"]]
     hint = dict(hint_id="place", targets=["U1"], preferred_zone="NORTH", zone_bbox=BOX, rationale="cooling")
     result = compile_ok(board, diff_pairs=[dict(PAIR, stages=stages, max_skew_mm=.3)], zone_hints=[hint])
-    receipt, = [r for r in result.receipts if r.status == "PARTIALLY_COMPILED"]
-    assert "diff_pair_skew_independent_audit_planned_p1" in receipt.assumptions
+    receipt, = [r for r in result.receipts if r.kind == "diff_pairs"]
+    assert receipt.status == "COMPILED"
+    assert "independent_auditor" in receipt.consumers
+    assert "diff_pair_skew_independent_audit_planned_p1" not in receipt.assumptions
     pair, = result.resolved_v2.diff_pairs
     assert (pair.width_mm, pair.gap_mm, pair.max_skew_mm, pair.max_vias) == (.25, .2, .3, 1)
     assert [s.comp_id for s in pair.stages] == ["id-U1", "id-U2"]

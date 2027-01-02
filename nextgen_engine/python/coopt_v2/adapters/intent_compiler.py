@@ -29,8 +29,13 @@ class IntentCompileResult(ProtocolModel):
     errors: list[str] = Field(default_factory=list)
 
 
-_FUTURE = {"current_loops", "electrical_paths", "power_branches", "return_references",
-           "thermal_relations", "height_regions", "eco_request", "impedance_targets"}
+_FUTURE = {"eco_request", "impedance_targets"}
+_SUPPORTED_INTENT_KINDS = (
+    "spatial_relation", "symmetry_array", "region_constraint",
+    "current_loop", "electrical_path", "power_branch", "return_reference",
+    "copper_pour_intent", "via_pattern", "shield_boundary", "ground_domain",
+    "thermal_relation", "height_region", "side_policy",
+)
 _PRIMITIVE = TypeAdapter(IntentPrimitive)
 _SINGLE = {"manufacturing": ManufacturingProfileV2, "named_fab_preset": ManufacturingProfileV2,
            "layer_policy": LayerPolicyV2, "run_policy": RunPolicyV2}
@@ -64,7 +69,7 @@ def _draft(raw, result):
         items = []
         for i, value in enumerate(raw["intents"]):
             kind = value.get("kind") if isinstance(value, dict) else None
-            if isinstance(kind, str) and kind not in ("spatial_relation", "symmetry_array", "region_constraint"):
+            if isinstance(kind, str) and kind not in _SUPPORTED_INTENT_KINDS:
                 unsupported(kind, value, i)
             else:
                 items.append(value)
@@ -205,9 +210,6 @@ class _Compiler:
                 if nets[0] == nets[1]:
                     raise ValueError("Differential nets must be distinct")
                 receipt.resolved_refs = [self.ref(ref) for ref in item.flow_chain]
-                if supplied.get("max_skew_mm") is not None:
-                    receipt.status = "PARTIALLY_COMPILED"
-                    receipt.assumptions.append("diff_pair_skew_independent_audit_planned_p1")
                 resolve_contract_v2(self.board, Contractv2(diff_pairs=[item]))
             elif section == "net_classes":
                 nets = item.nets
@@ -247,6 +249,9 @@ class _Compiler:
             check_edit(old, None, receipt)
             items.remove(old)
             self.contract.component_keepouts = [k for k in self.contract.component_keepouts if k.intent_id != uid]
+            self.contract.net_classes = [nc for nc in self.contract.net_classes if nc.intent_id != uid]
+            prov = f"intent:{uid}"
+            self.contract.layer_policies = [lp for lp in self.contract.layer_policies if lp.provenance != prov]
             self.contract.intent_meta.pop(uid, None)
             return receipt
         merged = (old.model_dump() if old and op == "update" else {}) | data
@@ -255,8 +260,12 @@ class _Compiler:
         p = _PRIMITIVE.validate_python(merged | {"intent_id": uid})
         receipt.kind, receipt.strength = p.kind, p.strength
         # Lower into a private list so authority is checked against canonical operands.
-        trial = self.contract.model_copy(update={"intents": items.copy(),
-                                                 "component_keepouts": self.contract.component_keepouts.copy()})
+        trial = self.contract.model_copy(update={
+            "intents": items.copy(),
+            "component_keepouts": self.contract.component_keepouts.copy(),
+            "net_classes": self.contract.net_classes.copy(),
+            "layer_policies": self.contract.layer_policies.copy(),
+        })
         compiled = compile_primitive(self.board, trial, p)
         check_edit(old, next(v for v in trial.intents if v.intent_id == uid), compiled)
         self.contract = trial

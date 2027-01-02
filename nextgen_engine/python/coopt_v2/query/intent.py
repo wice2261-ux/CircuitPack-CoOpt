@@ -12,11 +12,23 @@ from ..protocol import IntentPatch, SpatialLockV2
 from ..protocol.rules import resolve_effective_rules
 from ..waivers import waiver_allowed
 
-_PRIMITIVES = {"spatial_relations": "spatial_relation", "symmetry_arrays": "symmetry_array",
-               "region_constraints": "region_constraint"}
+_PRIMITIVES = {
+    "spatial_relations": "spatial_relation",
+    "symmetry_arrays": "symmetry_array",
+    "region_constraints": "region_constraint",
+    "current_loops": "current_loop",
+    "electrical_paths": "electrical_path",
+    "power_branches": "power_branch",
+    "return_references": "return_reference",
+    "copper_pour_intents": "copper_pour_intent",
+    "via_patterns": "via_pattern",
+    "shield_boundaries": "shield_boundary",
+    "ground_domains": "ground_domain",
+    "thermal_relations": "thermal_relation",
+    "height_regions": "height_region",
+    "side_policies": "side_policy",
+}
 _FUTURE = {
-    **dict.fromkeys(("current_loops", "electrical_paths", "power_branches", "return_references",
-                     "thermal_relations", "height_regions", "eco_request"), "P1"),
     "impedance_targets": "P2",
 }
 _LISTS = {"anchor_hints", "component_keepouts", "spatial_locks", "module_groups", "net_classes",

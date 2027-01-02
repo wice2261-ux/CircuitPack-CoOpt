@@ -79,6 +79,7 @@ class CoOptReport(BaseModel):
     release_blocking_reasons: list[str] = []
     candidate_pcb_path: str | None = None
     native_drc_summary: dict[str, Any] | None = None
+    eco_report: dict[str, Any] | None = None
 
 
 def evaluate_release_gate(audit, val_summary, native_drc_summary, *,
@@ -832,6 +833,244 @@ def _run_coopt_v2_pipeline(
     )
     if output_dir is not None:
         history = output_dir / "coopt_history.json"
+        report.history_json_path = str(history)
+        if emit_report_html:
+            html = output_dir / "report.html"
+            report.report_html_path = str(html)
+            render_coopt_report_html(build_coopt_report_payload(board_v1, contract_v1, report), output_path=html)
+        history.write_text(report.model_dump_json(indent=2), encoding="utf-8")
+    return report
+
+
+def run_eco_project(
+    project_path: str | Path,
+    eco_patch_path: str | Path,
+    *,
+    contract_path: str | Path | None = None,
+    contract_overlay: bool = False,
+    routing_engine_spec: str = "builtin",
+    out_dir: str | Path | None = None,
+    write_back: bool = False,
+    allow_partial_writeback: bool = False,
+    emit_report_html: bool = True,
+    run_validate: bool = False,
+    run_native_drc: bool = False,
+    time_budget_s: float | None = None,
+    config: CoOptConfig | None = None,
+) -> CoOptReport:
+    """Execute a controlled local ECO against a project snapshot with release-gate safety."""
+    from cpco.engines.coopt_v2_bridge import (
+        build_v1_feedback,
+        contract_v2_to_v1,
+        plan_v2_to_v1,
+        routing_v2_to_v1,
+    )
+    from coopt_v2.adapters import load_board_v2, writeback_v2
+    from coopt_v2.eval import audit_board_v2
+    from coopt_v2.orchestrator.coopt_v2 import complete as is_complete
+    from coopt_v2.orchestrator.eco import run_controlled_eco
+    from coopt_v2.protocol import EcoRequest, PlacementPlanV2, RoutingOutputV2, RoutingResultV2
+    from coopt_v2.query.session import EngineeringSession
+    from coopt_v2.router import resolve_routing_engine
+
+    started = perf_counter()
+    if time_budget_s is not None and (not isfinite(time_budget_s) or time_budget_s <= 0):
+        raise ValueError("time budget must be finite and positive")
+    config = config or CoOptConfig()
+    if allow_partial_writeback:
+        config = config.model_copy(update={"allow_partial_writeback": True})
+
+    project = Path(project_path)
+    files = resolve_project_files(project)
+    pcb = files["pcb_path"]
+    board_v1 = load_board(project)
+    session = EngineeringSession.from_path(
+        project,
+        contract_path=contract_path,
+        contract_overlay=contract_overlay,
+    )
+    source_v2 = session.board
+    base_contract_v2 = session.contract
+    contract_v1 = contract_v2_to_v1(base_contract_v2).model_copy(update={"preserve_schematic_pins": True})
+
+    raw_eco = json.loads(Path(eco_patch_path).read_text(encoding="utf-8-sig"))
+    eco_request = EcoRequest.model_validate(raw_eco)
+    if time_budget_s is not None:
+        eco_request = EcoRequest.model_validate(eco_request.model_dump() | {"time_budget_s": time_budget_s})
+
+    router_spec = (
+        "rust" if routing_engine_spec == "rust"
+        else "reference" if routing_engine_spec == "reference"
+        else "auto"
+    )
+    routing_engine = resolve_routing_engine(router_spec)
+    router_name = routing_engine.describe().engine_name
+    placer_name = "cpsat_placer_v2"
+
+    base_plan_v2 = PlacementPlanV2.from_board(source_v2)
+    base_routing_v2 = RoutingResultV2.from_board(source_v2)
+    base_audit = audit_board_v2(source_v2, base_plan_v2, base_routing_v2, base_contract_v2, baseline_board=source_v2)
+
+    eco_result = run_controlled_eco(
+        source_v2,
+        base_contract_v2,
+        eco_request,
+        baseline_placement=base_plan_v2,
+        baseline_routing=base_routing_v2,
+        router=routing_engine,
+        require_base_digest=True,
+    )
+
+    def _snapshot(idx: int, plan_v2, rt_v2, aud_v2, elapsed_ms: float) -> IterationSnapshot:
+        pl_v1 = plan_v2_to_v1(plan_v2, engine_name=placer_name, iteration=idx)
+        rt_v1 = routing_v2_to_v1(rt_v2, engine_name=router_name)
+        fb_v1 = build_v1_feedback(
+            board_v1, pl_v1, contract_v1, aud_v2, RoutingOutputV2(result=rt_v2), iteration=idx,
+        )
+        mt = evaluate_iteration(
+            board_v1, pl_v1, RoutingOutput(result=rt_v1, feedback=fb_v1), contract_v1,
+            elapsed_ms=elapsed_ms, audit=aud_v2,
+        )
+        return IterationSnapshot(iteration=idx, placement=pl_v1, routing=rt_v1, feedback=fb_v1, metrics=mt)
+
+    base_snap = _snapshot(0, base_plan_v2, base_routing_v2, base_audit, 0.0)
+    snapshots = [base_snap]
+    output_dir = Path(out_dir) if out_dir is not None else None
+    if output_dir is not None:
+        output_dir.mkdir(parents=True, exist_ok=True)
+
+    eco_dump = eco_result.report.model_dump(mode="json")
+    if not eco_result.report.accepted:
+        report = CoOptReport(
+            project_name=board_v1.project_name,
+            project_path=board_v1.project_path,
+            placement_engine=placer_name,
+            routing_engine=router_name,
+            best_iteration=0,
+            converged=False,
+            total_elapsed_ms=(perf_counter() - started) * 1000.0,
+            baseline_metrics=base_snap.metrics,
+            best_metrics=base_snap.metrics,
+            iterations=snapshots,
+            writeback_pcb_path=None,
+            candidate_pcb_path=None,
+            engine_backend="coopt_v2",
+            tier0_violations=base_audit.lexicographic_key()[0],
+            pin_net_invariant=base_audit.pin_net_invariant,
+            connected_endpoints=base_audit.connected_endpoints,
+            total_endpoints=base_audit.total_endpoints,
+            endpoint_connectivity_ratio=base_audit.endpoint_connectivity_ratio,
+            intent_receipts=eco_dump["intent_receipts"],
+            intent_evaluations=eco_dump["intent_evaluations"],
+            release_tier="preview",
+            release_eligible=False,
+            release_status="ECO_ROLLED_BACK",
+            release_blocking_reasons=list(eco_result.report.rejection_reasons),
+            eco_report=eco_dump,
+        )
+        if output_dir is not None:
+            history = output_dir / "eco_history.json"
+            report.history_json_path = str(history)
+            history.write_text(report.model_dump_json(indent=2), encoding="utf-8")
+        return report
+
+    def _published_routes(result):
+        reserved = {item.id for item in (*source_v2.tracks, *source_v2.vias, *result.tracks, *result.vias)}
+
+        def published(item, kind):
+            if item.ownership != "router_generated" or item.locked or item.mutation_policy == "preserve":
+                return item
+            name = f"cpco_{kind}_{item.id}"
+            while name in reserved:
+                name += "_"
+            reserved.add(name)
+            return item.model_copy(update={"id": name})
+
+        return result.model_copy(update={
+            "tracks": [published(t, "t") for t in result.tracks],
+            "vias": [published(v, "v") for v in result.vias],
+        })
+
+    final_audit = eco_result.audit
+    materialized_routing = _published_routes(eco_result.routing)
+    val_summary: dict[str, Any] | None = None
+    native_summary: dict[str, Any] | None = None
+    written_path: str | None = None
+    candidate_path: str | None = None
+
+    if write_back or output_dir is not None:
+        dest = pcb if write_back else output_dir / f"{pcb.stem}_coopt.epcb2"
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        cand = dest.with_suffix(".candidate.epcb2")
+        writeback_v2(
+            pcb,
+            eco_result.placement,
+            materialized_routing,
+            cand,
+            replace_unlocked=True,
+            clear_unlocked_fills=False,
+            enable_teardrops=config.enable_teardrops,
+            contract=eco_result.contract,
+            enable_stitch_vias=config.enable_stitch_vias,
+            enable_crystal_guard=config.enable_crystal_guard,
+        )
+        reloaded = load_board_v2(cand)
+        materialized_routing = RoutingResultV2.from_board(reloaded)
+        final_audit = audit_board_v2(
+            reloaded, contract=eco_result.contract, baseline_board=source_v2, pour_realization_mode="disabled",
+        )
+        if run_validate:
+            val_summary = LcedaCli().validate_file(cand, lenient=True)["summary"]
+        if run_native_drc:
+            native_summary = _check_written_pcb(project, cand)
+        gate = evaluate_release_gate(
+            final_audit, val_summary, native_summary,
+            run_validate=run_validate, run_native_drc=run_native_drc,
+        )
+        written_path, candidate_path = _publish_candidate(cand, pcb, output_dir, write_back, gate, config)
+    else:
+        gate = evaluate_release_gate(
+            final_audit, val_summary, native_summary,
+            run_validate=run_validate, run_native_drc=run_native_drc,
+        )
+
+    after_snap = _snapshot(1, eco_result.placement, materialized_routing, final_audit, eco_result.report.elapsed_ms)
+    snapshots.append(after_snap)
+    report = CoOptReport(
+        project_name=board_v1.project_name,
+        project_path=board_v1.project_path,
+        placement_engine=placer_name,
+        routing_engine=router_name,
+        best_iteration=1,
+        converged=bool(
+            is_complete(final_audit)
+            and not (val_summary or {}).get("error")
+            and not (native_summary or {}).get("error_count")
+        ),
+        total_elapsed_ms=(perf_counter() - started) * 1000.0,
+        baseline_metrics=base_snap.metrics,
+        best_metrics=after_snap.metrics,
+        iterations=snapshots,
+        writeback_pcb_path=written_path,
+        candidate_pcb_path=candidate_path,
+        validation_summary=val_summary,
+        native_drc_summary=native_summary,
+        engine_backend="coopt_v2",
+        tier0_violations=final_audit.lexicographic_key()[0],
+        pin_net_invariant=final_audit.pin_net_invariant,
+        connected_endpoints=final_audit.connected_endpoints,
+        total_endpoints=final_audit.total_endpoints,
+        endpoint_connectivity_ratio=final_audit.endpoint_connectivity_ratio,
+        intent_receipts=eco_dump["intent_receipts"],
+        intent_evaluations=[e.model_dump(mode="json") for e in final_audit.intent_evaluations],
+        release_tier=gate["release_tier"],
+        release_eligible=gate["release_eligible"],
+        release_status=gate["release_status"],
+        release_blocking_reasons=gate["blocking_reasons"],
+        eco_report=eco_dump,
+    )
+    if output_dir is not None:
+        history = output_dir / "eco_history.json"
         report.history_json_path = str(history)
         if emit_report_html:
             html = output_dir / "report.html"

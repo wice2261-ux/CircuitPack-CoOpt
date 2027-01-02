@@ -9,7 +9,7 @@ import sys
 
 import pytest
 
-from coopt_v2.query import EngineeringSession, P0C_TOOL_NAMES, QueryResult, mcp_tool_schemas
+from coopt_v2.query import EngineeringSession, P0C_TOOL_NAMES, P1_TOOL_NAMES, QueryResult, mcp_tool_schemas
 from cpco import __version__, cli
 from cpco.mcp_server import MCPServer
 
@@ -43,7 +43,7 @@ def test_mcp_subprocess(boardc_eprj3):
         {"jsonrpc": "2.0", "method": "notifications/initialized"},
         _rpc(2, "ping"), _rpc(3, "tools/list"),
         *[_rpc(i, "tools/call", name=name, arguments=args) for i, (name, args) in enumerate(calls.items(), 4)],
-        _rpc(12, "unknown"), _rpc(13, "tools/call", name="plan_eco"),
+        _rpc(12, "unknown"), _rpc(13, "tools/call", name="unknown_p2_tool"),
         _rpc(14, "tools/call", name="inspect_board", arguments={"project_path": "ignored"}),
     ]
     stream = "\n{bad json\n" + "".join(json.dumps(req) + "\n" for req in requests)
@@ -63,9 +63,10 @@ def test_mcp_subprocess(boardc_eprj3):
     assert responses[2]["result"] == {}
     tools = responses[3]["result"]["tools"]
     assert tools == mcp_tool_schemas()
-    assert tuple(t["name"] for t in tools) == P0C_TOOL_NAMES == tuple(calls)
+    assert tuple(t["name"] for t in tools) == P1_TOOL_NAMES
+    assert tuple(calls) == P0C_TOOL_NAMES
     assert "evaluate_placement" in calls
-    assert not {"analyze_domain", "plan_eco"}.intersection(calls)
+    assert {"analyze_domain", "plan_eco"}.issubset(P1_TOOL_NAMES)
     for reply in responses[4:12]:
         result = reply["result"]
         assert not result["isError"]
@@ -204,7 +205,7 @@ def test_cloud_compile_with_tools():
 
     def respond(request):
         assert request["tool_choice"] == "auto"
-        assert [t["function"]["name"] for t in request["tools"]] == list(P0C_TOOL_NAMES)
+        assert [t["function"]["name"] for t in request["tools"]] == list(P1_TOOL_NAMES)
         last = request["messages"][-1]
         if last["role"] == "user":
             message = _assistant_call("query_components", '{"refs":["U2"]}')

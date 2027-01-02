@@ -9,9 +9,37 @@ from shapely.geometry import Polygon, box
 
 from ..eval.auditor import _outline
 from ..protocol import (
-    BoardIRv2, ComponentKeepoutV2, Contractv2, IntentPrimitive, IntentReceipt,
-    RegionConstraint, SpatialRelation, SymmetryArray,
+    BoardIRv2, ComponentKeepoutV2, Contractv2, CopperPourIntent, CurrentLoop,
+    ElectricalPath, GroundDomain, HeightRegion, IntentPrimitive, IntentReceipt,
+    LayerOperationPolicyV2, LoopEndpoint, NeckDownPolicyV2, NetClassV2, PowerBranch,
+    RegionConstraint, ReturnReference, ShieldBoundary, SidePolicy, SpatialRelation,
+    SymmetryArray, ThermalRelation, ViaPattern, WidthProfileV2,
 )
+from ..waivers import bottom_exemptions
+from ._intent_rules import check_routing
+
+_SIDE_POLICY_CAP = 15
+
+
+def _board_nets(board: BoardIRv2) -> set[str]:
+    return ({n.name for n in board.nets} | {p.net for c in board.components for p in c.pads}) - {""}
+
+
+def _is_tht_component(comp) -> bool:
+    return any(p.is_through_hole or p.hole_mm > 0 or p.layer_id == 11 for p in comp.pads)
+
+
+def _is_fixed_component(comp, contract, refs) -> bool:
+    if comp.locked:
+        return True
+    cid = comp.id
+    for lock in contract.spatial_locks:
+        if lock.lock_type == "fixed" and refs.get(lock.comp_ref, lock.comp_ref) in (cid, refs.get(cid)):
+            return True
+    for pol in contract.mobility_policies:
+        if pol.mode == "fixed" and refs.get(pol.comp_ref, pol.comp_ref) in (cid, refs.get(cid)):
+            return True
+    return False
 
 
 def canonical_refs(board: BoardIRv2) -> dict[str, str]:
@@ -47,13 +75,65 @@ def _canonical(board, contract, primitive):
         if len(p.sensitive_offsets_mm) != len(primitive.sensitive_offsets_mm):
             raise ValueError("Duplicate references in sensitive_offsets_mm")
         key = (p.pattern, sorted(p.members), p.axis)
-    else:
+    elif isinstance(p, RegionConstraint):
         if p.owner_ref:
             p.owner_ref = resolve(p.owner_ref)
         p.target_refs = list(dict.fromkeys(map(resolve, p.target_refs)))
         p.except_refs = list(dict.fromkeys(map(resolve, p.except_refs)))
         key = (p.mode, p.scope, p.owner_ref, sorted(p.target_refs), sorted(p.layer_ids),
                sorted(p.prohibit_types), p.bbox.bounds if p.bbox else None, p.polygon_mm)
+    elif isinstance(p, CurrentLoop):
+        p.endpoints = [
+            LoopEndpoint(comp_ref=resolve(ep.comp_ref), pin=ep.pin, net=ep.net)
+            for ep in p.endpoints
+        ]
+        key = (p.kind, [(e.comp_ref, e.pin, e.net) for e in p.endpoints])
+    elif isinstance(p, ElectricalPath):
+        p.stages = [resolve(ref) for ref in p.stages]
+        p.nets = list(dict.fromkeys(p.nets))
+        key = (p.kind, p.stages, p.axis, sorted(p.nets))
+    elif isinstance(p, PowerBranch):
+        p.source_ref = resolve(p.source_ref)
+        p.sink_refs = list(dict.fromkeys(map(resolve, p.sink_refs)))
+        key = (p.kind, p.source_ref, sorted(p.sink_refs), p.net)
+    elif isinstance(p, ReturnReference):
+        p.signal_nets = list(dict.fromkeys(p.signal_nets))
+        p.reference_layer_ids = list(dict.fromkeys(p.reference_layer_ids))
+        key = (p.kind, sorted(p.signal_nets), p.reference_net, sorted(p.reference_layer_ids))
+    elif isinstance(p, CopperPourIntent):
+        p.layer_ids = list(dict.fromkeys(p.layer_ids))
+        key = (p.kind, p.net, sorted(p.layer_ids), p.purpose, p.bbox.bounds if p.bbox else None, p.polygon_mm)
+    elif isinstance(p, ViaPattern):
+        p.target_refs = list(dict.fromkeys(map(resolve, p.target_refs)))
+        p.layer_ids = list(dict.fromkeys(p.layer_ids))
+        key = (p.kind, p.pattern, p.net, sorted(p.target_refs), p.bbox.bounds if p.bbox else None, p.polygon_mm)
+    elif isinstance(p, ShieldBoundary):
+        p.owner_refs = list(dict.fromkeys(map(resolve, p.owner_refs)))
+        p.layer_ids = list(dict.fromkeys(p.layer_ids))
+        key = (p.kind, sorted(p.owner_refs), p.ground_net, p.bbox.bounds if p.bbox else None, p.polygon_mm)
+    elif isinstance(p, GroundDomain):
+        p.member_refs = list(dict.fromkeys(map(resolve, p.member_refs)))
+        if p.tie_ref:
+            p.tie_ref = resolve(p.tie_ref)
+        p.isolated_from_domains = list(dict.fromkeys(p.isolated_from_domains))
+        key = (p.kind, p.domain_name, p.ground_net, sorted(p.member_refs))
+    elif isinstance(p, ThermalRelation):
+        p.heat_source_refs = list(dict.fromkeys(map(resolve, p.heat_source_refs)))
+        p.sensitive_refs = list(dict.fromkeys(map(resolve, p.sensitive_refs)))
+        key = (p.kind, p.mode, sorted(p.heat_source_refs), sorted(p.sensitive_refs))
+    elif isinstance(p, HeightRegion):
+        p.except_refs = list(dict.fromkeys(map(resolve, p.except_refs)))
+        p.component_heights_mm = {resolve(k): v for k, v in p.component_heights_mm.items()}
+        if len(p.component_heights_mm) != len(primitive.component_heights_mm):
+            raise ValueError("Duplicate references in component_heights_mm")
+        key = (p.kind, p.layer, p.bbox.bounds if p.bbox else None, p.polygon_mm)
+    elif isinstance(p, SidePolicy):
+        p.comp_refs = list(dict.fromkeys(map(resolve, p.comp_refs)))
+        p.allowed_layers = list(dict.fromkeys(p.allowed_layers))
+        p.require_same_side_with = list(dict.fromkeys(map(resolve, p.require_same_side_with)))
+        key = (p.kind, sorted(p.comp_refs), sorted(p.allowed_layers))
+    else:
+        raise ValueError(f"Unsupported intent primitive kind: {getattr(p, 'kind', type(p).__name__)}")
     if not p.intent_id:
         payload = json.dumps(key, separators=(",", ":")).encode()
         p.intent_id = f"{p.kind}:{hashlib.sha256(payload).hexdigest()[:20]}"
@@ -164,12 +244,119 @@ def _region_keepout(board, p: RegionConstraint) -> ComponentKeepoutV2 | None:
     )
 
 
+def _check_polygon(polygon_mm, name="polygon_mm"):
+    if polygon_mm and (len(polygon_mm) < 3 or not Polygon(polygon_mm).is_valid):
+        raise ValueError(f"Invalid {name}")
+
+
+def _check_nets(board, nets, label="nets"):
+    known = _board_nets(board)
+    unknown = sorted(set(nets) - known)
+    if unknown:
+        raise ValueError(f"Unknown {label}: {unknown}")
+
+
+def _check_layers(board, layer_ids, *, allow_all=True):
+    allowed = ({12} if allow_all else set()) | set(board.active_copper_layers)
+    bad = sorted(set(layer_ids) - allowed)
+    if bad:
+        raise ValueError(f"Invalid layer_ids: {bad}")
+
+
+def _lower_power_branch(board, contract, p: PowerBranch):
+    _check_nets(board, [p.net], "net")
+    width = p.trunk_width_mm or p.branch_width_mm
+    if width is None and p.neck_down_width_mm is None:
+        return None
+    if width is None:
+        width = max(board.default_track_width_mm, p.neck_down_width_mm)
+    profile = None
+    if p.neck_down_width_mm is not None:
+        if p.neck_down_width_mm > width:
+            raise ValueError("H0_RULE_CONFLICT: neck_down_width_mm exceeds nominal power width")
+        profile = WidthProfileV2(
+            nominal_width_mm=width,
+            neck_down=NeckDownPolicyV2(
+                min_width_mm=p.neck_down_width_mm,
+                max_length_mm=p.max_neck_length_mm or 1.0,
+                provenance=f"intent:{p.intent_id}",
+            ),
+            provenance=f"intent:{p.intent_id}",
+        )
+    nc = NetClassV2(
+        intent_id=p.intent_id,
+        strength=p.strength,
+        relax_policy=p.relax_policy,
+        name=f"power_branch:{p.intent_id}",
+        nets=[p.net],
+        width_mm=width,
+        clearance_mm=board.default_clearance_mm,
+        via_drill_mm=board.default_via_drill_mm,
+        via_diameter_mm=board.default_via_diameter_mm,
+        independent_branches=True,
+        width_profile=profile,
+        provenance=f"intent:{p.intent_id}",
+    )
+    check_routing(board, contract, nc)
+    return nc
+
+
+def _lower_return_reference(board, p: ReturnReference) -> list[LayerOperationPolicyV2]:
+    _check_nets(board, [*p.signal_nets, p.reference_net], "nets")
+    if p.reference_layer_ids:
+        _check_layers(board, p.reference_layer_ids, allow_all=False)
+    if not p.reserve_corridor or not p.reference_layer_ids:
+        return []
+    perm = "forbid" if p.strength.startswith("H") else "prefer_avoid"
+    return [
+        LayerOperationPolicyV2(
+            layer_id=lid,
+            net_filter=list(p.signal_nets),
+            reserve_reference_corridor=perm,
+            provenance=f"intent:{p.intent_id}",
+        )
+        for lid in p.reference_layer_ids
+    ]
+
+
+def _check_side_policy(board, contract, p: SidePolicy, refs):
+    if not p.allowed_layers:
+        raise ValueError("SidePolicy requires non-empty allowed_layers")
+    if p.prefer_layer not in p.allowed_layers:
+        raise ValueError("SidePolicy prefer_layer must be in allowed_layers")
+    if len(p.comp_refs) > _SIDE_POLICY_CAP:
+        raise ValueError(f"H0_RULE_CONFLICT: SidePolicy dynamic double-sided cap is {_SIDE_POLICY_CAP} components")
+    dynamic = {"TOP", "BOTTOM"} <= set(p.allowed_layers)
+    if dynamic:
+        total = set(p.comp_refs)
+        for other in contract.side_policies:
+            if other.intent_id != p.intent_id and {"TOP", "BOTTOM"} <= set(other.allowed_layers):
+                total.update(refs.get(r, r) for r in other.comp_refs)
+        if len(total) > _SIDE_POLICY_CAP:
+            raise ValueError(f"H0_RULE_CONFLICT: SidePolicy dynamic double-sided cap is {_SIDE_POLICY_CAP} components")
+    if "BOTTOM" in p.allowed_layers and contract.layer_policy.policy == "top_only":
+        exempt = bottom_exemptions(board, contract, refs)
+        if not all(refs.get(r, r) in exempt for r in p.comp_refs):
+            raise ValueError("H0_RULE_CONFLICT: SidePolicy allows BOTTOM under top_only layer_policy without waiver")
+    parts = {refs[c.id]: c for c in board.components}
+    for ref in p.comp_refs:
+        comp = parts[ref]
+        if _is_tht_component(comp):
+            raise ValueError(f"H0_RULE_CONFLICT: SidePolicy cannot include THT component {ref}")
+        if _is_fixed_component(comp, contract, refs):
+            raise ValueError(f"H0_RULE_CONFLICT: SidePolicy cannot include fixed/locked component {ref}")
+
+
 def compile_primitive(board: BoardIRv2, contract: Contractv2, primitive: IntentPrimitive) -> IntentReceipt:
-    """Validate before replacing an intent and any derived keepout in the working copy."""
+    """Validate before replacing an intent and any derived records in the working copy."""
     p = _canonical(board, contract, primitive)
+    refs_map = canonical_refs(board)
     consumers = ["hierarchical_seed", "cpsat_placer", "independent_auditor"]
     assumptions = []
+    warnings = []
     keepout = None
+    net_class = None
+    layer_policies: list[LayerOperationPolicyV2] = []
     if isinstance(p, SpatialRelation):
         _check_relation(board, contract, p)
         refs = p.subject_refs + p.object_refs
@@ -178,25 +365,125 @@ def compile_primitive(board: BoardIRv2, contract: Contractv2, primitive: IntentP
     elif isinstance(p, SymmetryArray):
         _check_array(board, p)
         refs = p.members
-    else:
+    elif isinstance(p, RegionConstraint):
         keepout = _region_keepout(board, p)
         refs = ([p.owner_ref] if p.owner_ref else []) + p.target_refs + p.except_refs
         if set(p.prohibit_types) - {"COMPONENT"}:
             consumers.append("rust_router")
+    elif isinstance(p, CurrentLoop):
+        parts = {refs_map[c.id]: c for c in board.components}
+        nets = []
+        refs = []
+        for ep in p.endpoints:
+            refs.append(ep.comp_ref)
+            if ep.net:
+                nets.append(ep.net)
+            comp = parts[ep.comp_ref]
+            if ep.pin:
+                matching = [pad for pad in comp.pads if pad.pad_number == ep.pin or pad.pad_id == ep.pin]
+                if not matching:
+                    raise ValueError(f"Unknown pin {ep.comp_ref}.{ep.pin}")
+                if ep.net and not any(pad.net == ep.net for pad in matching):
+                    raise ValueError(f"Pin {ep.comp_ref}.{ep.pin} is not on net {ep.net!r}")
+        if nets:
+            _check_nets(board, nets, "nets")
+        consumers = ["hierarchical_seed", "cpsat_placer", "rust_router", "independent_auditor"]
+        assumptions.append("cpsat_linear_l1_span_no_quadratic_area")
+    elif isinstance(p, ElectricalPath):
+        if p.nets:
+            _check_nets(board, p.nets, "nets")
+        refs = p.stages
+    elif isinstance(p, PowerBranch):
+        net_class = _lower_power_branch(board, contract, p)
+        refs = [p.source_ref, *p.sink_refs]
+        consumers = ["rust_router", "independent_auditor"]
+    elif isinstance(p, ReturnReference):
+        layer_policies = _lower_return_reference(board, p)
+        refs = []
+        consumers = ["channel_graph", "stitching", "independent_auditor"]
+    elif isinstance(p, CopperPourIntent):
+        _check_nets(board, [p.net], "net")
+        _check_layers(board, p.layer_ids)
+        _check_bbox(p.bbox)
+        _check_polygon(p.polygon_mm)
+        refs = []
+        consumers = ["repour", "independent_auditor"]
+    elif isinstance(p, ViaPattern):
+        _check_nets(board, [p.net], "net")
+        if p.layer_ids:
+            _check_layers(board, p.layer_ids)
+        _check_bbox(p.bbox)
+        _check_polygon(p.polygon_mm)
+        refs = p.target_refs
+        consumers = ["stitching", "independent_auditor"]
+    elif isinstance(p, ShieldBoundary):
+        _check_nets(board, [p.ground_net], "ground_net")
+        if p.layer_ids:
+            _check_layers(board, p.layer_ids)
+        _check_bbox(p.bbox)
+        _check_polygon(p.polygon_mm)
+        if not p.owner_refs and p.bbox is None and len(p.polygon_mm) < 3:
+            raise ValueError("ShieldBoundary requires owner_refs, bbox, or at least three polygon_mm vertices")
+        refs = p.owner_refs
+        consumers = ["stitching", "independent_auditor"]
+    elif isinstance(p, GroundDomain):
+        _check_nets(board, [p.ground_net], "ground_net")
+        _check_bbox(p.bbox)
+        refs = list(p.member_refs) + ([p.tie_ref] if p.tie_ref else [])
+        consumers = ["hierarchical_seed", "cpsat_placer", "independent_auditor"]
+    elif isinstance(p, ThermalRelation):
+        if p.thermal_net:
+            _check_nets(board, [p.thermal_net], "thermal_net")
+        _check_bbox(p.thermal_zone_bbox)
+        refs = p.heat_source_refs + p.sensitive_refs
+        consumers = ["hierarchical_seed", "cpsat_placer", "independent_auditor"]
+        if p.min_thermal_vias:
+            consumers.append("stitching")
+        assumptions.append("geometry_only_not_p2_thermal_physics")
+    elif isinstance(p, HeightRegion):
+        _check_bbox(p.bbox)
+        _check_polygon(p.polygon_mm)
+        if p.bbox is None and len(p.polygon_mm) < 3:
+            raise ValueError("HeightRegion requires bbox or at least three polygon_mm vertices")
+        if any(v < 0 for v in p.component_heights_mm.values()):
+            raise ValueError("component_heights_mm values must be non-negative")
+        refs = list(dict.fromkeys([*p.except_refs, *p.component_heights_mm.keys()]))
+        consumers = ["hierarchical_seed", "cpsat_placer", "independent_auditor"]
+    elif isinstance(p, SidePolicy):
+        _check_side_policy(board, contract, p, refs_map)
+        refs = list(dict.fromkeys([*p.comp_refs, *p.require_same_side_with]))
+        consumers = ["cpsat_placer", "independent_auditor"]
+    else:
+        raise ValueError(f"Unsupported intent primitive kind: {getattr(p, 'kind', type(p).__name__)}")
 
     targets = ["intents"]
     index = next((i for i, item in enumerate(contract.intents) if item.intent_id == p.intent_id), None)
     if index is None:
         contract.intents.append(p)
     else:
-        if isinstance(contract.intents[index], RegionConstraint):
+        old = contract.intents[index]
+        if isinstance(old, RegionConstraint):
             contract.component_keepouts = [k for k in contract.component_keepouts if k.intent_id != p.intent_id]
+        elif isinstance(old, PowerBranch):
+            contract.net_classes = [nc for nc in contract.net_classes if nc.intent_id != p.intent_id]
+        elif isinstance(old, ReturnReference):
+            prov = f"intent:{p.intent_id}"
+            contract.layer_policies = [lp for lp in contract.layer_policies if lp.provenance != prov]
         contract.intents[index] = p
     if keepout:
         contract.component_keepouts.append(keepout)
         targets.append("component_keepouts")
+    if net_class:
+        contract.net_classes = [nc for nc in contract.net_classes if nc.intent_id != p.intent_id]
+        contract.net_classes.append(net_class)
+        targets.append("net_classes")
+    if layer_policies:
+        prov = f"intent:{p.intent_id}"
+        contract.layer_policies = [lp for lp in contract.layer_policies if lp.provenance != prov]
+        contract.layer_policies.extend(layer_policies)
+        targets.append("layer_policies")
     return IntentReceipt(
         intent_id=p.intent_id, kind=p.kind, status="COMPILED", strength=p.strength,
         resolved_refs=list(dict.fromkeys(refs)), compiled_targets=targets,
-        consumers=consumers, assumptions=assumptions,
+        consumers=consumers, assumptions=assumptions, warnings=warnings,
     )

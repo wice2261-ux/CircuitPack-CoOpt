@@ -283,6 +283,49 @@ def _coopt_cli(args: argparse.Namespace) -> tuple[dict, str]:
     return report.model_dump(mode="json"), "\n".join(lines)
 
 
+def _resume_cli(args: argparse.Namespace) -> tuple[dict, str]:
+    from cpco.orchestrator import run_eco_project
+
+    if args.validate and args.out_dir is None and not args.write_back:
+        raise ValueError("--validate requires --out-dir or --write-back")
+    report = run_eco_project(
+        args.project_path,
+        args.eco_patch,
+        contract_path=args.constraints,
+        contract_overlay=args.contract_overlay,
+        routing_engine_spec=args.routing_engine,
+        out_dir=args.out_dir,
+        write_back=args.write_back,
+        allow_partial_writeback=args.allow_partial_writeback,
+        emit_report_html=not args.no_report,
+        run_validate=args.validate,
+        run_native_drc=args.native_drc,
+        time_budget_s=args.time_budget,
+    )
+    eco = report.eco_report or {}
+    status_label = "ACCEPTED" if eco.get("accepted") else "ROLLED_BACK"
+    lines = [
+        f"{report.project_name} controlled ECO ({status_label})",
+        f"Unfrozen {len(eco.get('unfrozen_comp_ids', []))} | protected {len(eco.get('protected_comp_ids', []))} "
+        f"| rerouted nets {len(eco.get('rerouted_nets', []))}",
+    ]
+    if eco.get("rejection_reasons"):
+        lines.append("Rejected  " + ", ".join(eco["rejection_reasons"]))
+    if report.release_status:
+        lines.append(f"Release  {report.release_tier} | {report.release_status} "
+                     + ", ".join(report.release_blocking_reasons))
+    if report.candidate_pcb_path:
+        lines.append(f"Candidate  {report.candidate_pcb_path}")
+    if report.writeback_pcb_path:
+        lines.append(f"PCB  {report.writeback_pcb_path}")
+    if report.report_html_path:
+        lines.append(f"Report  {report.report_html_path}")
+    if report.validation_summary is not None:
+        lines.append(f"Validation  {report.validation_summary['error']} errors"
+                     f", {report.validation_summary.get('warning', 0)} warnings")
+    return report.model_dump(mode="json"), "\n".join(lines)
+
+
 def _positive_iterations(value: str) -> int:
     count = int(value)
     if count < 1:
@@ -373,14 +416,14 @@ def _query_cli(args: argparse.Namespace) -> tuple[dict, str]:
 
 
 def _parser() -> argparse.ArgumentParser:
-    from coopt_v2.query import P0C_TOOL_NAMES
+    from coopt_v2.query import P1_TOOL_NAMES
 
     parser = argparse.ArgumentParser(prog="cpco", description="Inspect EasyEDA Pro projects and PCB data.")
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     commands = parser.add_subparsers(dest="command", required=True)
     query = commands.add_parser("query", help="Run a read-only engineering query")
     query.add_argument("project_path", type=Path, metavar="PROJECT_OR_PCB")
-    query.add_argument("tool", choices=P0C_TOOL_NAMES)
+    query.add_argument("tool", choices=P1_TOOL_NAMES)
     query.add_argument("--mode", help="Query mode (also accepted in --args)")
     arguments = query.add_mutually_exclusive_group()
     arguments.add_argument("--args", default="{}", help="JSON object of tool arguments")
@@ -483,6 +526,22 @@ def _parser() -> argparse.ArgumentParser:
     coopt.add_argument("--native-drc", action="store_true", help="Check the written PCB in an isolated headless project")
     coopt.set_defaults(handler=_coopt_cli)
 
+    resume = commands.add_parser("resume", help="Apply a controlled local ECO patch with atomic rollback")
+    resume.add_argument("project_path", type=Path, metavar="PROJECT")
+    resume.add_argument("--eco-patch", type=Path, required=True, help="JSON EcoRequest patch file")
+    resume.add_argument("--constraints", type=Path)
+    resume.add_argument("--contract-overlay", action="store_true")
+    resume.add_argument("--routing-engine", default="builtin")
+    resume.add_argument("--time-budget", type=float)
+    resume.add_argument("--out-dir", type=Path)
+    resume.add_argument("--write-back", action="store_true")
+    resume.add_argument("--allow-partial-writeback", action="store_true",
+                        help="Permit --write-back to overwrite the source even when release checks fail")
+    resume.add_argument("--no-report", action="store_true")
+    resume.add_argument("--validate", action="store_true")
+    resume.add_argument("--native-drc", action="store_true", help="Check the written PCB in an isolated headless project")
+    resume.set_defaults(handler=_resume_cli)
+
     benchmark = commands.add_parser("benchmark", help="Compare placement and routing engine candidates")
     benchmark.add_argument("project_path", type=Path, metavar="PROJECT")
     benchmark.add_argument("--candidate", action="append", type=_benchmark_candidate,
@@ -502,7 +561,7 @@ def _parser() -> argparse.ArgumentParser:
     drc.set_defaults(handler=_drc_cli)
 
     for command in (doctor, importer, blank, inspect, validate, decompile, install, export, selector, compiler, coopt,
-                    benchmark, drc, query):
+                    resume, benchmark, drc, query):
         command.add_argument("--json", action="store_true", help="Print JSON")
     return parser
 
@@ -536,6 +595,10 @@ def main(argv: list[str] | None = None) -> int:
             data, message = args.handler(args)
             if args.command == "coopt":
                 status = int((data["validation_summary"] or {}).get("error", 0) > 0)
+            elif args.command == "resume":
+                accepted = bool((data.get("eco_report") or {}).get("accepted"))
+                val_err = (data["validation_summary"] or {}).get("error", 0) > 0
+                status = int((not accepted) or val_err)
             elif args.command == "benchmark":
                 status = int(any((entry["validation_errors"] or 0) > 0 for entry in data["entries"]))
             elif args.command == "drc":

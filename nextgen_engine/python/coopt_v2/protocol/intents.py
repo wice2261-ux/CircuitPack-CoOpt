@@ -5,6 +5,7 @@ from typing import Annotated, Any, Literal, Union
 from pydantic import ConfigDict, Field, model_validator
 
 from .base import BBox2D, ProtocolModel
+from .board import Side
 
 IntentStrength = Literal["H0", "H1", "S1", "S2"]
 IntentCompileStatus = Literal["COMPILED", "PARTIALLY_COMPILED", "CONFLICTED", "UNSUPPORTED"]
@@ -113,7 +114,150 @@ class RegionConstraint(_IntentInput):
         return self
 
 
-IntentPrimitive = Annotated[Union[SpatialRelation, SymmetryArray, RegionConstraint], Field(discriminator="kind")]
+class LoopEndpoint(ProtocolModel):
+    model_config = ConfigDict(extra="forbid")
+
+    comp_ref: str
+    pin: str = ""
+    net: str = ""
+
+
+class CurrentLoop(_IntentInput):
+    kind: Literal["current_loop"] = "current_loop"
+    endpoints: list[LoopEndpoint] = Field(min_length=2)
+    max_loop_l1_mm: float | None = Field(default=None, gt=0)
+    max_span_x_mm: float | None = Field(default=None, gt=0)
+    max_span_y_mm: float | None = Field(default=None, gt=0)
+    prefer_same_side: bool = True
+    max_vias: int | None = Field(default=None, ge=0)
+    net_priority_boost: int = Field(default=10, ge=0)
+
+
+class ElectricalPath(_IntentInput):
+    kind: Literal["electrical_path"] = "electrical_path"
+    stages: list[str] = Field(min_length=2)
+    axis: Literal[
+        "X", "Y", "+X", "-X", "+Y", "-Y", "NORTH", "SOUTH", "EAST", "WEST", "TOP", "BOTTOM", "LEFT", "RIGHT",
+    ] | None = None
+    max_stage_gap_mm: float | None = Field(default=None, gt=0)
+    max_total_l1_mm: float | None = Field(default=None, gt=0)
+    nets: list[str] = Field(default_factory=list)
+
+
+class PowerBranch(_IntentInput):
+    kind: Literal["power_branch"] = "power_branch"
+    source_ref: str
+    sink_refs: list[str] = Field(min_length=1)
+    net: str
+    current_a: float | None = Field(default=None, gt=0)
+    trunk_width_mm: float | None = Field(default=None, gt=0)
+    branch_width_mm: float | None = Field(default=None, gt=0)
+    neck_down_width_mm: float | None = Field(default=None, gt=0)
+    max_neck_length_mm: float | None = Field(default=None, gt=0)
+    min_vias_per_transition: int = Field(default=1, ge=1)
+
+
+class ReturnReference(_IntentInput):
+    kind: Literal["return_reference"] = "return_reference"
+    signal_nets: list[str] = Field(min_length=1)
+    reference_net: str
+    reference_layer_ids: list[int] = Field(default_factory=list)
+    max_split_crossing_mm: float = Field(default=0.0, ge=0)
+    require_return_via: bool = True
+    max_return_via_dist_mm: float = Field(default=2.0, gt=0)
+    corridor_margin_mm: float = Field(default=0.5, ge=0)
+    reserve_corridor: bool = True
+
+
+class CopperPourIntent(_IntentInput):
+    kind: Literal["copper_pour_intent"] = "copper_pour_intent"
+    net: str
+    layer_ids: list[int] = Field(min_length=1)
+    bbox: BBox2D | None = None
+    polygon_mm: list[tuple[float, float]] = Field(default_factory=list)
+    purpose: Literal["ground", "power", "thermal", "sw_node", "shield"] = "ground"
+    min_area_mm2: float | None = Field(default=None, gt=0)
+    clearance_mm: float | None = Field(default=None, ge=0)
+
+
+class ViaPattern(_IntentInput):
+    kind: Literal["via_pattern"] = "via_pattern"
+    pattern: Literal[
+        "island_anchor", "return_transition", "edge_fence", "shield_fence", "thermal", "current_transfer",
+    ]
+    net: str
+    target_refs: list[str] = Field(default_factory=list)
+    bbox: BBox2D | None = None
+    polygon_mm: list[tuple[float, float]] = Field(default_factory=list)
+    pitch_mm: float = Field(default=2.0, gt=0)
+    min_vias: int = Field(default=1, ge=1)
+    max_dist_mm: float = Field(default=2.0, gt=0)
+    layer_ids: list[int] = Field(default_factory=list)
+
+
+class ShieldBoundary(_IntentInput):
+    kind: Literal["shield_boundary"] = "shield_boundary"
+    owner_refs: list[str] = Field(default_factory=list)
+    bbox: BBox2D | None = None
+    polygon_mm: list[tuple[float, float]] = Field(default_factory=list)
+    ground_net: str = "GND"
+    layer_ids: list[int] = Field(default_factory=list)
+    via_pitch_mm: float = Field(default=1.5, gt=0)
+    margin_mm: float = Field(default=0.5, ge=0)
+    guard_trace: bool = True
+
+
+class GroundDomain(_IntentInput):
+    kind: Literal["ground_domain"] = "ground_domain"
+    domain_name: str
+    ground_net: str
+    member_refs: list[str] = Field(min_length=1)
+    bbox: BBox2D | None = None
+    isolated_from_domains: list[str] = Field(default_factory=list)
+    min_separation_mm: float = Field(default=1.0, ge=0)
+    tie_ref: str = ""
+
+
+class ThermalRelation(_IntentInput):
+    kind: Literal["thermal_relation"] = "thermal_relation"
+    mode: Literal["isolate", "heatsink_zone", "thermal_vias"] = "isolate"
+    heat_source_refs: list[str] = Field(min_length=1)
+    sensitive_refs: list[str] = Field(default_factory=list)
+    min_separation_mm: float | None = Field(default=None, ge=0)
+    thermal_zone_bbox: BBox2D | None = None
+    min_thermal_vias: int | None = Field(default=None, ge=1)
+    thermal_net: str = ""
+
+
+class HeightRegion(_IntentInput):
+    kind: Literal["height_region"] = "height_region"
+    strength: IntentStrength = "H1"
+    bbox: BBox2D | None = None
+    polygon_mm: list[tuple[float, float]] = Field(default_factory=list)
+    layer: Side = "TOP"
+    max_height_mm: float = Field(gt=0)
+    except_refs: list[str] = Field(default_factory=list)
+    component_heights_mm: dict[str, float] = Field(default_factory=dict)
+
+
+class SidePolicy(_IntentInput):
+    kind: Literal["side_policy"] = "side_policy"
+    comp_refs: list[str] = Field(min_length=1)
+    allowed_layers: list[Side] = Field(default_factory=lambda: ["TOP", "BOTTOM"])
+    prefer_layer: Side = "TOP"
+    bottom_penalty: float = Field(default=50.0, ge=0)
+    require_same_side_with: list[str] = Field(default_factory=list)
+
+
+IntentPrimitive = Annotated[
+    Union[
+        SpatialRelation, SymmetryArray, RegionConstraint,
+        CurrentLoop, ElectricalPath, PowerBranch, ReturnReference,
+        CopperPourIntent, ViaPattern, ShieldBoundary, GroundDomain,
+        ThermalRelation, HeightRegion, SidePolicy,
+    ],
+    Field(discriminator="kind"),
+]
 
 
 class IntentReceipt(ProtocolModel):

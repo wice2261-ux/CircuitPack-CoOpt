@@ -129,6 +129,19 @@ def _restrictions(board, outline, cutouts, kind, *, windowed=False):
     return allowed
 
 
+def _reference_corridor_multiplier(board, contract, layer: int, net: str) -> float:
+    mult = layer_cost_multiplier(board, contract, layer, net)
+    for policy in (*board.layer_operation_policies, *contract.layer_policies):
+        if policy.layer_id != layer or policy.region_bbox is not None:
+            continue
+        if policy.reserve_reference_corridor == "allow":
+            continue
+        if policy.net_filter and net not in policy.net_filter:
+            penalty = 4.0 if policy.reserve_reference_corridor == "forbid" else 2.0
+            mult = max(mult, penalty, policy.overflow_cost_multiplier)
+    return mult
+
+
 def _rules(board, contract, net):
     rules = [rule for rule in contract.net_classes if net in rule.nets]
     pair = next((p for p in contract.diff_pairs if net in (p.positive_net, p.negative_net)), None)
@@ -545,7 +558,7 @@ def build_channel_graph(board: BoardIRv2, placement: PlacementPlanV2, contract: 
         graph.demands.append(ChannelDemand(
             nets=nets, width_mm=widths[net], clearance_mm=clearance, demand_mm=band,
             terminals=tuple(dict.fromkeys(terminals[port.key] for port in members)), allowed_layers=allowed,
-            layer_costs={l: max(layer_cost_multiplier(board, contract, l, n) for n in nets) for l in allowed},
+            layer_costs={l: max(_reference_corridor_multiplier(board, contract, l, n) for n in nets) for l in allowed},
             preferred_layer=layer_hints.get(net), max_vias=pair.max_vias if pair else None,
             object_refs=tuple(sorted({port.comp_id for port in members})),
         ))

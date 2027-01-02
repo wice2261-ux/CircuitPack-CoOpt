@@ -128,15 +128,46 @@ class _Release(_Input):
     run_native_drc: bool | None = None
 
 
+class _DomainAnalysis(_Page):
+    """Analyze decoupling, current loops, diff pairs, return paths, thermal, arrays or RF."""
+    mode: Literal["decoupling", "loop", "diff_pair", "return_path", "thermal", "array", "rf"]
+    comp_refs: list[str] | None = None
+    nets: list[str] | None = None
+    intent_id: str | None = None
+    reference_net: str | None = None
+    endpoints: list[dict[str, Any] | str] | None = None
+    rows: int | None = Field(default=None, ge=1)
+    cols: int | None = Field(default=None, ge=1)
+
+
+class _EcoPlan(_Page):
+    """Compute affected nets, removal impact, bounded ECO scope or dry-run ECO preview."""
+    mode: Literal["affected_nets", "removal_impact", "derive_scope", "preview_eco"]
+    comp_refs: list[str] | None = None
+    nets: list[str] | None = None
+    object_refs: list[str] | None = None
+    bbox: list[float] | dict[str, float] | None = None
+    intent_ids: list[str] | None = None
+    protected_comp_refs: list[str] | None = None
+    protected_nets: list[str] | None = None
+    eco_request: dict[str, Any] | None = None
+    max_unfreeze_hops: int = Field(1, ge=0, le=5)
+    max_unfreeze_comps: int = Field(12, ge=1, le=64)
+    time_budget_s: float = Field(1.5, gt=0, le=5.0)
+
+
 INPUTS = {
     "inspect_board": _Board, "query_components": _Components, "query_topology": _Topology,
     "analyze_space": _Space, "evaluate_placement": _PlacementEval,
     "validate_intent_draft": _Draft, "inspect_diagnostics": _Diagnostics,
     "check_release_readiness": _Release,
+    "analyze_domain": _DomainAnalysis, "plan_eco": _EcoPlan,
 }
-P0C_TOOL_NAMES = tuple(INPUTS)
+P1_TOOL_NAMES = tuple(INPUTS)
+ALL_TOOL_NAMES = P1_TOOL_NAMES
+P0C_TOOL_NAMES = tuple(name for name in INPUTS if name not in ("analyze_domain", "plan_eco"))
 P0_TOOL_NAMES = P0C_TOOL_NAMES
-P0B_TOOL_NAMES = tuple(name for name in INPUTS if name != "evaluate_placement")
+P0B_TOOL_NAMES = tuple(name for name in P0C_TOOL_NAMES if name != "evaluate_placement")
 TOOL_SCHEMAS = [
     {"name": name, "description": model.__doc__, "inputSchema": model.model_json_schema()}
     for name, model in INPUTS.items()

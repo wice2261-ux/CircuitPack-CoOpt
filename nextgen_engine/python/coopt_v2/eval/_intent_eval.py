@@ -5,13 +5,16 @@ from itertools import pairwise, product
 from math import hypot, isfinite, sqrt
 
 from shapely import get_parts, get_rings
-from shapely.geometry import Polygon, box
+from shapely.geometry import LineString, Point, Polygon, box
+from shapely.ops import unary_union
 
 from .._geometry import pad_center_world
 from ..intent_geometry import direction, facing_vector, pitch_bounds, reflected, sensitive_offset, slots
 from ..protocol import (
-    DecouplingV2Constraint, DiffPairV2Constraint, IntentEvaluation, RegionConstraint, SpatialRelation,
-    SymmetryArray, ZoneHint,
+    CopperPourIntent, CurrentLoop, DecouplingV2Constraint, DiffPairV2Constraint,
+    ElectricalPath, GroundDomain, HeightRegion, IntentEvaluation, PowerBranch,
+    RegionConstraint, ReturnReference, ShieldBoundary, SidePolicy, SpatialRelation,
+    SymmetryArray, ThermalRelation, ViaPattern, ZoneHint,
 )
 
 _EPS = 1e-8
@@ -278,14 +281,471 @@ def _region(item, poses, bodies, refs, copper=None):
     return _result(item, errors, dict(violation_area_mm2=sum(areas.values()), area_by_ref_mm2=areas))
 
 
-def primitive_evaluation(intent, board, poses, courtyards, *, copper=None):
+def _is_tht(comp) -> bool:
+    return any(p.is_through_hole or p.hole_mm > 0 or p.layer_id == 11 for p in comp.pads)
+
+
+def _current_loop(item: CurrentLoop, board, poses, refs, routing):
+    parts = {c.id: c for c in board.components}
+    pts = []
+    cids = []
+    nets = set()
+    for ep in item.endpoints:
+        cid = refs[ep.comp_ref]
+        cids.append(cid)
+        if ep.net:
+            nets.add(ep.net)
+        comp = parts[cid]
+        pads = [p for p in comp.pads if (not ep.pin or ep.pin in (p.pad_number, p.pad_id))
+                and (not ep.net or p.net == ep.net)]
+        if pads:
+            pt = pad_center_world(pads[0], poses[cid])
+            pts.append((pt.x, pt.y))
+        else:
+            pts.append((poses[cid].x_mm, poses[cid].y_mm))
+    loop_l1 = sum(abs(pts[(i + 1) % len(pts)][0] - pts[i][0]) + abs(pts[(i + 1) % len(pts)][1] - pts[i][1])
+                  for i in range(len(pts)))
+    xs = [p[0] for p in pts]
+    ys = [p[1] for p in pts]
+    span_x = max(xs) - min(xs)
+    span_y = max(ys) - min(ys)
+    same_side = len({poses[cid].layer for cid in cids}) == 1
+    via_count = sum(1 for v in routing.vias if v.net in nets) if (routing is not None and nets) else None
+    errors = {}
+    reasons = []
+    if item.max_loop_l1_mm is not None and loop_l1 > item.max_loop_l1_mm + _EPS:
+        reasons.append("loop_l1_exceeded")
+        for cid in cids:
+            errors[cid] = max(errors.get(cid, 0.0), loop_l1 - item.max_loop_l1_mm)
+    if item.max_span_x_mm is not None and span_x > item.max_span_x_mm + _EPS:
+        reasons.append("loop_span_x_exceeded")
+        for cid in cids:
+            errors[cid] = max(errors.get(cid, 0.0), span_x - item.max_span_x_mm)
+    if item.max_span_y_mm is not None and span_y > item.max_span_y_mm + _EPS:
+        reasons.append("loop_span_y_exceeded")
+        for cid in cids:
+            errors[cid] = max(errors.get(cid, 0.0), span_y - item.max_span_y_mm)
+    if item.prefer_same_side and not same_side:
+        reasons.append("loop_split_sides")
+        for cid in cids:
+            errors[cid] = max(errors.get(cid, 0.0), 1e-6)
+    if item.max_vias is not None and via_count is not None and via_count > item.max_vias:
+        reasons.append("loop_max_vias_exceeded")
+        for cid in cids:
+            errors[cid] = max(errors.get(cid, 0.0), float(via_count - item.max_vias))
+    measured = dict(loop_l1_mm=loop_l1, span_x_mm=span_x, span_y_mm=span_y, same_side=same_side,
+                    via_count=via_count)
+    return _result(item, errors, measured, reasons=reasons)
+
+
+def _electrical_path(item: ElectricalPath, poses, refs):
+    stages = [refs[r] for r in item.stages]
+    axis_idx, sign = direction(item.axis) if item.axis else (None, 1)
+    gaps = []
+    errors = {}
+    reasons = []
+    for a, b in pairwise(stages):
+        pa, pb = poses[a], poses[b]
+        gap = abs(pb.x_mm - pa.x_mm) + abs(pb.y_mm - pa.y_mm)
+        gaps.append(gap)
+        if axis_idx is not None:
+            coord_a = (pa.x_mm, pa.y_mm)[axis_idx]
+            coord_b = (pb.x_mm, pb.y_mm)[axis_idx]
+            if sign * (coord_b - coord_a) < 0.1 - 1e-6:
+                reasons.append("stage_order_violated")
+                deficit = 0.1 - sign * (coord_b - coord_a)
+                errors[a] = max(errors.get(a, 0.0), deficit)
+                errors[b] = max(errors.get(b, 0.0), deficit)
+        if item.max_stage_gap_mm is not None and gap > item.max_stage_gap_mm + _EPS:
+            reasons.append("stage_gap_exceeded")
+            errors[a] = max(errors.get(a, 0.0), gap - item.max_stage_gap_mm)
+            errors[b] = max(errors.get(b, 0.0), gap - item.max_stage_gap_mm)
+    total = sum(gaps)
+    if item.max_total_l1_mm is not None and total > item.max_total_l1_mm + _EPS:
+        reasons.append("total_path_l1_exceeded")
+        for cid in stages:
+            errors[cid] = max(errors.get(cid, 0.0), total - item.max_total_l1_mm)
+    return _result(item, errors, dict(stage_gaps_mm=gaps, total_l1_mm=total),
+                   reasons=list(dict.fromkeys(reasons)))
+
+
+def _power_branch(item: PowerBranch, routing):
+    if routing is None:
+        return _result(item, {}, {}, status="UNVERIFIED", reasons=["missing_routing"])
+    tracks = [t for t in routing.tracks if t.net == item.net]
+    vias = [v for v in routing.vias if v.net == item.net]
+    if not tracks:
+        return _result(item, {}, dict(track_count=0, via_count=len(vias)),
+                       status="UNVERIFIED", reasons=["net_unrouted"])
+    widths = [t.width_mm for t in tracks]
+    min_w, max_w = min(widths), max(widths)
+    layers = sorted({t.layer_id for t in tracks})
+    reasons = []
+    residual = 0.0
+    floor_w = item.neck_down_width_mm or item.branch_width_mm or item.trunk_width_mm
+    if floor_w is not None and min_w + _EPS < floor_w:
+        reasons.append("track_below_min_width")
+        residual = max(residual, floor_w - min_w)
+    if item.trunk_width_mm is not None and item.neck_down_width_mm is None and min_w + _EPS < item.trunk_width_mm:
+        reasons.append("trunk_width_not_met")
+        residual = max(residual, item.trunk_width_mm - min_w)
+    if len(layers) > 1 and len(vias) < item.min_vias_per_transition:
+        reasons.append("insufficient_transition_vias")
+        residual = max(residual, float(item.min_vias_per_transition - len(vias)))
+    measured = dict(min_width_mm=min_w, max_width_mm=max_w, track_count=len(tracks),
+                    via_count=len(vias), layers=layers)
+    res = _result(item, {item.net: residual} if reasons else {}, measured,
+                  status="VIOLATED" if reasons else "SATISFIED", reasons=reasons)
+    return res
+
+
+def _return_reference(item: ReturnReference, board, copper, routing):
+    if routing is None:
+        return _result(item, {}, {}, status="UNVERIFIED", reasons=["missing_routing"])
+    ref_layers = set(item.reference_layer_ids) if item.reference_layer_ids else set(board.active_copper_layers)
+    ref_polys = []
+    if copper is not None:
+        ref_polys.extend(
+            obj.geometry for obj in copper
+            if obj.kind == "COPPER" and obj.net == item.reference_net and set(obj.layers).intersection(ref_layers)
+        )
+    for region in board.geometry_regions:
+        if (region.kind == "copper_zone" and region.net == item.reference_net and region.is_filled
+                and (not region.layer_ids or 12 in region.layer_ids or set(region.layer_ids).intersection(ref_layers))):
+            ref_polys.append(region.polygon)
+    solid_plane = any(board.plane_layer_nets.get(l) == item.reference_net for l in ref_layers)
+    has_plane_evidence = bool(ref_polys) or solid_plane
+    ref_union = unary_union(ref_polys) if ref_polys else None
+
+    sig_tracks = [t for t in routing.tracks if t.net in item.signal_nets]
+    split_crossing = 0.0
+    for t in sig_tracks:
+        if ref_union is None:
+            continue
+        seg = LineString([(t.start_x_mm, t.start_y_mm), (t.end_x_mm, t.end_y_mm)])
+        outside = seg.difference(ref_union)
+        split_crossing += outside.length
+
+    sig_vias = [v for v in routing.vias if v.net in item.signal_nets]
+    ref_vias = [v for v in routing.vias if v.net == item.reference_net]
+    max_ret_dist = 0.0
+    missing_return = False
+    bad_vias = []
+    if item.require_return_via and sig_vias:
+        for sv in sig_vias:
+            if not ref_vias:
+                missing_return = True
+                max_ret_dist = float("inf")
+                bad_vias.append(sv.id)
+                continue
+            d = min(hypot(sv.x_mm - rv.x_mm, sv.y_mm - rv.y_mm) for rv in ref_vias)
+            max_ret_dist = max(max_ret_dist, d)
+            if d > item.max_return_via_dist_mm + _EPS:
+                bad_vias.append(sv.id)
+
+    reasons = []
+    residual = 0.0
+    if has_plane_evidence and ref_union is not None and split_crossing > item.max_split_crossing_mm + _EPS:
+        reasons.append("split_plane_crossing")
+        residual = max(residual, split_crossing - item.max_split_crossing_mm)
+    if bad_vias:
+        reasons.append("missing_return_via" if missing_return else "return_via_too_far")
+        residual = max(residual, item.max_return_via_dist_mm if missing_return else (max_ret_dist - item.max_return_via_dist_mm))
+    measured = dict(
+        split_crossing_mm=split_crossing if ref_union is not None else (0.0 if solid_plane else None),
+        max_return_via_dist_mm=None if max_ret_dist == float("inf") else max_ret_dist,
+        signal_via_count=len(sig_vias),
+        reference_via_count=len(ref_vias),
+        has_plane_evidence=has_plane_evidence,
+    )
+    if reasons:
+        res = _result(item, {v: residual for v in (bad_vias or item.signal_nets)}, measured,
+                      status="VIOLATED", reasons=reasons)
+        res.residual_mm = residual
+        return res
+    if not has_plane_evidence:
+        return _result(item, {}, measured, status="UNVERIFIED", reasons=["missing_reference_plane"])
+    return _result(item, {}, measured, status="SATISFIED")
+
+
+def _copper_pour_intent(item: CopperPourIntent, board, copper):
+    if item.polygon_mm and len(item.polygon_mm) >= 3:
+        target = Polygon(item.polygon_mm)
+    elif item.bbox is not None:
+        target = box(*item.bbox.bounds)
+    elif board.board_outline_bbox is not None:
+        target = box(*board.board_outline_bbox.bounds)
+    else:
+        return _result(item, {}, {}, status="UNVERIFIED", reasons=["missing_region"])
+    fills = []
+    if copper is not None:
+        fills.extend(obj.geometry for obj in copper
+                     if obj.kind == "COPPER" and obj.net == item.net
+                     and (12 in item.layer_ids or set(obj.layers).intersection(item.layer_ids)))
+    for region in board.geometry_regions:
+        if (region.kind == "copper_zone" and region.net == item.net and region.is_filled
+                and (12 in item.layer_ids or not region.layer_ids
+                     or set(region.layer_ids).intersection(item.layer_ids))):
+            fills.append(region.polygon)
+    if not fills:
+        res = _result(item, {}, dict(covered_area_mm2=0.0, target_area_mm2=target.area),
+                      status="UNVERIFIED", reasons=["no_filled_copper"])
+        res.evidence_level = "UNFILLED_BOUNDARY"
+        return res
+    covered = unary_union(fills).intersection(target).area
+    measured = dict(covered_area_mm2=covered, target_area_mm2=target.area)
+    if item.min_area_mm2 is not None and covered + 1e-6 < item.min_area_mm2:
+        res = _result(item, {item.net: item.min_area_mm2 - covered}, measured,
+                      status="VIOLATED", reasons=["pour_area_below_min"])
+        return res
+    return _result(item, {}, measured, status="SATISFIED")
+
+
+def _intent_region_shape(board, poses, bodies, refs, target_refs, bbox, polygon_mm, *, pad_mm=0.0):
+    if polygon_mm and len(polygon_mm) >= 3:
+        shape = Polygon(polygon_mm)
+    elif bbox is not None:
+        shape = box(*bbox.bounds)
+    elif target_refs:
+        polys = [bodies[refs[r]] for r in target_refs if r in refs and refs[r] in bodies]
+        shape = unary_union(polys) if polys else Polygon()
+    else:
+        shape = Polygon()
+    if pad_mm > 0 and not shape.is_empty:
+        shape = shape.buffer(pad_mm)
+    return shape
+
+
+def _via_pattern(item: ViaPattern, board, poses, bodies, refs, routing):
+    if routing is None:
+        return _result(item, {}, {}, status="UNVERIFIED", reasons=["missing_routing"])
+    shape = _intent_region_shape(board, poses, bodies, refs, item.target_refs, item.bbox, item.polygon_mm,
+                                 pad_mm=item.max_dist_mm if item.target_refs else 0.0)
+    vias = [v for v in routing.vias if v.net == item.net]
+    if not shape.is_empty:
+        matched = [v for v in vias if shape.distance(Point(v.x_mm, v.y_mm)) <= item.max_dist_mm + _EPS]
+    else:
+        matched = vias
+    measured = dict(observed_count=len(matched), min_vias=item.min_vias, pitch_mm=item.pitch_mm)
+    if len(matched) < item.min_vias:
+        res = _result(item, {item.net: float(item.min_vias - len(matched))}, measured,
+                      status="VIOLATED", reasons=["insufficient_vias"])
+        return res
+    return _result(item, {}, measured, status="SATISFIED")
+
+
+def _shield_boundary(item: ShieldBoundary, board, poses, bodies, refs, routing):
+    if routing is None:
+        return _result(item, {}, {}, status="UNVERIFIED", reasons=["missing_routing"])
+    shape = _intent_region_shape(board, poses, bodies, refs, item.owner_refs, item.bbox, item.polygon_mm)
+    if shape.is_empty:
+        return _result(item, {}, {}, status="UNVERIFIED", reasons=["missing_shield_boundary"])
+    perimeter = shape.boundary
+    reach = max(item.margin_mm + 1.0, item.via_pitch_mm)
+    fence = [v for v in routing.vias if v.net == item.ground_net
+             and perimeter.distance(Point(v.x_mm, v.y_mm)) <= reach + _EPS]
+    guards = [t for t in routing.tracks if t.net == item.ground_net
+              and perimeter.distance(LineString([(t.start_x_mm, t.start_y_mm), (t.end_x_mm, t.end_y_mm)])) <= reach + _EPS]
+    expected_min = max(1, int(perimeter.length / max(item.via_pitch_mm * 1.5, 1.0)))
+    measured = dict(fence_via_count=len(fence), expected_min_vias=expected_min,
+                    guard_trace_count=len(guards), perimeter_mm=perimeter.length)
+    if len(fence) < expected_min:
+        return _result(item, {item.ground_net: float(expected_min - len(fence))}, measured,
+                       status="VIOLATED", reasons=["insufficient_shield_vias"])
+    return _result(item, {}, measured, status="SATISFIED")
+
+
+def _ground_domain(item: GroundDomain, board, poses, bodies, refs, contract):
+    members = [refs[r] for r in item.member_refs]
+    errors = {}
+    reasons = []
+    if item.tie_ref and item.tie_ref not in refs:
+        return _result(item, {}, {}, status="UNVERIFIED", reasons=[f"missing_tie_ref:{item.tie_ref}"])
+    if item.bbox is not None:
+        l, b, r, t = item.bbox.bounds
+        for cid in members:
+            x, y, u, v = bodies[cid].bounds
+            excess = max(l - x, b - y, u - r, v - t)
+            if excess > _EPS:
+                reasons.append("member_outside_domain_bbox")
+                errors[cid] = max(errors.get(cid, 0.0), excess)
+    if item.isolated_from_domains and contract is not None:
+        tie = refs.get(item.tie_ref) if item.tie_ref else None
+        min_gap = float("inf")
+        for other in contract.ground_domains:
+            if other is item or other.domain_name not in item.isolated_from_domains:
+                continue
+            other_tie = refs.get(other.tie_ref) if other.tie_ref else None
+            for m in members:
+                if m == tie:
+                    continue
+                for o in (refs[r] for r in other.member_refs if r in refs):
+                    if o == m or o == tie or o == other_tie:
+                        continue
+                    gap = _edge_distance(bodies[m], bodies[o], "linf_edge")
+                    min_gap = min(min_gap, gap)
+                    if gap + _EPS < item.min_separation_mm:
+                        reasons.append("domain_isolation_violated")
+                        deficit = item.min_separation_mm - gap
+                        errors[m] = max(errors.get(m, 0.0), deficit)
+                        errors[o] = max(errors.get(o, 0.0), deficit)
+        measured = dict(min_domain_separation_mm=None if min_gap == float("inf") else min_gap)
+    else:
+        measured = dict(member_count=len(members))
+    return _result(item, errors, measured, reasons=list(dict.fromkeys(reasons)))
+
+
+def _thermal_relation(item: ThermalRelation, board, poses, bodies, refs, routing):
+    sources = [refs[r] for r in item.heat_source_refs]
+    sensitives = [refs[r] for r in item.sensitive_refs]
+    errors = {}
+    reasons = []
+    min_sep = None
+    if item.min_separation_mm is not None and sensitives:
+        min_sep = float("inf")
+        for h, s in product(sources, sensitives):
+            if h == s:
+                continue
+            gap = _edge_distance(bodies[h], bodies[s], "linf_edge")
+            min_sep = min(min_sep, gap)
+            if gap + _EPS < item.min_separation_mm:
+                reasons.append("thermal_separation_violated")
+                deficit = item.min_separation_mm - gap
+                errors[h] = max(errors.get(h, 0.0), deficit)
+                errors[s] = max(errors.get(s, 0.0), deficit)
+        if min_sep == float("inf"):
+            min_sep = None
+    if item.thermal_zone_bbox is not None:
+        l, b, r, t = item.thermal_zone_bbox.bounds
+        for h in sources:
+            x, y, u, v = bodies[h].bounds
+            excess = max(l - x, b - y, u - r, v - t)
+            if excess > _EPS:
+                reasons.append("heat_source_outside_thermal_zone")
+                errors[h] = max(errors.get(h, 0.0), excess)
+    via_counts = {}
+    if item.min_thermal_vias is not None:
+        if routing is None:
+            res = _result(item, errors, dict(min_separation_mm=min_sep),
+                          status="UNVERIFIED", reasons=[*reasons, "missing_routing"])
+            res.evidence_level = "GEOMETRY_ONLY_NOT_P2_THERMAL"
+            return res
+        for h in sources:
+            zone = box(*item.thermal_zone_bbox.bounds) if item.thermal_zone_bbox else bodies[h].buffer(0.8)
+            count = sum(1 for v in routing.vias
+                        if (not item.thermal_net or v.net == item.thermal_net)
+                        and zone.buffer(0.2).covers(Point(v.x_mm, v.y_mm)))
+            via_counts[h] = count
+            if count < item.min_thermal_vias:
+                reasons.append("insufficient_thermal_vias")
+                errors[h] = max(errors.get(h, 0.0), float(item.min_thermal_vias - count))
+    res = _result(item, errors, dict(min_separation_mm=min_sep, thermal_via_counts=via_counts),
+                  reasons=list(dict.fromkeys(reasons)))
+    res.evidence_level = "GEOMETRY_ONLY_NOT_P2_THERMAL"
+    return res
+
+
+def _height_region(item: HeightRegion, board, poses, bodies, refs):
+    shape = Polygon(item.polygon_mm) if item.polygon_mm else box(*item.bbox.bounds)
+    exempt = {refs[r] for r in item.except_refs if r in refs}
+    errors = {}
+    missing = []
+    heights = {}
+    for comp in board.components:
+        cid = comp.id
+        if cid in exempt or poses[cid].layer != item.layer:
+            continue
+        if not bodies[cid].intersects(shape):
+            continue
+        h = item.component_heights_mm.get(cid)
+        if h is None:
+            h = item.component_heights_mm.get(comp.designator)
+        if h is None:
+            h = comp.body_height_mm
+        if h is None:
+            missing.append(f"missing_component_height:{comp.designator or cid}")
+            continue
+        heights[cid] = h
+        if h > item.max_height_mm + _EPS:
+            errors[cid] = h - item.max_height_mm
+    measured = dict(max_height_mm=item.max_height_mm, observed_heights_mm=heights)
+    if errors:
+        reasons = ["height_limit_exceeded", *missing]
+        return _result(item, errors, measured, status="VIOLATED", reasons=reasons)
+    if missing:
+        return _result(item, {}, measured, status="UNVERIFIED", reasons=missing)
+    return _result(item, {}, measured, status="SATISFIED")
+
+
+def _side_policy(item: SidePolicy, board, poses, bodies, refs):
+    parts = {c.id: c for c in board.components}
+    dynamic = {"TOP", "BOTTOM"} <= set(item.allowed_layers)
+    if dynamic and len(item.comp_refs) > 15:
+        return _result(item, {}, dict(count=len(item.comp_refs), cap=15),
+                       status="CONFLICTED", reasons=["side_policy_cap_exceeded"])
+    errors = {}
+    reasons = []
+    layers_by_ref = {}
+    cids = [refs[r] for r in item.comp_refs]
+    for cid in cids:
+        layers_by_ref[cid] = poses[cid].layer
+        if _is_tht(parts[cid]):
+            reasons.append("tht_component_in_side_policy")
+            errors[cid] = max(errors.get(cid, 0.0), 1e-6)
+        if poses[cid].layer not in item.allowed_layers:
+            reasons.append("layer_not_allowed")
+            errors[cid] = max(errors.get(cid, 0.0), 1e-6)
+        # Verify no overlap against THT components on either side
+        for other_id, other_comp in parts.items():
+            if other_id == cid or not _is_tht(other_comp):
+                continue
+            if bodies[cid].intersection(bodies[other_id]).area > 1e-4:
+                reasons.append("tht_dual_side_overlap")
+                errors[cid] = max(errors.get(cid, 0.0), 1e-6)
+    for other_ref in item.require_same_side_with:
+        other_id = refs[other_ref]
+        layers_by_ref[other_id] = poses[other_id].layer
+        for cid in cids:
+            if poses[cid].layer != poses[other_id].layer:
+                reasons.append("same_side_mismatch")
+                errors[cid] = max(errors.get(cid, 0.0), 1e-6)
+    return _result(item, errors, dict(layers_by_ref=layers_by_ref, bottom_count=sum(
+        1 for cid in cids if poses[cid].layer == "BOTTOM")),
+        reasons=list(dict.fromkeys(reasons)))
+
+
+def primitive_evaluation(intent, board, poses, courtyards, *, copper=None, routing=None, lengths=None, contract=None):
     refs = _refs(board)
     try:
         if isinstance(intent, SpatialRelation):
             return _spatial(intent, board, poses, courtyards, refs)
         if isinstance(intent, SymmetryArray):
             return _array(intent, board, poses, refs)
-        return _region(intent, poses, courtyards, refs, copper)
+        if isinstance(intent, RegionConstraint):
+            return _region(intent, poses, courtyards, refs, copper)
+        if isinstance(intent, CurrentLoop):
+            return _current_loop(intent, board, poses, refs, routing)
+        if isinstance(intent, ElectricalPath):
+            return _electrical_path(intent, poses, refs)
+        if isinstance(intent, PowerBranch):
+            return _power_branch(intent, routing)
+        if isinstance(intent, ReturnReference):
+            return _return_reference(intent, board, copper, routing)
+        if isinstance(intent, CopperPourIntent):
+            return _copper_pour_intent(intent, board, copper)
+        if isinstance(intent, ViaPattern):
+            return _via_pattern(intent, board, poses, courtyards, refs, routing)
+        if isinstance(intent, ShieldBoundary):
+            return _shield_boundary(intent, board, poses, courtyards, refs, routing)
+        if isinstance(intent, GroundDomain):
+            return _ground_domain(intent, board, poses, courtyards, refs, contract)
+        if isinstance(intent, ThermalRelation):
+            return _thermal_relation(intent, board, poses, courtyards, refs, routing)
+        if isinstance(intent, HeightRegion):
+            return _height_region(intent, board, poses, courtyards, refs)
+        if isinstance(intent, SidePolicy):
+            return _side_policy(intent, board, poses, courtyards, refs)
+        return _result(intent, {}, {}, status="UNSUPPORTED", reasons=[f"unsupported_kind:{intent.kind}"])
     except KeyError as exc:
         return _result(intent, {}, {}, status="UNVERIFIED", reasons=[f"unknown_reference:{exc.args[0]}"])
 
@@ -337,7 +797,8 @@ def intent_trace_enabled(contract):
                                                     contract.net_classes) for rule in group))
 
 
-def evaluate_intents(board, contract, placement, poses, bodies, outline, report, copper, target_nets, edge_checks):
+def evaluate_intents(board, contract, placement, poses, bodies, outline, report, copper, target_nets, edge_checks,
+                     *, routing=None, lengths=None):
     """Join independently measured geometry and routing evidence with provenance."""
     if not intent_trace_enabled(contract):
         return
@@ -368,17 +829,37 @@ def evaluate_intents(board, contract, placement, poses, bodies, outline, report,
         emit(result, names, key)
 
     for index, item in enumerate(contract.intents):
-        result = primitive_evaluation(item, board, poses, bodies, copper=copper)
+        result = primitive_evaluation(item, board, poses, bodies, copper=copper, routing=routing,
+                                      lengths=lengths, contract=contract)
         if isinstance(item, SpatialRelation):
             names = item.subject_refs+item.object_refs
         elif isinstance(item, SymmetryArray):
             names = item.members
-        elif result.status == "UNVERIFIED":
+        elif isinstance(item, RegionConstraint):
+            if result.status == "UNVERIFIED":
+                names = item.target_refs
+            else:
+                _, names, owner = _region_scope(item, poses, bodies, refs)
+                if owner:
+                    names.add(owner)
+        elif isinstance(item, CurrentLoop):
+            names = [e.comp_ref for e in item.endpoints]
+        elif isinstance(item, ElectricalPath):
+            names = item.stages
+        elif isinstance(item, PowerBranch):
+            names = [item.source_ref, *item.sink_refs]
+        elif isinstance(item, ViaPattern):
             names = item.target_refs
+        elif isinstance(item, ShieldBoundary):
+            names = item.owner_refs
+        elif isinstance(item, GroundDomain):
+            names = [*item.member_refs, *([item.tie_ref] if item.tie_ref else [])]
+        elif isinstance(item, ThermalRelation):
+            names = [*item.heat_source_refs, *item.sensitive_refs]
+        elif isinstance(item, SidePolicy):
+            names = [*item.comp_refs, *item.require_same_side_with]
         else:
-            _, names, owner = _region_scope(item, poses, bodies, refs)
-            if owner:
-                names.add(owner)
+            names = result.violated_refs
         emit(result, names, evaluation_id(item, index))
 
     for index, item in enumerate(contract.spatial_locks):
@@ -419,9 +900,22 @@ def evaluate_intents(board, contract, placement, poses, bodies, outline, report,
               or sample.polarity_crossings or sample.bypass_violations or sample.same_layer_copper_conflicts):
             status, bad = "VIOLATED", [refs.get(i, i) for i in names]
         elif item.max_skew_mm is not None:
-            status, reasons = "PARTIALLY_SATISFIED", ["skew_unverified"]
-        legacy(item, "diff_pair", names, evaluation_id(item, 0), bad,
-               sample.model_dump(mode="json") if sample else {}, status, reasons)
+            if sample.skew_mm is None:
+                status, reasons = "UNVERIFIED", ["missing_diff_pair_length"]
+            elif not sample.skew_pass:
+                status, bad, reasons = "VIOLATED", [refs.get(i, i) for i in names], ["diff_pair_skew_exceeded"]
+            else:
+                status = "SATISFIED"
+        result = _result(item, {}, sample.model_dump(mode="json") if sample else {},
+                         kind="diff_pair", status=status, reasons=reasons)
+        result.violated_refs = sorted(set(bad))
+        if bad and not status:
+            result.status = "VIOLATED"
+        if "diff_pair_skew_exceeded" in reasons and sample and sample.skew_mm is not None and item.max_skew_mm is not None:
+            result.residual_mm = max(0.0, sample.skew_mm - item.max_skew_mm)
+        else:
+            result.residual_mm = None
+        emit(result, names, evaluation_id(item, 0))
 
     for item in contract.module_groups:
         drift = [d for d in report.rigid_drift_violations if d.get("pack_id") == item.pack_id]

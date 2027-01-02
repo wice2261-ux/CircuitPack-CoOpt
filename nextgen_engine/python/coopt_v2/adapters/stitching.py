@@ -2,7 +2,7 @@
 
 import re
 from collections import defaultdict
-from math import ceil, dist, floor, inf
+from math import ceil, cos, dist, floor, inf, radians, sin
 
 from shapely import LineString, Point, Polygon, box, prepare
 from shapely.ops import polylabel, unary_union
@@ -340,3 +340,258 @@ def insert_crystal_guards(stream, index, board, placement, routing, contract=Non
                 continue
             segments.extend((layer, width, p, q) for p, q in _join(a, b, side, zone))
     return _emit(stream, index, routing, layout, points, prefix="cpco_cg_v_", segments=segments)
+
+
+def _has_p1_via_intents(contract) -> bool:
+    if contract is None or not getattr(contract, "intents", None):
+        return False
+    return bool(
+        contract.return_references
+        or contract.via_patterns
+        or contract.shield_boundaries
+        or any(tr.min_thermal_vias for tr in contract.thermal_relations)
+    )
+
+
+def _p1_via_spacing(layout) -> float:
+    return max(0.5, layout.dia + layout.drill_gap + 0.05)
+
+
+def _find_nearby_via(layout, cx, cy, max_dist, existing, min_spacing):
+    """Find the closest legal via center within max_dist of (cx, cy)."""
+    base_r = max(min_spacing, layout.dia + layout.drill_gap + 0.02)
+    radii = []
+    r = base_r
+    while r <= max_dist + 1e-6:
+        radii.append(min(r, max_dist))
+        r += max(0.25, (max_dist - base_r) / 6.0) if max_dist > base_r else 1.0
+    if not radii:
+        radii = [max_dist]
+    for radius in radii:
+        steps = max(8, ceil(2 * 3.14159 * radius / max(0.4, min_spacing * 0.5)))
+        steps = min(steps, 36)
+        for k in range(steps):
+            ang = 2 * 3.141592653589793 * k / steps
+            xy = (cx + radius * cos(ang), cy + radius * sin(ang))
+            pt = Point(xy)
+            if layout.via_zone.covers(pt) and all(dist(xy, p) >= min_spacing for p in existing):
+                return xy
+    return None
+
+
+def _region_polygon_for_refs(board, poses, refs_map, target_refs, bbox, polygon_mm, *, pad_mm=0.0):
+    from .._geometry import courtyard_world
+    if polygon_mm and len(polygon_mm) >= 3:
+        shape = Polygon(polygon_mm)
+    elif bbox is not None:
+        shape = box(*bbox.bounds)
+    elif target_refs:
+        polys = []
+        comp_map = {c.id: c for c in board.components}
+        for ref in target_refs:
+            cid = refs_map.get(ref, ref)
+            if cid in comp_map and cid in poses:
+                polys.append(courtyard_world(comp_map[cid], poses[cid]))
+        shape = unary_union(polys) if polys else Polygon()
+    else:
+        shape = Polygon()
+    if pad_mm > 0 and not shape.is_empty:
+        shape = shape.buffer(pad_mm)
+    return shape
+
+
+def generate_p1_vias(board, placement, routing, contract=None):
+    """Pure-routing generator for P1 return vias, via patterns, shield fences, and thermal vias.
+
+    Returns (new_vias, new_tracks) without requiring an .epcb2 RecordStream.
+    """
+    if not _has_p1_via_intents(contract):
+        return [], []
+    board = board.with_placed_regions(placement, contract)
+    poses = _poses(board, placement)
+    refs_map = {c.designator: c.id for c in board.components} | {c.id: c.id for c in board.components}
+    all_vias = list(routing.vias)
+    all_tracks = list(routing.tracks)
+    new_vias: list[ViaV2] = []
+    new_tracks: list[TrackV2] = []
+    existing_ids = {v.id for v in all_vias} | {t.id for t in all_tracks}
+    seq = 0
+
+    def next_id(prefix: str) -> str:
+        nonlocal seq
+        seq += 1
+        while f"{prefix}{seq}" in existing_ids:
+            seq += 1
+        vid = f"{prefix}{seq}"
+        existing_ids.add(vid)
+        return vid
+
+    def get_layout(net: str):
+        working = routing.model_copy(update={"vias": all_vias, "tracks": all_tracks})
+        return _layout(board, poses, working, contract, net)
+
+    # 1. ReturnReference companion ground vias for layer-transition signal vias
+    for rr in contract.return_references:
+        if not rr.require_return_via:
+            continue
+        layout = get_layout(rr.reference_net)
+        if not layout or layout.via_zone.is_empty:
+            continue
+        min_spacing = _p1_via_spacing(layout)
+        ref_pts = [(v.x_mm, v.y_mm) for v in all_vias if v.net == rr.reference_net]
+        sig_vias = [v for v in all_vias if v.net in rr.signal_nets]
+        for sv in sig_vias:
+            if any(dist((sv.x_mm, sv.y_mm), rp) <= rr.max_return_via_dist_mm + 1e-9 for rp in ref_pts):
+                continue
+            xy = _find_nearby_via(layout, sv.x_mm, sv.y_mm, rr.max_return_via_dist_mm, ref_pts, min_spacing)
+            if xy is None:
+                continue
+            via = ViaV2(id=next_id("cpco_rv_"), net=rr.reference_net, x_mm=xy[0], y_mm=xy[1],
+                        diameter_mm=layout.dia, drill_mm=layout.drill)
+            all_vias.append(via)
+            new_vias.append(via)
+            ref_pts.append(xy)
+
+    # 2. ViaPattern arrays
+    for vp in contract.via_patterns:
+        layout = get_layout(vp.net)
+        if not layout or layout.via_zone.is_empty:
+            continue
+        target = _region_polygon_for_refs(board, poses, refs_map, vp.target_refs, vp.bbox, vp.polygon_mm, pad_mm=0.6)
+        zone = target.intersection(layout.via_zone) if not target.is_empty else layout.via_zone
+        if zone.is_empty:
+            continue
+        prepare(zone)
+        min_spacing = max(_p1_via_spacing(layout), min(vp.pitch_mm, _p1_via_spacing(layout)))
+        pitch = max(vp.pitch_mm, _p1_via_spacing(layout))
+        placed = [(v.x_mm, v.y_mm) for v in all_vias if v.net == vp.net]
+        added_here = 0
+        x0, y0, x1, y1 = zone.bounds
+        nx = max(1, floor((x1 - x0) / pitch) + 1)
+        ny = max(1, floor((y1 - y0) / pitch) + 1)
+        xs = [x0 + i * pitch for i in range(nx)] if nx > 1 else [(x0 + x1) / 2]
+        ys = [y0 + j * pitch for j in range(ny)] if ny > 1 else [(y0 + y1) / 2]
+        for x in xs:
+            for y in ys:
+                if added_here >= _MAX_STITCHES:
+                    break
+                pt = Point(x, y)
+                if zone.covers(pt) and all(dist((x, y), p) >= min_spacing for p in placed):
+                    via = ViaV2(id=next_id("cpco_vp_"), net=vp.net, x_mm=x, y_mm=y,
+                                diameter_mm=layout.dia, drill_mm=layout.drill)
+                    all_vias.append(via)
+                    new_vias.append(via)
+                    placed.append((x, y))
+                    added_here += 1
+        if added_here < vp.min_vias:
+            for part in sorted(polygon_parts(zone), key=lambda p: -p.area):
+                if added_here >= vp.min_vias:
+                    break
+                cx, cy = part.representative_point().coords[0]
+                for _ in range(vp.min_vias - added_here):
+                    xy = _find_nearby_via(layout, cx, cy, max(vp.max_dist_mm, pitch * 2), placed, _p1_via_spacing(layout))
+                    if xy is None:
+                        break
+                    if not target.is_empty and not target.buffer(0.5).covers(Point(xy)):
+                        continue
+                    via = ViaV2(id=next_id("cpco_vp_"), net=vp.net, x_mm=xy[0], y_mm=xy[1],
+                                diameter_mm=layout.dia, drill_mm=layout.drill)
+                    all_vias.append(via)
+                    new_vias.append(via)
+                    placed.append(xy)
+                    added_here += 1
+
+    # 3. ShieldBoundary fence vias + optional guard trace
+    for sb in contract.shield_boundaries:
+        layout = get_layout(sb.ground_net)
+        if not layout or layout.via_zone.is_empty:
+            continue
+        target = _region_polygon_for_refs(board, poses, refs_map, sb.owner_refs, sb.bbox, sb.polygon_mm)
+        if target.is_empty:
+            continue
+        offset = max(sb.margin_mm, layout.dia / 2 + layout.gap + 0.08)
+        spacing = max(layout.dia + layout.drill_gap + 0.15, min(sb.via_pitch_mm, layout.dia + layout.drill_gap + 0.15))
+        pitch = max(sb.via_pitch_mm, spacing)
+        existing_pts = [(v.x_mm, v.y_mm) for v in all_vias if v.net == sb.ground_net]
+        ring = []
+        for side, candidates in _perimeter(target.bounds, offset, pitch):
+            for xy in candidates:
+                if layout.via_zone.covers(Point(xy)) and all(dist(xy, p) >= spacing for p in existing_pts):
+                    via = ViaV2(id=next_id("cpco_sb_v_"), net=sb.ground_net, x_mm=xy[0], y_mm=xy[1],
+                                diameter_mm=layout.dia, drill_mm=layout.drill)
+                    all_vias.append(via)
+                    new_vias.append(via)
+                    existing_pts.append(xy)
+                    ring.append((side, xy))
+                    break
+        if sb.guard_trace and len(ring) >= 2:
+            width = min(0.254, board.default_track_width_mm)
+            guard_layers = [l for l in (sb.layer_ids or [1]) if l in board.active_copper_layers and l != 12]
+            if not guard_layers:
+                guard_layers = [board.active_copper_layers[0]]
+            for layer in guard_layers[:1]:
+                gz = layout.safe_zone(width / 2, layer).difference(target.buffer(width / 2 + layout.gap))
+                prepare(gz)
+                for i, (side, a) in enumerate(ring):
+                    other, b = ring[(i + 1) % len(ring)]
+                    if len(ring) == 2 and i:
+                        continue
+                    if (other - side) % 4 == 2 or dist(a, b) > max(2.6, pitch * 1.8):
+                        continue
+                    for p, q in _join(a, b, side, gz):
+                        trk = TrackV2(id=next_id("cpco_sb_t_"), net=sb.ground_net, layer_id=layer, width_mm=width,
+                                      start_x_mm=p[0], start_y_mm=p[1], end_x_mm=q[0], end_y_mm=q[1])
+                        all_tracks.append(trk)
+                        new_tracks.append(trk)
+
+    # 4. ThermalRelation thermal vias
+    for tr in contract.thermal_relations:
+        if not tr.min_thermal_vias:
+            continue
+        t_net = tr.thermal_net or _ground(board)[0]
+        if not t_net:
+            continue
+        layout = get_layout(t_net)
+        if not layout or layout.via_zone.is_empty:
+            continue
+        min_spacing = _p1_via_spacing(layout)
+        placed = [(v.x_mm, v.y_mm) for v in all_vias if v.net == t_net]
+        for ref in tr.heat_source_refs:
+            target = _region_polygon_for_refs(board, poses, refs_map, [ref], tr.thermal_zone_bbox, [], pad_mm=0.8)
+            zone = target.intersection(layout.via_zone) if not target.is_empty else layout.via_zone
+            if zone.is_empty:
+                continue
+            cx, cy = zone.representative_point().coords[0]
+            count = sum(1 for p in placed if zone.buffer(0.2).covers(Point(p)))
+            for _ in range(max(0, tr.min_thermal_vias - count)):
+                xy = _find_nearby_via(layout, cx, cy, max(3.0, min_spacing * tr.min_thermal_vias), placed, min_spacing)
+                if xy is None:
+                    break
+                via = ViaV2(id=next_id("cpco_th_"), net=t_net, x_mm=xy[0], y_mm=xy[1],
+                            diameter_mm=layout.dia, drill_mm=layout.drill)
+                all_vias.append(via)
+                new_vias.append(via)
+                placed.append(xy)
+
+    return new_vias, new_tracks
+
+
+def insert_p1_via_patterns(stream, index, board, placement, routing, contract=None):
+    """Materialize P1 return vias, via patterns, shield fences, and thermal vias into .epcb2."""
+    new_vias, new_tracks = generate_p1_vias(board, placement, routing, contract)
+    if not new_vias and not new_tracks:
+        return 0
+    records = [r for r in stream.section_records(index) if not (
+        r.kind == "TEARDROP" and r.id.startswith("cpco_td_") and not r.payload.get("locked"))]
+    native = RecordStream(records)
+    used = {r.id for r in records}
+    apply_routing_to_epcb2(
+        native,
+        RoutingResult(engine_name="p1_via_patterns",
+                      tracks=[t.model_dump() for t in new_tracks],
+                      vias=[v.model_dump() for v in new_vias]),
+    )
+    stream.insert_records(index, [(r.header, r.payload) for r in native.records if r.id not in used])
+    routing.tracks.extend(new_tracks)
+    routing.vias.extend(new_vias)
+    return len(new_tracks) + len(new_vias)

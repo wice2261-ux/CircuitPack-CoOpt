@@ -2,6 +2,8 @@
 from itertools import pairwise, product
 from math import ceil, floor
 
+from shapely.geometry import Polygon
+
 from .._geometry import courtyard_world
 from ..intent_geometry import direction, facing_vector, pitch_bounds, reflected, sensitive_offset, slots
 from .packing import component_gaps, keepins
@@ -168,7 +170,174 @@ def _relation(model, p, refs, components, poses, xy, rotations, rects, scale, pa
                 constrain(p, [step-side*(xy[i][axis]-xy[j][axis])])
 
 
-def primitive_terms(model, request, original, base, layers, xy, rotations, outline, refs, scale, pad_offsets):
+def _ep_point(model, ep, refs, components, poses, xy, rotations, scale, pad_offsets, is_bottom=None):
+    cid = refs[ep.comp_ref]
+    comp = components[cid]
+    pads = [
+        pad for pad in comp.pads
+        if (not ep.pin or ep.pin in (pad.pad_number, pad.pad_id))
+        and (not ep.net or pad.net == ep.net)
+    ]
+    if not pads:
+        return xy[cid], cid
+    pad = pads[0]
+    if is_bottom is not None and cid in is_bottom:
+        top_pose = poses[cid].model_copy(update={"layer": "TOP"})
+        bot_pose = poses[cid].model_copy(update={"layer": "BOTTOM"})
+        top_off = pad_offsets(pad, top_pose, scale)
+        bot_off = pad_offsets(pad, bot_pose, scale)
+        pt = []
+        for d, v in enumerate(xy[cid]):
+            coord = model.new_int_var(-10**9, 10**9, "loop_pad")
+            t_off = _select(rotations[cid], [c[d] for c in top_off])
+            b_off = _select(rotations[cid], [c[d] for c in bot_off])
+            model.add(coord == v + t_off).only_enforce_if(is_bottom[cid].Not())
+            model.add(coord == v + b_off).only_enforce_if(is_bottom[cid])
+            pt.append(coord)
+        return tuple(pt), cid
+    offsets = pad_offsets(pad, poses[cid], scale)
+    return tuple(v + _select(rotations[cid], col) for v, col in zip(xy[cid], zip(*offsets))), cid
+
+
+def _side_literal(model, cid, layer, layers, is_bottom):
+    """Return literal list enforcing cid is on `layer`, or None if impossible."""
+    if is_bottom is not None and cid in is_bottom:
+        return [is_bottom[cid]] if layer == "BOTTOM" else [is_bottom[cid].Not()]
+    return [] if layers[cid] == layer else None
+
+
+def _current_loop(model, loop, refs, components, poses, layers, xy, rotations, scale, pad_offsets,
+                  constrain, maximum, costs, is_bottom=None):
+    """Strictly linear pad-pair L1 perimeter, X/Y span, and same-side preference. NO dx*dy."""
+    pts = []
+    cids = []
+    for ep in loop.endpoints:
+        pt, cid = _ep_point(model, ep, refs, components, poses, xy, rotations, scale, pad_offsets, is_bottom)
+        pts.append(pt)
+        cids.append(cid)
+    xs = [p[0] for p in pts]
+    ys = [p[1] for p in pts]
+    min_x = model.new_int_var(-10**9, 10**9, "loop_min_x")
+    max_x = model.new_int_var(-10**9, 10**9, "loop_max_x")
+    min_y = model.new_int_var(-10**9, 10**9, "loop_min_y")
+    max_y = model.new_int_var(-10**9, 10**9, "loop_max_y")
+    model.add_min_equality(min_x, xs)
+    model.add_max_equality(max_x, xs)
+    model.add_min_equality(min_y, ys)
+    model.add_max_equality(max_y, ys)
+    span_x = max_x - min_x
+    span_y = max_y - min_y
+    if loop.max_span_x_mm is not None:
+        constrain(loop, [span_x - floor(loop.max_span_x_mm * scale)])
+    if loop.max_span_y_mm is not None:
+        constrain(loop, [span_y - floor(loop.max_span_y_mm * scale)])
+    edges = [(pts[i], pts[(i + 1) % len(pts)]) for i in range(len(pts))]
+    l1_terms = []
+    for a, b in edges:
+        dx = maximum(a[0] - b[0], b[0] - a[0])
+        dy = maximum(a[1] - b[1], b[1] - a[1])
+        l1_terms.append(dx + dy)
+    loop_l1 = sum(l1_terms)
+    if loop.max_loop_l1_mm is not None:
+        constrain(loop, [loop_l1 - floor(loop.max_loop_l1_mm * scale)])
+    weight = max(1, min(loop.net_priority_boost, 20))
+    costs.append(weight * (loop_l1 + span_x + span_y))
+    if loop.prefer_same_side and is_bottom is not None:
+        unique = list(dict.fromkeys(cids))
+        for a, b in pairwise(unique):
+            if a in is_bottom and b in is_bottom:
+                diff = model.new_bool_var("loop_diff_side")
+                model.add(is_bottom[a] != is_bottom[b]).only_enforce_if(diff)
+                model.add(is_bottom[a] == is_bottom[b]).only_enforce_if(diff.Not())
+                costs.append(weight * 50 * scale * diff)
+            elif a in is_bottom:
+                fixed_b = 1 if layers[b] == "BOTTOM" else 0
+                costs.append(weight * 50 * scale * (1 - is_bottom[a] if fixed_b else is_bottom[a]))
+            elif b in is_bottom:
+                fixed_a = 1 if layers[a] == "BOTTOM" else 0
+                costs.append(weight * 50 * scale * (1 - is_bottom[b] if fixed_a else is_bottom[b]))
+
+
+def _electrical_path_scaled(model, path, refs, xy, scale, constrain, maximum, costs):
+    stages = [refs[r] for r in path.stages]
+    axis_idx, sign = direction(path.axis) if path.axis else (None, 1)
+    step = ceil(0.1 * scale)
+    total = []
+    for a, b in pairwise(stages):
+        dx = maximum(xy[b][0] - xy[a][0], xy[a][0] - xy[b][0])
+        dy = maximum(xy[b][1] - xy[a][1], xy[a][1] - xy[b][1])
+        gap = dx + dy
+        total.append(gap)
+        if axis_idx is not None:
+            constrain(path, [step - sign * (xy[b][axis_idx] - xy[a][axis_idx])])
+        if path.max_stage_gap_mm is not None:
+            constrain(path, [gap - floor(path.max_stage_gap_mm * scale)])
+    if path.max_total_l1_mm is not None:
+        constrain(path, [sum(total) - floor(path.max_total_l1_mm * scale)])
+    costs.append(2 * sum(total))
+
+
+def _thermal_relation(model, rule, refs, rects, scale, constrain, maximum):
+    sources = [refs[r] for r in rule.heat_source_refs if r in refs]
+    sensitives = [refs[r] for r in rule.sensitive_refs if r in refs]
+    if rule.min_separation_mm is not None and sensitives:
+        sep = ceil(rule.min_separation_mm * scale)
+        for h, s in product(sources, sensitives):
+            if h == s:
+                continue
+            constrain(rule, [sep - maximum(*_gaps(rects[h], rects[s]))])
+    if rule.thermal_zone_bbox is not None:
+        region = tuple(round(v * scale) for v in rule.thermal_zone_bbox.bounds)
+        for h in sources:
+            constrain(rule, _contain(rects[h], region))
+
+
+def _ground_domain(model, domain, all_domains, refs, rects, scale, constrain, maximum):
+    members = [refs[r] for r in domain.member_refs if r in refs]
+    if domain.bbox is not None:
+        region = tuple(round(v * scale) for v in domain.bbox.bounds)
+        for m in members:
+            constrain(domain, _contain(rects[m], region))
+    if domain.isolated_from_domains:
+        sep = ceil(domain.min_separation_mm * scale)
+        tie = refs.get(domain.tie_ref) if domain.tie_ref else None
+        for other in all_domains:
+            if other is domain or other.domain_name not in domain.isolated_from_domains:
+                continue
+            other_tie = refs.get(other.tie_ref) if other.tie_ref else None
+            for m in members:
+                if m == tie:
+                    continue
+                for o in (refs[r] for r in other.member_refs if r in refs):
+                    if o == m or o == other_tie or o == tie:
+                        continue
+                    constrain(domain, [sep - maximum(*_gaps(rects[m], rects[o]))])
+
+
+def _height_region(model, region, refs, components, layers, rects, scale, constrain, maximum, is_bottom=None):
+    shape = Polygon(region.polygon_mm).bounds if region.polygon_mm else region.bbox.bounds
+    envelope = tuple(round(v * scale) for v in shape)
+    exempt = {refs[r] for r in region.except_refs if r in refs}
+    for cid, comp in components.items():
+        if cid in exempt or cid not in rects:
+            continue
+        active = _side_literal(model, cid, region.layer, layers, is_bottom)
+        if active is None:
+            continue
+        canonical = refs.get(cid, cid)
+        height = region.component_heights_mm.get(canonical)
+        if height is None:
+            height = region.component_heights_mm.get(comp.designator)
+        if height is None:
+            height = comp.body_height_mm
+        if height is None or height <= region.max_height_mm + 1e-9:
+            continue
+        # Boundary contact counts as an intersection in Shapely audit.
+        constrain(region, [1 - maximum(*_gaps(rects[cid], envelope))], active)
+
+
+def primitive_terms(model, request, original, base, layers, xy, rotations, outline, refs, scale, pad_offsets,
+                    *, is_bottom=None):
     board, contract = request.board, request.contract
     costs = []
     components = {c.id: c for c in board.components}
@@ -180,10 +349,25 @@ def primitive_terms(model, request, original, base, layers, xy, rotations, outli
             pose.angle_deg = base[i].angle_deg
             xy[i] = round(base[i].x_mm*scale), round(base[i].y_mm*scale)
             rotations[i] = (1, 0, 0, 0)
-        l, b, r, t = courtyard_world(components[i], pose).bounds
-        variants = ((l, b, r, t), (-t, l, -b, r), (-r, -t, -l, -b), (b, -r, t, -l))
-        rects[i] = tuple(xy[i][j % 2]+_select(rotations[i], [round(v[j]*scale) for v in variants])
-                         for j in range(4))
+        if is_bottom is not None and i in is_bottom:
+            top_b = courtyard_world(components[i], pose.model_copy(update={"layer": "TOP"})).bounds
+            bot_b = courtyard_world(components[i], pose.model_copy(update={"layer": "BOTTOM"})).bounds
+            tv = (top_b, (-top_b[3], top_b[0], -top_b[1], top_b[2]),
+                  (-top_b[2], -top_b[3], -top_b[0], -top_b[1]), (top_b[1], -top_b[2], top_b[3], -top_b[0]))
+            bv = (bot_b, (-bot_b[3], bot_b[0], -bot_b[1], bot_b[2]),
+                  (-bot_b[2], -bot_b[3], -bot_b[0], -bot_b[1]), (bot_b[1], -bot_b[2], bot_b[3], -bot_b[0]))
+            rect = []
+            for j in range(4):
+                edge = model.new_int_var(-10**9, 10**9, "dyn_bound")
+                model.add(edge == xy[i][j % 2] + _select(rotations[i], [round(v[j]*scale) for v in tv])).only_enforce_if(is_bottom[i].Not())
+                model.add(edge == xy[i][j % 2] + _select(rotations[i], [round(v[j]*scale) for v in bv])).only_enforce_if(is_bottom[i])
+                rect.append(edge)
+            rects[i] = tuple(rect)
+        else:
+            l, b, r, t = courtyard_world(components[i], pose).bounds
+            variants = ((l, b, r, t), (-t, l, -b, r), (-r, -t, -l, -b), (b, -r, t, -l))
+            rects[i] = tuple(xy[i][j % 2]+_select(rotations[i], [round(v[j]*scale) for v in variants])
+                             for j in range(4))
 
     def maximum(*values):
         result = model.new_int_var(-10**9, 10**9, "maximum")
@@ -211,4 +395,17 @@ def primitive_terms(model, request, original, base, layers, xy, rotations, outli
     for p in contract.spatial_relations:
         _relation(model, p, refs, components, poses, xy, rotations, rects, scale, pad_offsets,
                   constrain, maximum, costs)
+    for loop in contract.current_loops:
+        _current_loop(model, loop, refs, components, poses, layers, xy, rotations, scale, pad_offsets,
+                      constrain, maximum, costs, is_bottom=is_bottom)
+    for path in contract.electrical_paths:
+        _electrical_path_scaled(model, path, refs, xy, scale, constrain, maximum, costs)
+    for rule in contract.thermal_relations:
+        _thermal_relation(model, rule, refs, rects, scale, constrain, maximum)
+    all_domains = contract.ground_domains
+    for domain in all_domains:
+        _ground_domain(model, domain, all_domains, refs, rects, scale, constrain, maximum)
+    for region in contract.height_regions:
+        _height_region(model, region, refs, components, layers, rects, scale, constrain, maximum,
+                       is_bottom=is_bottom)
     return costs

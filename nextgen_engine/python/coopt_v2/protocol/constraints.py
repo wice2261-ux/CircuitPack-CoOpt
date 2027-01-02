@@ -6,7 +6,12 @@ from typing import Any, Literal
 from pydantic import Field, model_validator
 
 from .consistency import LengthMetricKind
-from .intents import IntentMeta, IntentPrimitive, IntentStrength, RegionConstraint, SpatialRelation, SymmetryArray
+from .intents import (
+    CopperPourIntent, CurrentLoop, ElectricalPath, GroundDomain, HeightRegion,
+    IntentMeta, IntentPrimitive, IntentStrength, PowerBranch, RegionConstraint,
+    ReturnReference, ShieldBoundary, SidePolicy, SpatialRelation, SymmetryArray,
+    ThermalRelation, ViaPattern,
+)
 from .rules import LayerOperationPolicyV2, ManufacturingProfileV2, RunPolicyV2
 from .board import BBox2D, ProtocolModel, Side
 
@@ -274,6 +279,50 @@ class Contractv2(ProtocolModel):
     @property
     def region_constraints(self) -> list[RegionConstraint]:
         return [item for item in self.intents if isinstance(item, RegionConstraint)]
+
+    @property
+    def current_loops(self) -> list[CurrentLoop]:
+        return [item for item in self.intents if isinstance(item, CurrentLoop)]
+
+    @property
+    def electrical_paths(self) -> list[ElectricalPath]:
+        return [item for item in self.intents if isinstance(item, ElectricalPath)]
+
+    @property
+    def power_branches(self) -> list[PowerBranch]:
+        return [item for item in self.intents if isinstance(item, PowerBranch)]
+
+    @property
+    def return_references(self) -> list[ReturnReference]:
+        return [item for item in self.intents if isinstance(item, ReturnReference)]
+
+    @property
+    def copper_pour_intents(self) -> list[CopperPourIntent]:
+        return [item for item in self.intents if isinstance(item, CopperPourIntent)]
+
+    @property
+    def via_patterns(self) -> list[ViaPattern]:
+        return [item for item in self.intents if isinstance(item, ViaPattern)]
+
+    @property
+    def shield_boundaries(self) -> list[ShieldBoundary]:
+        return [item for item in self.intents if isinstance(item, ShieldBoundary)]
+
+    @property
+    def ground_domains(self) -> list[GroundDomain]:
+        return [item for item in self.intents if isinstance(item, GroundDomain)]
+
+    @property
+    def thermal_relations(self) -> list[ThermalRelation]:
+        return [item for item in self.intents if isinstance(item, ThermalRelation)]
+
+    @property
+    def height_regions(self) -> list[HeightRegion]:
+        return [item for item in self.intents if isinstance(item, HeightRegion)]
+
+    @property
+    def side_policies(self) -> list[SidePolicy]:
+        return [item for item in self.intents if isinstance(item, SidePolicy)]
 
     def with_length_budget(self, source: TypedEndpointRef, target: TypedEndpointRef,
                            max_routed_len_mm: float, *, max_dist_mm: float | None = None,

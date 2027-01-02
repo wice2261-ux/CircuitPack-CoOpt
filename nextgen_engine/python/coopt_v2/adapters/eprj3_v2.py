@@ -941,8 +941,8 @@ def writeback_v2(pcb_path, placement: PlacementPlanV2, routing: RoutingResultV2,
 
     # Work on a private inventory so later passes see every surviving obstacle
     # and newly generated primitive, without changing the solver's result.
-    if enable_crystal_guard or enable_stitch_vias or stale:
-        from .stitching import insert_crystal_guards, insert_stitching_vias
+    if enable_crystal_guard or enable_stitch_vias or stale or (contract and getattr(contract, "intents", None)):
+        from .stitching import insert_crystal_guards, insert_p1_via_patterns, insert_stitching_vias
 
         retained = stream.active_records(index)
         active = {r.id for r in retained}
@@ -968,6 +968,8 @@ def writeback_v2(pcb_path, placement: PlacementPlanV2, routing: RoutingResultV2,
             added += insert_crystal_guards(stream, index, board, placement, routing, contract)
         if requested and enable_stitch_vias:
             added += insert_stitching_vias(stream, index, board, placement, routing, contract)
+        if requested and contract and getattr(contract, "intents", None):
+            added += insert_p1_via_patterns(stream, index, board, placement, routing, contract)
         if added and not (clear_unlocked_fills or changed or stale):
             clear_fills()
     stream.records[:] = [r for r in stream.records if not (

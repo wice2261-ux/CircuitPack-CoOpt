@@ -258,7 +258,7 @@ def test_legacy_evidence_opt_in_and_skew_status():
     contract = Contractv2(schema_version="2.1", diff_pairs=[dict(
         intent_id="skew", name="bus", positive_net="p", negative_net="n", max_skew_mm=.2,
     )])
-    assert evaluation(audit_board_v2(board, contract=contract), "skew").status == "PARTIALLY_SATISFIED"
+    assert evaluation(audit_board_v2(board, contract=contract), "skew").status == "UNVERIFIED"
 
 
 @pytest.mark.parametrize("metric,budget,expected", [

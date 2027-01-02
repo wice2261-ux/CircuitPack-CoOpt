@@ -59,11 +59,12 @@ def _pad_offsets(pad, pose, scale):
     return ((a, b), (-b, a), (-a, -b), (b, -a))
 
 
-def placement_intent_terms(model, request, original, base, layers, xy, rotations, outline, scale):
+def placement_intent_terms(model, request, original, base, layers, xy, rotations, outline, scale,
+                           *, is_bottom=None):
     if not (request.contract.intents or request.contract.component_keepouts):
         return []
     return primitive_terms(model, request, original, base, layers, xy, rotations, outline,
-                           component_refs(request.board), scale, _pad_offsets)
+                           component_refs(request.board), scale, _pad_offsets, is_bottom=is_bottom)
 
 
 def _orientation_terms(model, request, poses, rotations, xy, positions, offsets, scale):

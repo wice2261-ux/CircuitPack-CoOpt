@@ -9,7 +9,7 @@ import sys
 
 import pytest
 
-from coopt_v2.query import EngineeringSession, P0C_TOOL_NAMES, QueryResult
+from coopt_v2.query import EngineeringSession, P0C_TOOL_NAMES, P1_TOOL_NAMES, QueryResult
 from cpco import cli
 from cpco.orchestrator import CoOptReport
 
@@ -64,7 +64,8 @@ def test_all_p0_tools_stdio_read_only(project):
     replies = [json.loads(line) for line in proc.stdout.splitlines()]
     assert [r["id"] for r in replies] == list(range(len(calls) + 2))
     names = tuple(t["name"] for t in replies[1]["result"]["tools"])
-    assert names == P0C_TOOL_NAMES == tuple(dict.fromkeys(name for name, _ in calls))
+    assert names == P1_TOOL_NAMES
+    assert P0C_TOOL_NAMES == tuple(dict.fromkeys(name for name, _ in calls))
     results = []
     for call, reply in zip(calls, replies[2:], strict=True):
         assert not reply["result"]["isError"], (call, reply)
@@ -74,7 +75,9 @@ def test_all_p0_tools_stdio_read_only(project):
     assert len({r.contract_digest for r in results}) == 1
     assert results[1] == results[-1]
     capabilities = results[0].data["capabilities"]
-    for name in ("analyze_domain", "plan_eco", "EcoRequest", "controlled_impedance", "thermal", "STEP"):
+    for name in ("analyze_domain", "plan_eco", "EcoRequest"):
+        assert capabilities[name]["status"] == "SUPPORTED"
+    for name in ("controlled_impedance", "thermal", "STEP"):
         assert name not in names and capabilities[name]["status"] == "UNSUPPORTED"
     assert "candidate_regions" in results[3].data and "candidate_sites" in results[4].data
     assert results[6].data["out_of_board_comps"]

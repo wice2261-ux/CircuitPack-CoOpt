@@ -194,6 +194,80 @@ def _intervals(model, bounds, limit):
     return intervals
 
 
+def _is_tht_component(comp) -> bool:
+    return any(p.is_through_hole or p.hole_mm > 0 or p.layer_id == 11 for p in comp.pads)
+
+
+def _constrain_geometry_dynamic(model, bounds, layers, is_bottom, components, obstacles, limit, frozen):
+    """Side-aware 2D non-overlap with optional intervals for dynamic SMD parts and dual-side THT."""
+    side_items = {"TOP": [], "BOTTOM": []}
+    opt_intervals = {}
+    static_intervals = {}
+    groups = defaultdict(list)
+
+    def include(side, rect, item):
+        for shapes, items in groups[side]:
+            if not any(rect.intersection(s).area > 1e-10 for s in shapes):
+                shapes.append(rect)
+                items.append(item)
+                return
+        groups[side].append(([rect], [item]))
+
+    for i, rect in bounds.items():
+        if i in is_bottom:
+            top_iv, bot_iv = [], []
+            for start, end in zip(rect[:2], rect[2:]):
+                size = model.new_int_var(1, 2 * limit, "extent_dyn")
+                top_iv.append(model.new_optional_interval_var(start, size, end, is_bottom[i].Not(), "dyn_top"))
+                bot_iv.append(model.new_optional_interval_var(start, size, end, is_bottom[i], "dyn_bot"))
+            opt_intervals[i] = {"TOP": top_iv, "BOTTOM": bot_iv}
+            side_items["TOP"].append(top_iv)
+            side_items["BOTTOM"].append(bot_iv)
+        else:
+            iv = _intervals(model, rect, limit)
+            static_intervals[i] = iv
+            tht = _is_tht_component(components[i])
+            if i in frozen:
+                if tht:
+                    include("TOP", frozen[i], iv)
+                    include("BOTTOM", frozen[i], iv)
+                else:
+                    include(layers[i], frozen[i], iv)
+            else:
+                if tht:
+                    side_items["TOP"].append(iv)
+                    side_items["BOTTOM"].append(iv)
+                else:
+                    side_items[layers[i]].append(iv)
+
+    for rect, side, targets, margin, exceptions in obstacles:
+        a, b, c, d = [round(v * S) for v in rect]
+        gap = round(margin * S)
+        if a >= c or b >= d:
+            continue
+        obstacle = [model.new_fixed_size_interval_var(lo - gap, hi - lo + 2 * gap, "obstacle")
+                    for lo, hi in ((a, c), (b, d))]
+        target_sides = (side,) if side else ("TOP", "BOTTOM")
+        if targets or exceptions:
+            for layer in target_sides:
+                for cid in bounds:
+                    if cid in exceptions or cid in frozen or (targets and cid not in targets):
+                        continue
+                    if cid in opt_intervals:
+                        model.add_no_overlap_2d(*zip(obstacle, opt_intervals[cid][layer]))
+                    elif layers[cid] == layer or _is_tht_component(components[cid]):
+                        model.add_no_overlap_2d(*zip(obstacle, static_intervals[cid]))
+        else:
+            for layer in target_sides:
+                include(layer, box(a - gap, b - gap, c + gap, d + gap), obstacle)
+
+    for layer in ("TOP", "BOTTOM"):
+        items = side_items[layer]
+        for _, group in groups[layer] or [([], [])]:
+            if len(items) + len(group) >= 2:
+                model.add_no_overlap_2d(*zip(*items, *group))
+
+
 def _constrain_geometry(model, bounds, layers, obstacles, limit, frozen):
     by_side = defaultdict(list)
     intervals = {}
@@ -367,10 +441,29 @@ def _placement_residuals(board, contract, poses, refs, owners):
             dirty.update(refs[m] for m in item.subject_refs + item.object_refs)
             if item.region_bbox:
                 targets.append(box(*item.region_bbox.bounds))
-        elif item.owner_ref:
-            dirty.add(refs[item.owner_ref])
-        elif item.mode == "keepin":
+        elif item.kind == "region_constraint":
+            if item.owner_ref:
+                dirty.add(refs[item.owner_ref])
+            elif item.mode == "keepin":
+                targets.append(box(*item.bbox.bounds) if item.bbox else Polygon(item.polygon_mm))
+        elif item.kind == "current_loop":
+            dirty.update(refs[e.comp_ref] for e in item.endpoints if e.comp_ref in refs)
+        elif item.kind == "electrical_path":
+            dirty.update(refs[r] for r in item.stages if r in refs)
+        elif item.kind == "thermal_relation":
+            dirty.update(refs[r] for r in item.heat_source_refs + item.sensitive_refs if r in refs)
+            if item.thermal_zone_bbox:
+                targets.append(box(*item.thermal_zone_bbox.bounds))
+        elif item.kind == "ground_domain":
+            dirty.update(refs[r] for r in item.member_refs if r in refs)
+            if item.tie_ref and item.tie_ref in refs:
+                dirty.add(refs[item.tie_ref])
+            if item.bbox:
+                targets.append(box(*item.bbox.bounds))
+        elif item.kind == "height_region":
             targets.append(box(*item.bbox.bounds) if item.bbox else Polygon(item.polygon_mm))
+        elif item.kind == "side_policy":
+            dirty.update(refs[r] for r in item.comp_refs + item.require_same_side_with if r in refs)
     if targets:
         area = unary_union(targets)
         dirty.update(i for i in owners if area.distance(bodies[i]) <= 2.)
@@ -571,7 +664,39 @@ class CPSATPlacementEngineV2(PlacementEngineV2):
             layers[i] = locked.get(i, "BOTTOM" if i in exempt else "TOP" if top else p.layer)
             if top and layers[i] != "TOP":
                 raise ValueError("Conflicting layer constraints")
+        dynamic_side_ids: set[str] = set()
+        side_policies = contract.side_policies
+        if side_policies:
+            block_of = {i: b for b in blocks for i in b.offsets}
+            for pol in side_policies:
+                allowed = set(pol.allowed_layers)
+                if len(allowed) == 1:
+                    only_side = next(iter(allowed))
+                    for ref in pol.comp_refs:
+                        cid = refs.get(ref)
+                        if cid and cid not in locked and cid not in fixed:
+                            layers[cid] = only_side
+                elif {"TOP", "BOTTOM"} <= allowed:
+                    for ref in pol.comp_refs:
+                        cid = refs.get(ref)
+                        if not cid:
+                            continue
+                        if _is_tht_component(components[cid]):
+                            raise ValueError(f"H0_RULE_CONFLICT: SidePolicy cannot include THT component {ref}")
+                        if cid in fixed or components[cid].locked or cid in locked:
+                            raise ValueError(f"H0_RULE_CONFLICT: SidePolicy cannot include fixed/locked component {ref}")
+                        if scope is not None and cid not in scope.members:
+                            continue
+                        blk = block_of.get(cid)
+                        if blk is None or not blk.fixed:
+                            dynamic_side_ids.add(cid)
+            if len(dynamic_side_ids) > 15:
+                raise ValueError("H0_RULE_CONFLICT: SidePolicy dynamic double-sided cap is 15 components")
+            if dynamic_side_ids and contract.layer_policy.policy == "top_only":
+                if not (dynamic_side_ids <= exempt):
+                    raise ValueError("H0_RULE_CONFLICT: SidePolicy allows BOTTOM under top_only without waiver")
         body_local, pack_local, edge_bounds, shell = {}, {}, {}, {}
+        body_local_alt, pack_local_alt, edge_bounds_alt = {}, {}, {}
         # Reserve half the inter-component clearance on each part. Keep the
         # larger board-edge allowance separate from component packing.
         half_gap = scorer.pad_gap / 2 + .002
@@ -628,6 +753,37 @@ class CPSATPlacementEngineV2(PlacementEngineV2):
                 l, b, r, t = silk.bounds
                 pack_local[i] = box(*body_local[i]).union(box(
                     floor(l*S)/S, floor(b*S)/S, ceil(r*S)/S, ceil(t*S)/S)).bounds
+            if i in dynamic_side_ids:
+                alt_pose = original[i].model_copy(update={"x_mm": 0, "y_mm": 0, "layer": "BOTTOM"})
+                alt_shapes = [courtyard_world(c, alt_pose)]
+                alt_lands = [footprint_to_world(pad.local_copper(), alt_pose).envelope for pad in c.pads]
+                if alt_lands:
+                    alt_copper = unary_union(alt_lands).envelope
+                    alt_shapes.append(alt_copper.buffer(half_gap).envelope)
+                    setback = scorer.edge_gap + .002 if i in shell else edge_gap
+                    edge_bounds_alt[i] = _rotated_bounds(alt_copper.buffer(setback).bounds)
+                body_local_alt[i] = pack_local_alt[i] = unary_union(alt_shapes).bounds
+                if use_silkscreen and c.silkscreen_bbox is not None:
+                    alt_silk = silkscreen_world(c, alt_pose)
+                    al, ab, ar, at = alt_silk.bounds
+                    pack_local_alt[i] = box(*body_local_alt[i]).union(box(
+                        floor(al*S)/S, floor(ab*S)/S, ceil(ar*S)/S, ceil(at*S)/S)).bounds
+                # Ensure primary body_local/pack_local/edge_bounds represent TOP for dynamic parts.
+                if layers[i] != "TOP":
+                    top_pose = original[i].model_copy(update={"x_mm": 0, "y_mm": 0, "layer": "TOP"})
+                    top_shapes = [courtyard_world(c, top_pose)]
+                    top_lands = [footprint_to_world(pad.local_copper(), top_pose).envelope for pad in c.pads]
+                    if top_lands:
+                        top_copper = unary_union(top_lands).envelope
+                        top_shapes.append(top_copper.buffer(half_gap).envelope)
+                        setback = scorer.edge_gap + .002 if i in shell else edge_gap
+                        edge_bounds[i] = _rotated_bounds(top_copper.buffer(setback).bounds)
+                    body_local[i] = pack_local[i] = unary_union(top_shapes).bounds
+                    if use_silkscreen and c.silkscreen_bbox is not None:
+                        top_silk = silkscreen_world(c, top_pose)
+                        tl, tb, tr, tt = top_silk.bounds
+                        pack_local[i] = box(*body_local[i]).union(box(
+                            floor(tl*S)/S, floor(tb*S)/S, ceil(tr*S)/S, ceil(tt*S)/S)).bounds
         outline = scorer.outline
         if outline is None:
             extent = 10 + max((abs(v) for p in base.values() for v in (p.x_mm,p.y_mm)), default=0)
@@ -693,7 +849,33 @@ class CPSATPlacementEngineV2(PlacementEngineV2):
         decisions = defaultdict(list)
         frozen = {}
         packing_bounds = {}
+        is_bottom: dict[str, cp.IntVar] = {}
         costs = []
+        if dynamic_side_ids:
+            for cid in sorted(dynamic_side_ids):
+                var = model.new_bool_var(f"is_bottom:{cid}")
+                model.add_hint(var, 1 if base[cid].layer == "BOTTOM" else 0)
+                is_bottom[cid] = var
+            for pol in side_policies:
+                if not ({"TOP", "BOTTOM"} <= set(pol.allowed_layers)):
+                    continue
+                dyn_refs = [refs[r] for r in pol.comp_refs if refs.get(r) in is_bottom]
+                pen = round(pol.bottom_penalty * S)
+                for cid in dyn_refs:
+                    if pen > 0:
+                        costs.append(pen * (is_bottom[cid] if pol.prefer_layer == "TOP" else (1 - is_bottom[cid])))
+                    for other_ref in pol.require_same_side_with:
+                        other = refs.get(other_ref)
+                        if not other or other == cid:
+                            continue
+                        if other in is_bottom:
+                            model.add(is_bottom[cid] == is_bottom[other])
+                        else:
+                            model.add(is_bottom[cid] == (1 if layers[other] == "BOTTOM" else 0))
+            for block in blocks:
+                members_dyn = [i for i in block.offsets if i in is_bottom]
+                for other in members_dyn[1:]:
+                    model.add(is_bottom[other] == is_bottom[members_dyn[0]])
         for block in blocks:
             anchor = block.anchor
             a = base[anchor]
@@ -785,34 +967,71 @@ class CPSATPlacementEngineV2(PlacementEngineV2):
                     frozen[i] = box(*(round(v*S)+round((base[i].x_mm, base[i].y_mm)[j%2]*S)
                                       for j,v in enumerate(packed[turn])))
                 bounds[i] = tuple(model.new_int_var(-limit,limit,"bound") for _ in range(4))
-                for j, edge in enumerate(bounds[i]):
-                    model.add(edge == xy[i][j%2] + _select(bits,[round(v[j]*S) for v in variants]))
-                    if not block.fixed or i in unlocks:
-                        sign = 1 if j < 2 else -1
-                        model.add(sign*edge >= sign*round(outline.bounds[j]*S))
-                        if i in edge_bounds and scorer.outline is not None:
-                            offsets = [round(v[j]*S) for v in edge_bounds[i]]
-                            model.add(sign*(xy[i][j%2] + _select(bits, offsets))
-                                      >= sign*round(outline.bounds[j]*S))
-                        if scope is not None:
-                            model.add(sign*edge >= ceil(sign*request.local_window.bounds[j]*S))
-                packing_bounds[i] = bounds[i]
-                if packed != variants:
-                    packing_bounds[i] = tuple(model.new_int_var(-limit, limit, "pack") for _ in range(4))
-                    for j, edge in enumerate(packing_bounds[i]):
-                        model.add(edge == xy[i][j%2] + _select(bits, [round(v[j]*S) for v in packed]))
+                if i in is_bottom:
+                    alt_variants = _rotated_bounds(body_local_alt[i])
+                    for j, edge in enumerate(bounds[i]):
+                        model.add(edge == xy[i][j%2] + _select(bits,[round(v[j]*S) for v in variants])).only_enforce_if(is_bottom[i].Not())
+                        model.add(edge == xy[i][j%2] + _select(bits,[round(v[j]*S) for v in alt_variants])).only_enforce_if(is_bottom[i])
+                        if not block.fixed or i in unlocks:
+                            sign = 1 if j < 2 else -1
+                            model.add(sign*edge >= sign*round(outline.bounds[j]*S))
+                            if i in edge_bounds and scorer.outline is not None:
+                                offsets = [round(v[j]*S) for v in edge_bounds[i]]
+                                model.add(sign*(xy[i][j%2] + _select(bits, offsets))
+                                          >= sign*round(outline.bounds[j]*S)).only_enforce_if(is_bottom[i].Not())
+                            if i in edge_bounds_alt and scorer.outline is not None:
+                                alt_offsets = [round(v[j]*S) for v in edge_bounds_alt[i]]
+                                model.add(sign*(xy[i][j%2] + _select(bits, alt_offsets))
+                                          >= sign*round(outline.bounds[j]*S)).only_enforce_if(is_bottom[i])
+                            if scope is not None:
+                                model.add(sign*edge >= ceil(sign*request.local_window.bounds[j]*S))
+                    packing_bounds[i] = bounds[i]
+                    if packed != variants or pack_local_alt[i] != body_local_alt[i]:
+                        alt_packed = _rotated_bounds(pack_local_alt[i])
+                        packing_bounds[i] = tuple(model.new_int_var(-limit, limit, "pack") for _ in range(4))
+                        for j, edge in enumerate(packing_bounds[i]):
+                            model.add(edge == xy[i][j%2] + _select(bits, [round(v[j]*S) for v in packed])).only_enforce_if(is_bottom[i].Not())
+                            model.add(edge == xy[i][j%2] + _select(bits, [round(v[j]*S) for v in alt_packed])).only_enforce_if(is_bottom[i])
+                else:
+                    for j, edge in enumerate(bounds[i]):
+                        model.add(edge == xy[i][j%2] + _select(bits,[round(v[j]*S) for v in variants]))
+                        if not block.fixed or i in unlocks:
+                            sign = 1 if j < 2 else -1
+                            model.add(sign*edge >= sign*round(outline.bounds[j]*S))
+                            if i in edge_bounds and scorer.outline is not None:
+                                offsets = [round(v[j]*S) for v in edge_bounds[i]]
+                                model.add(sign*(xy[i][j%2] + _select(bits, offsets))
+                                          >= sign*round(outline.bounds[j]*S))
+                            if scope is not None:
+                                model.add(sign*edge >= ceil(sign*request.local_window.bounds[j]*S))
+                    packing_bounds[i] = bounds[i]
+                    if packed != variants:
+                        packing_bounds[i] = tuple(model.new_int_var(-limit, limit, "pack") for _ in range(4))
+                        for j, edge in enumerate(packing_bounds[i]):
+                            model.add(edge == xy[i][j%2] + _select(bits, [round(v[j]*S) for v in packed]))
         for i in shell:
             lock = scorer.mating[i]
             j = EDGES.index(lock.edge)
             rect = list(packing_bounds[i])
             rect[j] += (-1 if j < 2 else 1) * ceil(lock.mating_clearance_mm * S)
             packing_bounds[i] = tuple(rect)
-        if avoid and pack_local != body_local:
-            # The outline's notches and cutouts constrain bodies, not ink.
-            _constrain_geometry(model, {i: rect for i, rect in bounds.items() if i not in frozen},
-                                layers, avoid, limit, {})
-            avoid = []
-        _constrain_geometry(model, packing_bounds, layers, avoid + neighbours, limit, frozen)
+        if is_bottom:
+            if avoid and pack_local != body_local:
+                _constrain_geometry_dynamic(
+                    model, {i: rect for i, rect in bounds.items() if i not in frozen},
+                    layers, is_bottom, components, avoid, limit, {},
+                )
+                avoid = []
+            _constrain_geometry_dynamic(
+                model, packing_bounds, layers, is_bottom, components, avoid + neighbours, limit, frozen,
+            )
+        else:
+            if avoid and pack_local != body_local:
+                # The outline's notches and cutouts constrain bodies, not ink.
+                _constrain_geometry(model, {i: rect for i, rect in bounds.items() if i not in frozen},
+                                    layers, avoid, limit, {})
+                avoid = []
+            _constrain_geometry(model, packing_bounds, layers, avoid + neighbours, limit, frozen)
         if corridor is not None:
             corridor.constrain(model, bounds)
             # Supply constant poses for frozen electrical partners.
@@ -839,7 +1058,8 @@ class CPSATPlacementEngineV2(PlacementEngineV2):
                 for left, right in zip(rotations[first], rotations[other]):
                     model.add(left == right).only_enforce_if(mismatch.Not())
                 costs.append(limit * mismatch)
-        costs.extend(placement_intent_terms(model, request, original, base, layers, xy, rotations, outline, S))
+        costs.extend(placement_intent_terms(model, request, original, base, layers, xy, rotations, outline, S,
+                                            is_bottom=is_bottom or None))
         # A large solve can consume the whole budget. Include electrical
         # residuals in its first objective rather than relying on spare time.
         if electrical_residuals:
@@ -885,8 +1105,9 @@ class CPSATPlacementEngineV2(PlacementEngineV2):
                         continue
                     dx,dy = _turns(*offset)[k]
                     u,v = (solver.value(s)/S for s in shifts[i]) if use_solver else (0,0)
+                    side = ("BOTTOM" if solver.value(is_bottom[i]) else "TOP") if (use_solver and i in is_bottom) else layers[i]
                     poses[i] = original[i].model_copy(update=dict(
-                        x_mm=x+dx+u, y_mm=y+dy+v, layer=layers[i], angle_deg=(original[i].angle_deg+90*k)%360))
+                        x_mm=x+dx+u, y_mm=y+dy+v, layer=side, angle_deg=(original[i].angle_deg+90*k)%360))
             return PlacementPlanV2(poses=list(poses.values()))
 
         reports = {}

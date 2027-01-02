@@ -67,6 +67,15 @@ class DiffPairAuditItem(ProtocolModel):
     projection_crossings: list[dict] = Field(default_factory=list)
     bypass_violations: list[dict] = Field(default_factory=list)
     polarity_crossings: list[tuple[str, str]] = Field(default_factory=list)
+    positive_length_mm: float | None = Field(default=None, exclude_if=lambda v: v is None)
+    negative_length_mm: float | None = Field(default=None, exclude_if=lambda v: v is None)
+    skew_mm: float | None = Field(default=None, exclude_if=lambda v: v is None)
+    max_skew_mm: float | None = Field(default=None, exclude_if=lambda v: v is None)
+    skew_pass: bool = True
+    target_gap_mm: float | None = Field(default=None, exclude_if=lambda v: v is None)
+    observed_gap_mm: float | None = Field(default=None, exclude_if=lambda v: v is None)
+    coupling_ratio: float | None = Field(default=None, exclude_if=lambda v: v is None)
+    coupling_pass: bool = True
 
 
 class AuditReportV2(ProtocolModel):
@@ -609,6 +618,93 @@ def _copper_checks(board, contract, copper, outline, cutouts, report, rules, tra
     report.copper_clearance_violations.sort(key=lambda rule: (rule["layer_id"], rule["objects"]))
 
 
+def _weighted_median(values: list[tuple[float, float]]) -> float | None:
+    if not values:
+        return None
+    pairs = sorted(values, key=lambda item: item[0])
+    total = sum(w for _, w in pairs)
+    if total <= 0:
+        return pairs[0][0]
+    acc = 0.0
+    for val, w in pairs:
+        acc += w
+        if acc >= total * 0.5:
+            return val
+    return pairs[-1][0]
+
+
+def _measure_diff_pair_skew_and_coupling(pair, lengths, routing):
+    from shapely.geometry import LineString
+    from .copper import _track_points
+
+    def net_length(net, polarity):
+        if len(pair.stages) >= 2:
+            total = 0.0
+            ok = True
+            for src, dst in zip(pair.stages, pair.stages[1:]):
+                out_eps = [e for e in src.endpoint_refs if e.role == f"diff_{polarity}_out" and e.net == net]
+                in_eps = [e for e in dst.endpoint_refs if e.role == f"diff_{polarity}_in" and e.net == net]
+                if not out_eps or not in_eps:
+                    ok = False
+                    break
+                m = lengths.measure(out_eps[0], in_eps[0])
+                if m.length_mm is None:
+                    ok = False
+                    break
+                total += m.length_mm
+            if ok:
+                return total
+        trks = [t for t in routing.tracks if t.net == net]
+        return fsum(track_length_mm(t) for t in trks) if trks else None
+
+    pos_len = net_length(pair.positive_net, "pos")
+    neg_len = net_length(pair.negative_net, "neg")
+    skew_mm = abs(pos_len - neg_len) if (pos_len is not None and neg_len is not None) else None
+    skew_pass = (skew_mm is not None and skew_mm <= pair.max_skew_mm + 1e-9) if pair.max_skew_mm is not None else True
+
+    pos_tracks = [t for t in routing.tracks if t.net == pair.positive_net]
+    neg_by_layer = defaultdict(list)
+    for t in routing.tracks:
+        if t.net == pair.negative_net:
+            neg_by_layer[t.layer_id].append((LineString(_track_points(t)), t.width_mm))
+    gap_samples: list[tuple[float, float]] = []
+    coupled_len = 0.0
+    total_pos_len = 0.0
+    couple_threshold = max(pair.gap_mm * 2.5, pair.gap_mm + 0.5)
+    for tp in pos_tracks:
+        tlen = track_length_mm(tp)
+        if tlen <= 0:
+            continue
+        total_pos_len += tlen
+        candidates = neg_by_layer.get(tp.layer_id)
+        if not candidates:
+            continue
+        line_p = LineString(_track_points(tp))
+        best_gap = min(max(0.0, line_p.distance(line_n) - 0.5 * (tp.width_mm + wn))
+                       for line_n, wn in candidates)
+        gap_samples.append((best_gap, tlen))
+        if best_gap <= couple_threshold + 1e-9:
+            coupled_len += tlen
+    observed_gap = _weighted_median(gap_samples)
+    coupling_ratio = (coupled_len / total_pos_len) if total_pos_len > 0 else None
+    coupling_pass = (
+        (observed_gap is not None and observed_gap <= pair.gap_mm * 2.0 + 0.15)
+        if (pos_tracks and any(neg_by_layer.values()))
+        else True
+    )
+    return {
+        "positive_length_mm": pos_len,
+        "negative_length_mm": neg_len,
+        "skew_mm": skew_mm,
+        "max_skew_mm": pair.max_skew_mm,
+        "skew_pass": skew_pass,
+        "target_gap_mm": pair.gap_mm,
+        "observed_gap_mm": observed_gap,
+        "coupling_ratio": coupling_ratio,
+        "coupling_pass": coupling_pass,
+    }
+
+
 def _connectivity_checks(view, routing, contract, report, target_nets, target_endpoints):
     graph = view.certain
     lengths = RoutedLengthView(view)
@@ -673,6 +769,7 @@ def _connectivity_checks(view, routing, contract, report, target_nets, target_en
         present = len(relevant & connected)
         chain_pass, crossings, bypasses = topology.check(pair)
         conflicts = [v for v in report.copper_clearance_violations if set(v["nets"]) == set(nets)]
+        skew_metrics = _measure_diff_pair_skew_and_coupling(pair, lengths, routing)
         report.diff_pair_reports.append(DiffPairAuditItem(
             constraint_id=digest(["diff_pair", pair.name, nets, pair.flow_chain,
                                   [sorted(digest(e.model_dump()) for e in s.endpoint_refs) for s in pair.stages]]),
@@ -685,7 +782,9 @@ def _connectivity_checks(view, routing, contract, report, target_nets, target_en
             unconnected_endpoints=sorted(names[key] for key in relevant - connected),
             flow_chain_pass=chain_pass, polarity_crossings=crossings, bypass_violations=bypasses,
             same_layer_copper_conflicts=conflicts, projection_crossings=_projections(graph, *nets),
+            **skew_metrics,
         ))
+    return lengths
 
 
 def _projections(graph, positive, negative):
@@ -762,7 +861,7 @@ def audit_board_v2(
     generated_tracks = {t.id for t in routing.tracks if t.ownership == "router_generated"}
     _copper_checks(board, contract, copper, outline, cutouts, report, rules, clearances, generated_tracks)
     report.electrical_partition_digest = digest(graph.electrical_partition())
-    _connectivity_checks(graph, routing, contract, report, target_nets, target_endpoints)
+    lengths = _connectivity_checks(graph, routing, contract, report, target_nets, target_endpoints)
     locked = {item.id: item for item in (*baseline.tracks, *baseline.vias) if item.locked}
     routes = {item.id: item for item in (*routing.tracks, *routing.vias)}
     locked_regions = {r.region_id: r for r in baseline.geometry_regions if r.kind == "copper_zone" and r.locked
@@ -775,6 +874,7 @@ def audit_board_v2(
     report.total_track_length_mm = fsum(track_length_mm(track) for track in routing.tracks)
     report.via_count = len(routing.vias)
     report.bottom_component_count = sum(pose.layer == "BOTTOM" for pose in poses.values())
-    evaluate_intents(board, contract, placement, poses, courtyards, outline, report, copper, target_nets, edge_checks)
+    evaluate_intents(board, contract, placement, poses, courtyards, outline, report, copper, target_nets, edge_checks,
+                     routing=routing, lengths=lengths)
     _record_defect_geometry(report, poses, copper)
     return report

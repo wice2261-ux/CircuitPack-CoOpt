@@ -199,6 +199,7 @@ class ComponentV2(ProtocolModel):
     symbol_title: str = ""
     sch_sheet_title: str = ""
     metadata_unknowns: list[str] = Field(default_factory=list)
+    body_height_mm: float | None = Field(default=None, ge=0, exclude_if=lambda v: v is None)
 
     @property
     def comp_id(self) -> str:

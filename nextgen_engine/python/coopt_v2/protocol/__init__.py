@@ -10,8 +10,11 @@ from .board import (
     Point2D, TrackV2, ViaV2,
 )
 from .intents import (
+    CopperPourIntent, CurrentLoop, ElectricalPath, GroundDomain, HeightRegion,
     IntentCompileStatus, IntentEvaluation, IntentEvalStatus, IntentMeta, IntentPatch, IntentPrimitive,
-    IntentReceipt, IntentStrength, LengthBudgetSpec, PatchOperation, RegionConstraint, SpatialRelation, SymmetryArray,
+    IntentReceipt, IntentStrength, LengthBudgetSpec, LoopEndpoint, PatchOperation, PowerBranch,
+    RegionConstraint, ReturnReference, ShieldBoundary, SidePolicy, SpatialRelation, SymmetryArray,
+    ThermalRelation, ViaPattern,
 )
 from .constraints import (
     ContractV21,
@@ -20,6 +23,7 @@ from .constraints import (
     NeckDownPolicyV2, WidthProfileV2,
     MobilityPolicy, SpatialLockV2, TypedEndpointRef, ZoneHint, resolve_mobility_policies,
 )
+from .eco import EcoReport, EcoRequest, EcoScope
 from .feedback import (
     BendersCut, ChannelEdgeLoad, ConflictWitness, Feedbackv2, ForcePush, RelocationQuote,
     RoutingOutputV2, RoutingResultV2,
@@ -31,9 +35,13 @@ from .spi import (
 )
 
 __all__ = [
+    "EcoReport", "EcoRequest", "EcoScope",
     "ContractV21", "IntentCompileStatus", "IntentEvaluation", "IntentEvalStatus", "IntentMeta", "IntentPatch",
     "IntentPrimitive", "IntentReceipt", "IntentStrength", "LengthBudgetSpec", "PatchOperation", "RegionConstraint",
     "SpatialRelation", "SymmetryArray",
+    "CopperPourIntent", "CurrentLoop", "ElectricalPath", "GroundDomain", "HeightRegion",
+    "LoopEndpoint", "PowerBranch", "ReturnReference", "ShieldBoundary", "SidePolicy",
+    "ThermalRelation", "ViaPattern",
     "ContactEvidence", "DefectDiff", "DefectKey", "LengthMetricKind", "SolveStatus",
     "RuleValue", "NativeRuleInventory", "LayerPhysEntryV2", "LayerSpecV2", "LayerOperationPolicyV2",
     "SourceSnapshotV2", "ManufacturingProfileV2", "RunPolicyV2", "ResolvedRuleSet", "resolve_effective_rules",

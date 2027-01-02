@@ -3,7 +3,7 @@ from collections import defaultdict
 from copy import deepcopy
 from math import floor, isfinite
 from time import monotonic
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import Field
 
@@ -247,8 +247,60 @@ class PlacementEvalMixin:
             unknowns.append("preview_sketch_budget_exhausted")
         metrics = dict(frozen_comp_ids=[], unfrozen_comp_ids=[]) | plan.metrics
         metrics["global_infeasibility_proven"] = False
+
+        # Lightweight channel congestion summary when budget allows
+        channel_congestion: dict[str, Any]
+        if monotonic() - started < time_budget_s * 0.85 and scorer.outline is not None:
+            try:
+                from ..planner.channel_graph import build_channel_graph, price_channel_congestion
+                cg = build_channel_graph(board, plan, contract, pitch_mm=max(2.0, grid_step_mm))
+                pricing = price_channel_congestion(cg, iterations=2)
+                overflows = [ld for ld in pricing.loads if ld.overflow_mm > 1e-6]
+                max_ratio = max(
+                    (ld.demand_mm / ld.capacity_mm for ld in pricing.loads if ld.capacity_mm > 1e-6),
+                    default=0.0,
+                )
+                congested_regions = [
+                    {
+                        "layer_id": layer_id,
+                        "bbox": list(reg.bounds),
+                        "price": round(price, 4),
+                    }
+                    for layer_id, entries in sorted(pricing.priced_regions.items())
+                    for reg, price in entries[:5]
+                ][:10]
+                channel_congestion = {
+                    "skipped": False,
+                    "diagnostic": pricing.diagnostic,
+                    "overflow_corridors": len(overflows),
+                    "max_congestion_ratio": round(max_ratio, 4),
+                    "congested_regions": congested_regions,
+                }
+            except Exception:
+                # Fallback to lightweight grid congestion estimate
+                cells = _cells(board, trial, scorer.outline.bounds, max(2.0, grid_step_mm))
+                top_cells = cells[:5]
+                channel_congestion = {
+                    "skipped": False,
+                    "diagnostic": "grid_fallback",
+                    "overflow_corridors": sum(1 for c in cells if c["crossing_nets"] >= 4),
+                    "max_congestion_ratio": round(max((c["demand_score"] / 4.0 for c in top_cells), default=0.0), 4),
+                    "congested_regions": [{"bbox": c["bbox"], "demand_score": c["demand_score"]} for c in top_cells],
+                }
+        else:
+            channel_congestion = {
+                "skipped": True,
+                "reason": "time_budget_exhausted" if scorer.outline is not None else "missing_outline",
+                "overflow_corridors": 0,
+                "max_congestion_ratio": None,
+                "congested_regions": [],
+            }
+            if scorer.outline is not None:
+                unknowns.append("channel_congestion_skipped_budget")
+
         data.update(receipts=receipts, hpwl_before_mm=before, hpwl_after_mm=data["hpwl_mm"],
                     hpwl_delta_mm=data["hpwl_mm"]-before, moved_components=_moved(current, trial),
-                    metrics=metrics, warnings=plan.warnings, global_infeasibility_proven=False)
+                    metrics=metrics, warnings=plan.warnings, global_infeasibility_proven=False,
+                    channel_congestion=channel_congestion)
         return self.result(data, evidence_level="MODEL_BASED_ESTIMATE", assumptions=_ASSUMPTIONS,
                            unknowns=unknowns)

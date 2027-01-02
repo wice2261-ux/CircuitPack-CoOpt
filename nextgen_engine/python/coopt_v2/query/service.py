@@ -7,6 +7,8 @@ from pydantic_core import to_jsonable_python
 
 from .components import ComponentsMixin
 from .diagnostics import DiagnosticsMixin
+from .domain import DomainAnalysisMixin
+from .eco_plan import EcoPlanMixin
 from .intent import validate_draft
 from .models import INPUTS, QueryCoverage, QueryResult
 from .placement_eval import PlacementEvalMixin
@@ -34,7 +36,9 @@ def _validated(method):
     return invoke
 
 
-class EngineeringQueryService(ComponentsMixin, SpaceMixin, PlacementEvalMixin, DiagnosticsMixin):
+class EngineeringQueryService(
+    ComponentsMixin, SpaceMixin, PlacementEvalMixin, DiagnosticsMixin, DomainAnalysisMixin, EcoPlanMixin
+):
     def __init__(self, session: EngineeringSession):
         self.session = session
 
@@ -89,6 +93,8 @@ class EngineeringQueryService(ComponentsMixin, SpaceMixin, PlacementEvalMixin, D
     evaluate_placement = _validated(PlacementEvalMixin.evaluate_placement)
     inspect_diagnostics = _validated(DiagnosticsMixin.inspect_diagnostics)
     check_release_readiness = _validated(DiagnosticsMixin.check_release_readiness)
+    analyze_domain = _validated(DomainAnalysisMixin.analyze_domain)
+    plan_eco = _validated(EcoPlanMixin.plan_eco)
 
     @_validated
     def validate_intent_draft(self, draft):

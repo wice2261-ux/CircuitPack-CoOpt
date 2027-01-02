@@ -13,7 +13,7 @@ from coopt_v2.protocol import (
     BoardIRv2, ComponentPoseV2, Contractv2, GeometryRegion, PlacementPlanV2, RoutingOutputV2, RoutingResultV2,
 )
 from coopt_v2.query import (
-    EngineeringQueryService, EngineeringSession, EvidenceLevel, P0C_TOOL_NAMES, QueryResult,
+    EngineeringQueryService, EngineeringSession, EvidenceLevel, P0C_TOOL_NAMES, P1_TOOL_NAMES, QueryResult,
     TOOL_SCHEMAS, dispatch_tool, mcp_tool_schemas, openai_tool_schemas,
 )
 
@@ -45,8 +45,10 @@ def test_schema_and_envelopes(session):
         "query_topology": {"mode": "net"}, "analyze_space": {"mode": "edge_slots"},
         "evaluate_placement": {"mode": "congestion"},
         "validate_intent_draft": {"draft": {}}, "inspect_diagnostics": {}, "check_release_readiness": {},
+        "analyze_domain": {"mode": "decoupling"}, "plan_eco": {"mode": "affected_nets"},
     }
-    assert tuple(cases) == P0C_TOOL_NAMES == tuple(t["name"] for t in TOOL_SCHEMAS)
+    assert tuple(cases) == P1_TOOL_NAMES == tuple(t["name"] for t in TOOL_SCHEMAS)
+    assert len(P0C_TOOL_NAMES) == 8 and len(P1_TOOL_NAMES) == 10
     assert mcp_tool_schemas() == TOOL_SCHEMAS
     assert [t["function"]["parameters"] for t in openai_tool_schemas()] == [t["inputSchema"] for t in TOOL_SCHEMAS]
     for name, args in cases.items():
@@ -59,12 +61,11 @@ def test_schema_and_envelopes(session):
         assert r.truncated == (r.coverage.shown < r.coverage.total) == bool(r.next_cursor)
         assert r.evidence_level in get_args(EvidenceLevel)
     capabilities = dispatch_tool(session, "inspect_board", cases["inspect_board"]).data["capabilities"]
-    for name in ("evaluate_placement", "fit_group", "fit_array"):
+    for name in ("evaluate_placement", "fit_group", "fit_array", "analyze_domain", "plan_eco"):
         assert capabilities[name]["status"] == "SUPPORTED"
-    for name in ("analyze_domain", "plan_eco"):
-        assert name not in json.dumps(TOOL_SCHEMAS)
+    for name in ("controlled_impedance", "thermal_physics", "STEP"):
         assert capabilities[name]["status"] == "UNSUPPORTED"
-        assert dispatch_tool(session, name).status == "error"
+    assert dispatch_tool(session, "nonexistent_tool").status == "error"
     assert capabilities["analyze_space"]["status"] == "SUPPORTED"
 
 
@@ -150,9 +151,9 @@ def test_draft(api, session):
              "decoupling_targets": {"missing": {"target_ic": "U2", "target_pin": "999"}}}
     data = api.validate_intent_draft(draft).data
     assert not data["valid"] and data["unknown_keys"] == ["typo"]
-    assert {item["phase"] for item in data["unsupported_items"]} == {"P1", "P2"}
-    assert {item["key"] for item in data["unsupported_items"] if item["phase"] == "P1"} == {
-        "current_loops", "thermal_relations"}
+    assert {item["phase"] for item in data["unsupported_items"]} == {"P2"}
+    assert {item["key"] for item in data["unsupported_items"] if item["phase"] == "P2"} == {
+        "impedance_targets"}
     for reason in ("H0_RULE_CONFLICT", "outside board", "Unknown component"):
         assert reason in str(data["errors"])
     c = next(c for c in session.board.components if c.designator == "U2")

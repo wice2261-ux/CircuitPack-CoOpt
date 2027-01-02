@@ -31,16 +31,19 @@ def _capabilities():
     items["query_components"]["sections"] = list(COMPONENT_SECTIONS)
     for name in ("analyze_space", "evaluate_placement", "validate_intent_draft", "inspect_diagnostics"):
         items[name]["phase"] = "P0-C"
+    for name in ("analyze_domain", "plan_eco"):
+        if name in items:
+            items[name]["phase"] = "P1"
     for name in ("fit_group", "fit_array", "SpatialRelation", "SymmetryArray", "RegionConstraint"):
         items[name] = {"status": "SUPPORTED", "phase": "P0-C"}
-    roadmap = {
-        "P1": ("analyze_domain", "plan_eco", "EcoRequest", "CurrentLoop", "ElectricalPath",
-               "PowerBranch", "ReturnReference", "ThermalRelation", "HeightRegion"),
-        "P2": ("controlled_impedance", "thermal", "STEP"),
-    }
-    for phase, names in roadmap.items():
-        for name in names:
-            items[name] = {"status": "UNSUPPORTED", "phase": phase}
+    for name in (
+        "EcoRequest", "CurrentLoop", "ElectricalPath", "PowerBranch", "ReturnReference",
+        "CopperPourIntent", "ViaPattern", "ShieldBoundary", "GroundDomain",
+        "ThermalRelation", "HeightRegion", "SidePolicy", "diff_pair_skew_audit",
+    ):
+        items[name] = {"status": "SUPPORTED", "phase": "P1"}
+    for name in ("controlled_impedance", "thermal_physics", "thermal", "STEP"):
+        items[name] = {"status": "UNSUPPORTED", "phase": "P2"}
     return items
 
 
