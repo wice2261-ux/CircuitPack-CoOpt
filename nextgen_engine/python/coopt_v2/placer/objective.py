@@ -15,8 +15,7 @@ from .halo import compute_routing_halos_mm
 
 
 def _halo_terms(model, board, contract, poses, bounds, scale):
-    # A second packing constraint on elastic envelopes adds just one shrink
-    # variable per IC. At full shrink it is identical to hard courtyard packing.
+    # Shrink each side independently so a tight neighbor only costs space on its side.
     halos = compute_routing_halos_mm(board, contract)
     # Never turn a legal interlock between polygonal courtyards into a
     # mandatory AABB separation (e.g. a 45-degree header beside resistors).
@@ -32,17 +31,19 @@ def _halo_terms(model, board, contract, poses, bounds, scale):
         axes = ([], [])
         for cid in boxes:
             target = round(halos[cid] * scale)
-            radius = 0
-            if target:
-                radius = model.new_int_var(0, target, f"escape:{cid}")
-                yield 24 * (target - radius)
             for axis, intervals in enumerate(axes):
+                r_lo = r_hi = 0
+                if target > 0:
+                    r_lo = model.new_int_var(0, target, f"escape:{cid}:{axis}:low")
+                    r_hi = model.new_int_var(0, target, f"escape:{cid}:{axis}:high")
+                    yield 6 * (target - r_lo)
+                    yield 6 * (target - r_hi)
                 low, high = bounds[cid][axis::2]
                 left = model.new_int_var(-10**8, 10**8, "")
                 right = model.new_int_var(-10**8, 10**8, "")
                 width = model.new_int_var(1, 2 * 10**8, "")
-                model.add(left == low - radius)
-                model.add(right == high + radius)
+                model.add(left == low - r_lo)
+                model.add(right == high + r_hi)
                 intervals.append(model.new_interval_var(left, width, right, ""))
         model.add_no_overlap_2d(*axes)
 

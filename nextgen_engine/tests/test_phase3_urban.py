@@ -65,6 +65,37 @@ def test_dense_pin_halo_trades_wirelength_for_space_and_can_shrink_to_zero():
     assert corridor(0) == 0
 
 
+def test_halo_shrink_on_one_side_preserves_opposite_escape_corridor():
+    board = BoardIRv2(components=[
+        ComponentV2(id="u", designator="U1", pads=[PadV2(pad_number=str(i), net=f"S{i}") for i in range(12)],
+                    courtyard_polygon_mm=[(-4, -4), (4, -4), (4, 4), (-4, 4)]),
+        ComponentV2(id="fixed", designator="C1"),
+        ComponentV2(id="mobile", designator="C2", pads=[PadV2(pad_number="1", net="S1"), PadV2(pad_number="2")]),
+    ])
+    contract = Contractv2()
+    halos = compute_routing_halos_mm(board, contract)
+    target = round(halos["u"] * 1000)
+    assert target > 0
+    assert halos["fixed"] == halos["mobile"] == 0
+
+    # The fixed courtyard touches the left edge. S1 pulls the mobile part toward the right edge.
+    model = cp_model.CpModel()
+    gap = model.new_int_var(0, 2 * target, "gap")
+    centers = {"u": (0, 0), "fixed": (-4250, 0), "mobile": (4250 + gap, 0)}
+    bounds = {
+        "u": (-4000, -4000, 4000, 4000),
+        "fixed": (-4500, -250, -4000, 250),
+        "mobile": (4000 + gap, -250, 4500 + gap, 250),
+    }
+    terms = objective_terms(model, PlacementRequestV2(board=board, contract=contract),
+                            centers, dict.fromkeys(centers, (1, 0, 0, 0)), bounds, 1000)
+    model.minimize(sum(terms))
+    solver = cp_model.CpSolver()
+    solver.parameters.num_search_workers = 1
+    assert solver.solve(model) == cp_model.OPTIMAL
+    assert solver.value(gap) == target
+
+
 def test_zone_attraction_and_witness_repulsion_are_soft():
     from coopt_v2.protocol import BBox2D, ConflictWitness, Feedbackv2
 
