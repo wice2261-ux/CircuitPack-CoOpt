@@ -2,13 +2,14 @@
 
 import json
 from collections import defaultdict
+from dataclasses import dataclass, field
 from math import isfinite
 from pathlib import Path
 from typing import Any
 
 from cpco.ir import (
     BoardIR, ComponentInstance, DiffPairDef, KeepoutZone, LayerDef, NetInfo,
-    PadInstance, SchematicSummary, TrackSegment, ViaInstance, mil_to_mm,
+    PadInstance, SchematicSummary, SchematicTextNote, TrackSegment, ViaInstance, mil_to_mm,
 )
 
 from .geometry import bbox_from_points, path_points
@@ -17,7 +18,47 @@ from .stream import RecordStream, StreamRecord
 _COPPER_TYPES = {"TOP", "BOTTOM", "SIGNAL", "PLANE", "COPPER", "POWER"}
 _OUTLINE_TYPES = {"OUTLINE", "BOARD_OUTLINE"}
 _STANDARD_COPPER_IDS = {1, 2, *range(15, 47)}
-_SheetPositions = dict[str, tuple[str, float, float]]
+
+
+@dataclass
+class _SymbolPins:
+    pins: dict[str, tuple[str, str]] = field(default_factory=dict)
+    ambiguous: set[str] = field(default_factory=set)
+
+    def add_unit(self, records: list[StreamRecord], part_id: str = "") -> None:
+        children = _child_attrs(records)
+        pins = [r for r in records if r.kind == "PIN"]
+        if part_id:
+            pins = [p for p in pins if _text(p.payload.get("partId")) == part_id] or pins
+        for pin in pins:
+            attrs = _component_attrs(pin, children[pin.id])
+            number = _text(attrs.get("Pin Number")).strip()
+            name = _text(attrs.get("Pin Name")).strip()
+            kind = _text(attrs.get("Pin Type")).strip()
+            if not number or number in self.ambiguous:
+                continue
+            old_name, old_type = self.pins.get(number, ("", ""))
+            if name and old_name and name != old_name:
+                self.ambiguous.add(number)
+                del self.pins[number]
+            else:
+                self.pins[number] = (old_name or name, old_type or kind)
+
+
+@dataclass
+class _SchematicComponent:
+    sch_sheet: str = ""
+    sch_sheet_title: str = ""
+    sch_x: float | None = None
+    sch_y: float | None = None
+    sch_symbol_id: str = ""
+    sch_device_id: str = ""
+    sch_part_id: str = ""
+    symbol_title: str = ""
+    device_title: str = ""
+    value: str = ""
+    metadata: dict[str, Any] = field(default_factory=dict)
+    symbol: _SymbolPins = field(default_factory=_SymbolPins)
 
 
 def _object(value: Any) -> dict:
@@ -146,6 +187,45 @@ def _reference(value: Any) -> str:
     return _text(value)
 
 
+def _device_metadata(device: dict, attrs: dict) -> dict[str, Any]:
+    tags = device.get("tags")
+    values = {
+        "lcsc_part": _text(attrs.get("Supplier Part")).strip(),
+        "lcsc_part_name": _text(attrs.get("LCSC Part Name")).strip(),
+        "manufacturer_part": _text(attrs.get("Manufacturer Part")).strip(),
+        "manufacturer": _text(attrs.get("Manufacturer")).strip(),
+        "description": _text(attrs.get("Description"), device.get("description")).strip(),
+    }
+    metadata: dict[str, Any] = {key: value for key, value in values.items() if value}
+    if isinstance(tags, list):
+        cleaned = [t.strip() for t in tags if isinstance(t, str) and t.strip()]
+        if cleaned:
+            metadata["tags"] = cleaned
+    return metadata
+
+
+def _annotate_pads(pads: list[PadInstance], sch: _SymbolPins, pcb: _SymbolPins) -> list[str]:
+    missing = set()
+    for pad in pads:
+        number = pad.pad_number.strip()
+        for source, symbol in (("sch_symbol", sch), ("pcb_symbol", pcb)):
+            name, kind = symbol.pins.get(number, ("", ""))
+            if name:
+                pad.pin_name, pad.pin_type, pad.pin_name_source = name, kind, source
+                break
+        else:
+            pad.pin_name_source = "unmapped"
+            if number:
+                missing.add(number)
+    unknowns = []
+    ambiguous = sch.ambiguous | (pcb.ambiguous - sch.pins.keys())
+    if ambiguous:
+        unknowns.append("ambiguous_pin_names:" + ",".join(sorted(ambiguous)))
+    if missing:
+        unknowns.append("unmapped_pin_names:" + ",".join(sorted(missing)))
+    return unknowns
+
+
 def _pad_connections(records: list[StreamRecord]) -> dict[str, list[tuple[str, str, str]]]:
     connections = defaultdict(list)
     for record in records:
@@ -193,10 +273,15 @@ def _pad(number: str, pad_id: str, net: str, data: dict, component_layer: int) -
     )
 
 
-def _components(stream: RecordStream, records: list[StreamRecord]) -> list[ComponentInstance]:
+def _components(
+    stream: RecordStream, records: list[StreamRecord], schematic: dict[str, _SchematicComponent] | None = None,
+) -> list[ComponentInstance]:
+    schematic = schematic or {}
     children = _child_attrs(records)
     footprints = _library(stream, "FOOTPRINT")
     devices = _library(stream, "DEVICE")
+    symbols = _library(stream, "SYMBOL")
+    pcb_pins: dict[str, _SymbolPins] = {}
     connections = _pad_connections(records)
     components = []
     for record in records:
@@ -204,10 +289,18 @@ def _components(stream: RecordStream, records: list[StreamRecord]) -> list[Compo
             continue
         payload = record.payload
         attrs = _component_attrs(record, children[record.id])
+        designator = _text(attrs.get("Designator"), payload.get("designator")) or record.id
+        sch = schematic.get(designator, _SchematicComponent())
         device_ref = _object(attrs.get("DeviceName"))
-        device_id = _reference(attrs.get("Device")) or _reference(device_ref)
+        device_id = _reference(attrs.get("Device")) or _reference(device_ref) or sch.sch_device_id
         device, _ = devices.get(device_id, ({}, []))
         device_attrs = _attrs(device.get("attributes"))
+        symbol_id = (_reference(device_attrs.get("Symbol")) or _reference(attrs.get("Symbol"))
+                     or sch.sch_symbol_id)
+        symbol, pin_records = symbols.get(symbol_id, ({}, []))
+        if symbol_id not in pcb_pins:
+            pcb_pins[symbol_id] = _SymbolPins()
+            pcb_pins[symbol_id].add_unit(pin_records)
         footprint_id = _reference(attrs.get("Footprint") or payload.get("footprintId")
                                   or device_attrs.get("Footprint"))
         footprint, shapes = footprints.get(footprint_id, ({}, []))
@@ -218,17 +311,22 @@ def _components(stream: RecordStream, records: list[StreamRecord]) -> list[Compo
                     body.extend(_line_points(shape.payload))
                 body.extend(path_points(shape.payload.get("path") or []))
         layer = int(payload.get("layerId", 1))
+        pads = _component_pads(shapes, connections[record.id], layer)
         components.append(ComponentInstance(
-            id=record.id, designator=_text(attrs.get("Designator"), payload.get("designator")) or record.id,
+            id=record.id, designator=designator,
             package=_text(footprint.get("title"), attrs.get("Package"), payload.get("package"), footprint_id),
             value=_text(attrs.get("Value"), payload.get("value"), device_attrs.get("Value"),
-                        attrs.get("Name"), device_attrs.get("Manufacturer Part")),
-            device_title=_text(device.get("title"), device_ref.get("name"), attrs.get("DeviceName")),
+                        attrs.get("Name"), device_attrs.get("Manufacturer Part"), sch.value),
+            device_title=_text(device.get("title"), device_ref.get("name"), attrs.get("DeviceName"),
+                               sch.device_title),
+            symbol_title=sch.symbol_title or _text(symbol.get("title")).strip(),
+            sch_sheet=sch.sch_sheet, sch_sheet_title=sch.sch_sheet_title, sch_x=sch.sch_x, sch_y=sch.sch_y,
+            metadata_unknowns=_annotate_pads(pads, sch.symbol, pcb_pins[symbol_id]),
             layer_id=layer, layer="BOTTOM" if layer == 2 else "TOP", x_mm=_mm(payload, "x"),
             y_mm=_mm(payload, "y"), angle_deg=payload.get("angle") or 0.0,
             locked=bool(payload.get("locked")), group_id=_text(payload.get("groupId") or ""),
             courtyard_bbox=bbox_from_points(body),
-            pads=_component_pads(shapes, connections[record.id], layer),
+            pads=pads, **(sch.metadata | _device_metadata(device, device_attrs)),
         ))
     return components
 
@@ -298,7 +396,7 @@ def _infer_pairs(nets: dict[str, NetInfo], pairs: dict[str, DiffPairDef]) -> Non
 
 def _extract(
     stream: RecordStream, pcb: Path, project_name: str, project_path: Path,
-    schematic: SchematicSummary, pairs: dict[str, DiffPairDef], positions: _SheetPositions,
+    schematic: SchematicSummary, pairs: dict[str, DiffPairDef], sch_components: dict[str, _SchematicComponent],
 ) -> BoardIR:
     heads = list(stream.sections("PCB"))
     if len(heads) != 1:
@@ -308,7 +406,8 @@ def _extract(
     copper = {layer.layer_id: layer.is_copper for layer in layers}
     board = BoardIR(
         project_name=project_name, project_path=str(project_path),
-        layers=layers, copper_layer_count=len(active_copper) or 2, components=_components(stream, records),
+        layers=layers, copper_layer_count=len(active_copper) or 2,
+        components=_components(stream, records, sch_components),
         schematic=schematic,
     )
     nets: dict[str, NetInfo] = {}
@@ -357,8 +456,6 @@ def _extract(
                 bbox=bbox_from_points(path_points(path)), raw_path=path,
             ))
     for component in board.components:
-        if component.designator in positions:
-            component.sch_sheet, component.sch_x, component.sch_y = positions[component.designator]
         for pad in component.pads:
             if pad.net:
                 refs = nets.setdefault(pad.net, NetInfo(name=pad.net)).pad_refs
@@ -376,17 +473,29 @@ def _extract(
     return board
 
 
+def _sheet_xy(payload: dict) -> tuple[float, float] | None:
+    try:
+        x, y = float(payload["x"]), float(payload["y"])
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return None
+    return (x, y) if isfinite(x) and isfinite(y) else None
+
+
 def _schematic_data(
-    sheets: list[Path], configs: list[Path],
-) -> tuple[SchematicSummary, dict[str, DiffPairDef], _SheetPositions]:
+    sheets: list[Path], configs: list[Path], sheet_labels: dict[Path, str] | None = None,
+) -> tuple[SchematicSummary, dict[str, DiffPairDef], dict[str, _SchematicComponent]]:
     summary = SchematicSummary()
-    positions: _SheetPositions = {}
+    components: dict[str, _SchematicComponent] = {}
     pairs: dict[str, DiffPairDef] = {}
     for path in sorted(set(sheets)):
         stream = RecordStream.load(path)
+        devices = _library(stream, "DEVICE")
+        symbols = _library(stream, "SYMBOL")
+        title = (sheet_labels or {}).get(path) or f"{path.parent.name}/{path.stem}"
         for head in stream.sections("SCH_PAGE"):
             sheet = _text(head.payload.get("uuid")) or f"{path.parent.name}/{path.name}#{head.doc_index}"
             summary.sheet_count += 1
+            summary.sheet_titles[sheet] = title
             records = stream.active_records(head.doc_index)
             children = _child_attrs(records)
             for record in records:
@@ -395,12 +504,30 @@ def _schematic_data(
                     attrs = _component_attrs(record, children[record.id])
                     if designator := _text(attrs.get("Designator"), record.payload.get("designator")):
                         summary.designators.append(designator)
-                        try:
-                            x, y = float(record.payload["x"]), float(record.payload["y"])
-                        except (KeyError, TypeError, ValueError, OverflowError):
-                            continue
-                        if isfinite(x) and isfinite(y):
-                            positions.setdefault(designator, (sheet, x, y))
+                        sch = components.setdefault(designator, _SchematicComponent())
+                        device_id = _reference(attrs.get("Device"))
+                        device, _ = devices.get(device_id, ({}, []))
+                        device_attrs = _attrs(device.get("attributes"))
+                        symbol_id = _reference(attrs.get("Symbol")) or _reference(device_attrs.get("Symbol"))
+                        symbol, pin_records = symbols.get(symbol_id, ({}, []))
+                        part_id = _text(record.payload.get("partId"))
+                        # Preserve the first valid placement, accumulating pins across all units.
+                        if sch.sch_x is None:
+                            sch.sch_sheet, sch.sch_sheet_title = sheet, title
+                            sch.sch_x, sch.sch_y = _sheet_xy(record.payload) or (None, None)
+                            sch.sch_symbol_id, sch.sch_device_id, sch.sch_part_id = symbol_id, device_id, part_id
+                        sch.symbol.add_unit(pin_records, part_id)
+                        sch.symbol_title = sch.symbol_title or _text(symbol.get("title")).strip()
+                        sch.device_title = sch.device_title or _text(device.get("title")).strip()
+                        sch.value = sch.value or _text(attrs.get("Value"), device_attrs.get("Value"),
+                                                      device_attrs.get("Manufacturer Part")).strip()
+                        sch.metadata = _device_metadata(device, device_attrs) | sch.metadata
+                elif record.kind in {"TEXT", "STRING"}:
+                    text = _text(record.payload.get("value")).strip() or _text(record.payload.get("text")).strip()
+                    if text and (xy := _sheet_xy(record.payload)):
+                        summary.text_notes.append(SchematicTextNote(
+                            sheet=sheet, sheet_title=title, x=xy[0], y=xy[1], text=text,
+                        ))
                 elif record.kind == "WIRE":
                     summary.wire_count += 1
             pairs.update(_explicit_pairs(records))
@@ -408,7 +535,7 @@ def _schematic_data(
         stream = RecordStream.load(path)
         for index in {record.doc_index for record in stream.records}:
             pairs.update(_explicit_pairs(stream.active_records(index)))
-    return summary, pairs, positions
+    return summary, pairs, components
 
 
 def resolve_project_files(project_path: str | Path) -> dict[str, Any]:
@@ -455,7 +582,8 @@ def resolve_project_files(project_path: str | Path) -> dict[str, Any]:
     else:
         sheets, configs = [], []
     return {"project_name": _text(index.get("name")) or path.stem, "root": root, "index_path": path,
-            "pcb_path": pcb, "sheet_paths": list(dict.fromkeys(sheets)), "config_paths": sorted(set(configs))}
+            "pcb_path": pcb, "sheet_paths": list(dict.fromkeys(sheets)), "config_paths": sorted(set(configs)),
+            "sheet_labels": {p: f"{p.parent.name}/{p.stem}" for p in sheets}}
 
 
 def load_board(path: str | Path) -> BoardIR:
@@ -466,6 +594,6 @@ def load_board(path: str | Path) -> BoardIR:
     if path.suffix.lower() != ".eprj3":
         raise ValueError(f"Expected an .eprj3 project or .epcb2 board: {path}")
     files = resolve_project_files(path)
-    summary, pairs, positions = _schematic_data(files["sheet_paths"], files["config_paths"])
+    summary, pairs, components = _schematic_data(files["sheet_paths"], files["config_paths"], files["sheet_labels"])
     pcb = files["pcb_path"]
-    return _extract(RecordStream.load(pcb), pcb, files["project_name"], path, summary, pairs, positions)
+    return _extract(RecordStream.load(pcb), pcb, files["project_name"], path, summary, pairs, components)

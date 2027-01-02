@@ -3,6 +3,7 @@
 import json
 import os
 import re
+from typing import Any
 from urllib import request
 
 from .models import AdvisorConfig, TokenUsage
@@ -57,6 +58,48 @@ class OpenAICompatibleClient:
                          or PROVIDER_BASE_URLS.get(self.provider, ""))
         self.timeout_s = config.timeout_s
 
+    def _post_chat(self, body: dict[str, Any]) -> dict[str, Any]:
+        if not (self.base_url and self.model and (self.api_key or self.provider == "ollama")):
+            raise ValueError("CPCO LLM endpoint is not configured")
+        headers = {"Content-Type": "application/json"}
+        if self.api_key:
+            headers["Authorization"] = f"Bearer {self.api_key}"
+        call = request.Request(f"{self.base_url.rstrip('/')}/chat/completions",
+                               data=compact(body).encode(), headers=headers)
+        with request.urlopen(call, timeout=self.timeout_s) as response:
+            return parse_object(json.load(response))
+
+    def chat_with_tools(
+        self, system_prompt: str, messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None = None, *, tool_choice: str = "auto",
+    ) -> tuple[dict[str, Any], TokenUsage]:
+        """Return the assistant message intact so tool calls survive the round trip."""
+        prompt = dict(messages=messages, tools=tools or [], tool_choice=tool_choice)
+        if self.responder is not None:
+            result = parse_object(self.responder({"system": system_prompt, **prompt}))
+            if "choices" not in result:
+                message = result
+                if "tool_calls" not in result and result.get("role") != "assistant":
+                    message = {"role": "assistant", "content": compact(result)}
+                return message, estimate_usage(system_prompt, prompt, message)
+        else:
+            body = dict(model=self.model, temperature=0,
+                        messages=[dict(role="system", content=system_prompt), *messages])
+            if tools:
+                body.update(tools=tools, tool_choice=tool_choice)
+            else:
+                body["response_format"] = {"type": "json_object"}
+            result = self._post_chat(body)
+        try:
+            message = parse_object(result["choices"][0]["message"])
+        except (IndexError, KeyError, TypeError) as exc:
+            raise ValueError("Missing assistant chat message") from exc
+        usage = result.get("usage")
+        if not isinstance(usage, dict) or not usage:
+            return message, estimate_usage(system_prompt, prompt, message)
+        p, c = usage.get("prompt_tokens", 0), usage.get("completion_tokens", 0)
+        return message, TokenUsage(prompt_tokens=p, completion_tokens=c, total_tokens=usage.get("total_tokens", p + c))
+
     def chat_json(self, system_prompt: str, user_prompt: str | dict) -> tuple[dict, TokenUsage]:
         prompt = user_prompt if isinstance(user_prompt, str) else compact(user_prompt)
         if self.responder is not None:
@@ -64,17 +107,9 @@ class OpenAICompatibleClient:
             if "choices" not in result:
                 return result, estimate_usage(system_prompt, prompt, result)
         else:
-            if not (self.base_url and self.model and (self.api_key or self.provider == "ollama")):
-                raise ValueError("CPCO LLM endpoint is not configured")
-            headers = {"Content-Type": "application/json"}
-            if self.api_key:
-                headers["Authorization"] = f"Bearer {self.api_key}"
             body = dict(model=self.model, response_format={"type": "json_object"}, temperature=0,
                         messages=[dict(role="system", content=system_prompt), dict(role="user", content=prompt)])
-            call = request.Request(f"{self.base_url.rstrip('/')}/chat/completions",
-                                   data=compact(body).encode(), headers=headers)
-            with request.urlopen(call, timeout=self.timeout_s) as response:
-                result = parse_object(json.load(response))
+            result = self._post_chat(body)
         try:
             data = parse_object(result["choices"][0]["message"]["content"])
         except (IndexError, KeyError, TypeError) as exc:

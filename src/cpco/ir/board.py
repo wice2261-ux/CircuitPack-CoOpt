@@ -35,6 +35,9 @@ class PadInstance(BaseModel):
     height_mm: float = 0.0
     layer_id: int = 1
     shape: str = "RECT"
+    pin_name: str = ""
+    pin_type: str = ""
+    pin_name_source: str = ""
 
 
 class ComponentInstance(BaseModel):
@@ -56,6 +59,15 @@ class ComponentInstance(BaseModel):
     sch_y: float | None = None
     courtyard_bbox: BBox2D | None = None
     pads: list[PadInstance] = Field(default_factory=list)
+    tags: list[str] = Field(default_factory=list)
+    lcsc_part: str = ""
+    lcsc_part_name: str = ""
+    manufacturer_part: str = ""
+    manufacturer: str = ""
+    description: str = ""
+    symbol_title: str = ""
+    sch_sheet_title: str = ""
+    metadata_unknowns: list[str] = Field(default_factory=list)
 
 
 class TrackSegment(BaseModel):
@@ -107,11 +119,21 @@ class DiffPairDef(BaseModel):
     group_name: str | None = None
 
 
+class SchematicTextNote(BaseModel):
+    sheet: str = ""
+    sheet_title: str = ""
+    x: float
+    y: float
+    text: str
+
+
 class SchematicSummary(BaseModel):
     sheet_count: int = 0
     component_count: int = 0
     wire_count: int = 0
     designators: list[str] = Field(default_factory=list)
+    sheet_titles: dict[str, str] = Field(default_factory=dict)
+    text_notes: list[SchematicTextNote] = Field(default_factory=list)
 
 
 class BoardIR(BaseModel):

@@ -2,7 +2,7 @@
 
 from .consistency import ContactEvidence, DefectDiff, DefectKey, LengthMetricKind, SolveStatus
 from .rules import (
-    RuleValue, NativeRuleInventory, LayerSpecV2, LayerOperationPolicyV2,
+    RuleValue, NativeRuleInventory, LayerPhysEntryV2, LayerSpecV2, LayerOperationPolicyV2,
     SourceSnapshotV2, ManufacturingProfileV2, RunPolicyV2, ResolvedRuleSet, resolve_effective_rules,
 )
 from .board import (
@@ -27,7 +27,7 @@ from .spi import (
 
 __all__ = [
     "ContactEvidence", "DefectDiff", "DefectKey", "LengthMetricKind", "SolveStatus",
-    "RuleValue", "NativeRuleInventory", "LayerSpecV2", "LayerOperationPolicyV2",
+    "RuleValue", "NativeRuleInventory", "LayerPhysEntryV2", "LayerSpecV2", "LayerOperationPolicyV2",
     "SourceSnapshotV2", "ManufacturingProfileV2", "RunPolicyV2", "ResolvedRuleSet", "resolve_effective_rules",
     "BBox2D", "BoardIRv2", "ComponentV2", "DiffPairV2", "GeometryRegion", "NetV2",
     "PadV2", "Point2D", "TrackV2", "ViaV2", "AnchorHintV2", "ConstraintTier", "Contractv2",

@@ -49,12 +49,40 @@ class NativeRuleInventory(ProtocolModel):
     authorized_blind_spans: dict[str, list[int]] = {}
 
 
+ThicknessUnit = Literal["mil", "mm", "unknown"]
+StackupConfidence = Literal["confirmed", "raw_partial", "unverified"]
+
+
+class LayerPhysEntryV2(ProtocolModel):
+    """Native physical layer evidence. Confidence describes the fields, not impedance."""
+
+    layer_id: int
+    z_index: int | None = None
+    layer_role: Literal["copper", "dielectric", "solder_mask", "silkscreen", "paste", "other"] = "other"
+    layer_name: str = ""
+    material: str = ""
+    thickness_raw: float | None = None
+    thickness_unit: ThicknessUnit = "unknown"
+    thickness_mm: float | None = None
+    permittivity_raw: float | None = None
+    loss_tangent_raw: float | None = None
+    confidence: StackupConfidence = "unverified"
+    source: str = "epcb2.LAYER_PHYS"
+    unknowns: list[str] = Field(default_factory=list)
+
+
 class LayerSpecV2(ProtocolModel):
     layer_id: int
     z_index: int
     native_layer_type: str
     side: Literal["OUTER_TOP", "INNER", "OUTER_BOTTOM"]
     pour_nets: list[str] = []
+    material: str = ""
+    thickness_raw: float | None = None
+    thickness_unit: ThicknessUnit = "unknown"
+    thickness_mm: float | None = None
+    permittivity_raw: float | None = None
+    stackup_confidence: StackupConfidence = "unverified"
 
 
 Permission = Literal["allow", "prefer_avoid", "forbid", "requires_validation"]

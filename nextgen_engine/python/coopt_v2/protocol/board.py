@@ -8,7 +8,7 @@ from shapely.geometry import LineString, Point, Polygon, box
 from shapely.geometry.polygon import orient
 
 from .base import BBox2D, Point2D, ProtocolModel
-from .rules import LayerSpecV2, LayerOperationPolicyV2, NativeRuleInventory, SourceSnapshotV2
+from .rules import LayerOperationPolicyV2, LayerPhysEntryV2, LayerSpecV2, NativeRuleInventory, SourceSnapshotV2
 
 XY = tuple[float, float]
 Ring = list[XY]
@@ -111,6 +111,9 @@ class PadV2(ProtocolModel):
     hole_outline_mm: Ring = Field(default_factory=list)
     allow_via_in_pad: bool | None = None
     solder_mask_expansion_mm: float | None = None
+    pin_name: str = ""
+    pin_type: str = ""
+    pin_name_source: str = ""
 
     def _hole_pose(self, shape):
         shape = affinity.translate(shape, self.hole_offset_x_mm, self.hole_offset_y_mm)
@@ -186,6 +189,15 @@ class ComponentV2(ProtocolModel):
     # Preserve holes and disconnected footprint contours when there is more than one ring.
     courtyard_parts_mm: list[tuple[Ring, list[Ring]]] = Field(default_factory=list)
     pads: list[PadV2] = Field(default_factory=list)
+    tags: list[str] = Field(default_factory=list)
+    lcsc_part: str = ""
+    lcsc_part_name: str = ""
+    manufacturer_part: str = ""
+    manufacturer: str = ""
+    description: str = ""
+    symbol_title: str = ""
+    sch_sheet_title: str = ""
+    metadata_unknowns: list[str] = Field(default_factory=list)
 
     @property
     def comp_id(self) -> str:
@@ -288,6 +300,9 @@ class BoardIRv2(ProtocolModel):
     vias: list[ViaV2] = Field(default_factory=list)
     nets: list[NetV2] = Field(default_factory=list)
     diff_pairs: list[DiffPairV2] = Field(default_factory=list)
+    layer_phys_raw: list[LayerPhysEntryV2] = Field(default_factory=list)
+    schematic_text_notes: list[dict] = Field(default_factory=list)
+    sheet_titles: dict[str, str] = Field(default_factory=dict)
 
     @model_validator(mode="after")
     def index_outline(self):

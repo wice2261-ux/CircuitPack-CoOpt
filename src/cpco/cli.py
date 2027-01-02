@@ -1,6 +1,7 @@
 """CircuitPack-CoOpt command line."""
 
 import argparse
+from hashlib import sha256
 import json
 import math
 import sys
@@ -327,10 +328,67 @@ def _drc_cli(args: argparse.Namespace) -> tuple[dict, str]:
     return report.model_dump(mode="json"), "\n".join(lines)
 
 
+def _query_cli(args: argparse.Namespace) -> tuple[dict, str]:
+    from coopt_v2.query import EngineeringSession, QueryResult, dispatch_tool
+    from coopt_v2.query.session import _source_digest
+
+    params = json.loads(args.args_file.read_text(encoding="utf-8-sig") if args.args_file else args.args)
+    if not isinstance(params, dict):
+        raise ValueError("Tool arguments must be a JSON object")
+    project = args.project_path.resolve()
+    contract = args.constraints.resolve() if args.constraints else None
+    cache = None
+    result = None
+    if args.cache_dir:
+        directory = args.cache_dir.resolve()
+        if directory.is_relative_to(project.parent):
+            raise ValueError("--cache-dir must be outside the project directory")
+        source = _source_digest(project, contract)
+        key = json.dumps([source, str(project), str(contract), args.tool, params, args.contract_overlay],
+                         sort_keys=True, separators=(",", ":"), allow_nan=False)
+        cache = directory / (sha256(key.encode()).hexdigest() + ".json")
+        if cache.is_file() and not cache.is_symlink():
+            try:
+                result = QueryResult.model_validate_json(cache.read_bytes())
+            except ValueError:
+                pass  # Ignore incomplete cache entries.
+
+    if result is None:
+        session = EngineeringSession.from_path(project, contract_path=contract,
+                                               contract_overlay=args.contract_overlay)
+        result = dispatch_tool(session, args.tool, params)
+        if cache and session.source_digest == source:
+            cache.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                # Exclusive creation prevents overwriting links or a concurrent writer.
+                with cache.open("x", encoding="utf-8") as stream:
+                    stream.write(result.model_dump_json())
+            except FileExistsError:
+                pass
+    data = result.model_dump(mode="json")
+    return data, f"{args.tool} ({result.status})\n{json.dumps(data, ensure_ascii=False, indent=2)}"
+
+
 def _parser() -> argparse.ArgumentParser:
+    from coopt_v2.query import P0B_TOOL_NAMES
+
     parser = argparse.ArgumentParser(prog="cpco", description="Inspect EasyEDA Pro projects and PCB data.")
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     commands = parser.add_subparsers(dest="command", required=True)
+    query = commands.add_parser("query", help="Run a read-only engineering query")
+    query.add_argument("project_path", type=Path, metavar="PROJECT_OR_PCB")
+    query.add_argument("tool", choices=P0B_TOOL_NAMES)
+    arguments = query.add_mutually_exclusive_group()
+    arguments.add_argument("--args", default="{}", help="JSON object of tool arguments")
+    arguments.add_argument("--args-file", type=Path, help="Read tool arguments from a UTF-8 JSON file")
+    query.add_argument("--cache-dir", type=Path, help="Cache results outside the project directory")
+    query.set_defaults(handler=_query_cli)
+    server = commands.add_parser("mcp-server", help="Serve read-only engineering queries over stdio")
+    server.add_argument("--project", type=Path)
+    for command in (query, server):
+        command.add_argument("--constraints", type=Path)
+        command.add_argument("--contract-overlay", action="store_true")
+
     doctor = commands.add_parser("doctor", help="Check the installed desktop CLI and editor mode")
     importer = commands.add_parser("import-epro2", help="Import an archive as an .eprj3 folder project")
     importer.add_argument("epro2_path", type=Path)
@@ -439,7 +497,7 @@ def _parser() -> argparse.ArgumentParser:
     drc.set_defaults(handler=_drc_cli)
 
     for command in (doctor, importer, blank, inspect, validate, decompile, install, export, selector, compiler, coopt,
-                    benchmark, drc):
+                    benchmark, drc, query):
         command.add_argument("--json", action="store_true", help="Print JSON")
     return parser
 
@@ -448,6 +506,11 @@ def main(argv: list[str] | None = None) -> int:
     from cpco.spi import EngineError
 
     args = _parser().parse_args(argv)
+    if args.command == "mcp-server":
+        from .mcp_server import MCPServer
+
+        return MCPServer(default_project=args.project, default_contract=args.constraints,
+                         contract_overlay=args.contract_overlay).serve_stdio()
     status = 0
     try:
         if args.command == "inspect":
@@ -472,6 +535,8 @@ def main(argv: list[str] | None = None) -> int:
                 status = int(any((entry["validation_errors"] or 0) > 0 for entry in data["entries"]))
             elif args.command == "drc":
                 status = int(not data["passed"])
+            elif args.command == "query":
+                status = int(data["status"] == "error")
     except (OSError, ValueError, LcedaCliError, EngineError) as exc:
         detail = "\n".join([str(exc), *getattr(exc, "__notes__", [])])
         if args.json:

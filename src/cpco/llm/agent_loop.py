@@ -47,6 +47,7 @@ from coopt_v2.protocol import (
     ZoneHint,
 )
 from coopt_v2.protocol.rules import resolve_effective_rules
+from coopt_v2.query import EngineeringSession, dispatch_tool, openai_tool_schemas
 from coopt_v2.waivers import eligible_passives, waiver_allowed
 from cpco.pack.clustering import _DECOUPLING_TARGETS, _edge_lock, classify_component, is_ground_net, is_power_net
 
@@ -217,7 +218,7 @@ def _pin_sides(comp) -> dict[str, list[str]]:
         else:
             side = "N" if y > 0 else "S"
         sides[side][pad.net] += 1
-    return {side: [net for net, _ in counts.most_common(4)] for side, counts in sides.items()}
+    return {side: [net for net, _ in counts.most_common()] for side, counts in sides.items()}
 
 
 def build_upstream_digest(
@@ -235,10 +236,13 @@ def build_upstream_digest(
         {"layer": r.layer_ids[0] if r.layer_ids else 0, "net": r.net}
         for r in board.geometry_regions if r.feature_role == "pour_intent" and r.net
     ]
+    trimmed = set()
     keepouts = [
         {"id": r.region_id[:16], "layers": r.layer_ids, "prohibit": r.prohibit_types}
         for r in board.geometry_regions if r.kind == "keepout"
-    ][:8]
+    ]
+    if any(len(r.region_id) > 16 for r in board.geometry_regions if r.kind == "keepout"):
+        trimmed.add("keepouts.id")
 
     comp_min_pitch: dict[str, float | None] = {}
     net_pin_counts: Counter[str] = Counter()
@@ -269,18 +273,35 @@ def build_upstream_digest(
         shape = courtyard_world(comp, ComponentPoseV2.from_component(comp))
         courtyards.append(shape)
         x0, y0, x1, y1 = shape.bounds
+        title = comp.device_title or comp.value or comp.package
+        if len(title) > 28:
+            trimmed.add("title")
         row = {
             "ref": comp.designator,
             "size_mm": [round(x1 - x0, 2), round(y1 - y0, 2)],
             "x_mm": round(comp.x_mm, 2), "y_mm": round(comp.y_mm, 2), "angle": round(comp.angle_deg, 2),
-            "title": (comp.device_title or comp.value or comp.package)[:28],
+            "title": title[:28],
             "pads": len(comp.pads),
             "layer": comp.layer,
         }
         if comp_min_pitch[comp.id] is not None:
             row["pitch"] = round(comp_min_pitch[comp.id], 3)
         if len(comp.pads) >= 6:
-            row["pin_sides"] = _pin_sides(comp)
+            sides = _pin_sides(comp)
+            if any(len(nets) > 4 for nets in sides.values()):
+                trimmed.add("pin_sides")
+            row["pin_sides"] = {side: nets[:4] for side, nets in sides.items()}
+        if comp.tags:
+            row["tags"] = comp.tags[:3]
+            if len(comp.tags) > 3:
+                trimmed.add("tags")
+        if comp.lcsc_part:
+            row["lcsc"] = comp.lcsc_part
+        hints = [f"{p.pad_number}={p.pin_name}" for p in comp.pads if p.pin_name and p.pin_name != p.pad_number]
+        if hints:
+            row["pin_names"] = hints[:6]
+            if len(hints) > 6:
+                trimmed.add("pin_names")
         if any(p.is_through_hole or p.hole_mm for p in comp.pads):
             row["th"] = True
         oh = _edge_overhang_mm(board, comp, shape=shape)
@@ -318,7 +339,7 @@ def build_upstream_digest(
         "overlaps": overlaps,
         "copper_layers": board.active_copper_layers,
         "pours": pours,
-        "keepouts": keepouts,
+        "keepouts": keepouts[:8],
         "component_keepouts": [item.model_dump() for item in base_contract.component_keepouts],
         "mounting_holes": [
             {"x_mm": round(v.x_mm, 2), "y_mm": round(v.y_mm, 2),
@@ -360,24 +381,62 @@ def build_upstream_digest(
     # Budget for ownership before optional titles, preserving the footprint inventory.
     if agent_intents:
         payload["design_intents"] = list(agent_intents)
-    budget = max_tokens - estimate_tokens(_UPSTREAM_SYSTEM) - estimate_tokens(payload)
-    pairs = [{"cap": d.cap_ref, "target": d.target_ic, "net": d.power_net}
-             for d in base_contract.decoupling[:24]]
-    if estimate_tokens(comp_rows) + estimate_tokens(pairs) >= budget:
-        comp_rows = [{k: v for k, v in row.items() if k not in ("title", "pitch")} for row in comp_rows]
-    if estimate_tokens(comp_rows) + estimate_tokens(pairs) >= budget:
+    if board.schematic_text_notes:
+        payload["schematic_notes"] = [
+            {key: note.get(key) for key in ("sheet", "x", "y", "text")}
+            for note in board.schematic_text_notes
+        ]
+    if board.sheet_titles:
+        payload["sheet_titles"] = board.sheet_titles
+    unknowns = []
+    for layer in board.layer_phys_raw:
+        if layer.layer_role == "dielectric":
+            prefix = f"layer:{layer.layer_id}:"
+            if not layer.permittivity_raw:
+                unknowns.append(prefix + "permittivity_unknown")
+            unknowns.extend(prefix + reason for reason in layer.unknowns)
+
+    payload["components"] = comp_rows
+    payload["decoupling_pairs"] = [
+        {"cap": d.cap_ref, "target": d.target_ic, "net": d.power_net}
+        for d in base_contract.decoupling[:24]
+    ]
+    totals = {"components": len(board.components), "decoupling_pairs": len(base_contract.decoupling),
+              "keepouts": len(keepouts)}
+    limits = [f"truncated:module_groups.{g.pack_id}.members(8/{len(g.members)})"
+              for g in base_contract.module_groups if len(g.members) > 8]
+    if len(net_pin_counts) > 14:
+        limits.append(f"truncated:top_nets(14/{len(net_pin_counts)})")
+    budget = max_tokens - estimate_tokens(_UPSTREAM_SYSTEM)
+
+    def remaining() -> int:
+        reasons = limits.copy()
+        payload["coverage"] = {}
+        for key, total in totals.items():
+            shown = len(payload[key])
+            payload["coverage"][key] = {"total": total, "shown": shown}
+            if shown < total:
+                reasons.append(f"truncated:{key}({shown}/{total})")
+        if trimmed:
+            reasons.append("trimmed_fields:" + ",".join(sorted(trimmed)))
+        payload["truncated"] = bool(reasons)
+        payload["unknowns"] = unknowns + reasons
+        return budget - estimate_tokens(payload)
+
+    for fields in (("pin_names",), ("title", "pitch"), ("tags", "lcsc"), ("angle", "pin_sides")):
+        if remaining() >= 0:
+            return payload
         for row in comp_rows:
-            if "pin_sides" in row:
-                row["pin_sides"] = {side: nets[:2] for side, nets in row["pin_sides"].items()}
-            else:
-                row.pop("angle")
-    for key, rows in (("components", comp_rows), ("decoupling_pairs", pairs)):
-        for row in rows:
-            cost = estimate_tokens(compact(row) + ",")
-            if cost > budget:
-                break
-            budget -= cost
-            payload[key].append(row)
+            for field in fields:
+                if field in row:
+                    trimmed.add(field)
+                    del row[field]
+    # Remove rows in batches, rechecking the cost of the updated coverage markers.
+    for key in ("decoupling_pairs", "components"):
+        rows = payload[key]
+        while (balance := remaining()) < 0 and rows:
+            while balance < 0 and rows:
+                balance += estimate_tokens(rows.pop())
     return payload
 
 
@@ -880,6 +939,75 @@ def _invoke_json_stage(
     return data, record
 
 
+def run_tool_calling_stage(
+    *,
+    stage_name: str,
+    system_prompt: str,
+    initial_payload: dict[str, Any],
+    session: EngineeringSession,
+    client: OpenAICompatibleClient,
+    max_tool_rounds: int = 6,
+    max_total_tokens: int = 32000,
+) -> tuple[dict[str, Any] | None, StageTokenRecord, list[dict[str, Any]]]:
+    """Run bounded read-only queries, reserving one tool-free completion on exhaustion."""
+    started = perf_counter()
+    record = StageTokenRecord(stage=stage_name, mode="api", provider=client.provider,
+                              model=client.model, estimated=False)
+    messages = [{"role": "user", "content": compact(initial_payload)}]
+    tools = openai_tool_schemas()
+    trace = []
+    wrapping = False
+    try:
+        while True:
+            wrapping = record.calls >= max_tool_rounds or record.total_tokens >= max_total_tokens
+            if wrapping:
+                messages.append({"role": "user", "content": (
+                    "Emit the final strict JSON patch now. Do not make further tool calls."
+                )})
+            record.calls += 1
+            message, usage = client.chat_with_tools(
+                system_prompt, messages.copy(), tools=None if wrapping else tools,
+                tool_choice="none" if wrapping else "auto",
+            )
+            record.prompt_tokens += usage.prompt_tokens
+            record.completion_tokens += usage.completion_tokens
+            record.total_tokens += usage.total_tokens
+            record.estimated |= usage.estimated
+            calls = message.get("tool_calls")
+            if not calls:
+                data = parse_object(message.get("content"))
+                record.rationale = str(data.get("rationale", ""))[:200]
+                return data, record, trace
+            if wrapping:
+                raise ValueError("Expected final JSON patch, received additional tool calls")
+            if not isinstance(calls, list):
+                raise ValueError("Expected a list of tool calls")
+            messages.append({"role": "assistant", **message})
+            for call in calls:
+                if not isinstance(call, dict) or not isinstance(call.get("function"), dict):
+                    raise ValueError("Malformed tool call")
+                function = call["function"]
+                call_id, name = call.get("id"), function.get("name")
+                if not isinstance(call_id, str) or not isinstance(name, str):
+                    raise ValueError("Missing tool call ID or name")
+                args = function.get("arguments", {})
+                try:
+                    args = parse_object(args)
+                    result = dispatch_tool(session, name, args).model_dump(mode="json")
+                except (ValueError, TypeError) as exc:
+                    result = {"status": "error", "data": {"error": str(exc)}}
+                messages.append({"role": "tool", "tool_call_id": call_id,
+                                 "name": name, "content": compact(result)})
+                trace.append({"tool_call_id": call_id, "name": name, "arguments": args,
+                              "status": result["status"], "result": result})
+    except (ValueError, TypeError, OSError) as exc:
+        reason = "Tool circuit breaker: final patch unavailable" if wrapping else "Agent stage failed"
+        record.rationale = f"{reason} ({type(exc).__name__}: {exc})"
+        return None, record, trace
+    finally:
+        record.latency_ms = round((perf_counter() - started) * 1000.0, 2)
+
+
 def compile_upstream_semantic_contract(
     board: BoardIRv2,
     base_contract: Contractv2,
@@ -889,15 +1017,25 @@ def compile_upstream_semantic_contract(
     schematic_summary: dict[str, Any] | None = None,
     agent_intents: Sequence[str] = (),
     harness_dir: Path | None = None,
+    enable_tool_calling: bool = False,
+    max_tool_rounds: int = 6,
+    session: EngineeringSession | None = None,
 ) -> tuple[Contractv2, StageTokenRecord, list[str], list[str]]:
     """Stage 1: Produce a validated Contractv2 from schematic + board digest."""
     digest = build_upstream_digest(board, base_contract, schematic_summary, agent_intents=agent_intents)
-    data, record = _invoke_json_stage(
-        stage_name="upstream_constraints", mode=mode, system_prompt=_UPSTREAM_SYSTEM,
-        payload=digest, client=client,
-        rule_fn=lambda: _rule_upstream_patch(board, base_contract, digest),
-        harness_dir=harness_dir,
-    )
+    if mode == "api" and enable_tool_calling:
+        data, record, _ = run_tool_calling_stage(
+            stage_name="upstream_constraints", system_prompt=_UPSTREAM_SYSTEM,
+            initial_payload=digest, session=session or EngineeringSession.from_board(board, base_contract),
+            client=client, max_tool_rounds=max_tool_rounds,
+        )
+    else:
+        data, record = _invoke_json_stage(
+            stage_name="upstream_constraints", mode=mode, system_prompt=_UPSTREAM_SYSTEM,
+            payload=digest, client=client,
+            rule_fn=lambda: _rule_upstream_patch(board, base_contract, digest),
+            harness_dir=harness_dir,
+        )
     if not isinstance(data, dict):
         return base_contract, record, [], [record.rationale] if record.rationale else []
     provenance = f"agent_{mode}_upstream"

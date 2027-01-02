@@ -4,7 +4,7 @@ import json
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 from hashlib import sha256
-from math import cos, isclose, sin, tau
+from math import cos, isclose, isfinite, sin, tau
 from pathlib import Path
 
 from shapely import affinity
@@ -29,7 +29,8 @@ from ..protocol import (
 from ..protocol.board import FootprintOutline
 from ..protocol.rules import (
     MECHANICAL_GAP_MM,
-    LayerOperationPolicyV2, LayerSpecV2, NativeRuleInventory, RuleValue, SourceSnapshotV2, feature_fingerprint,
+    LayerOperationPolicyV2, LayerPhysEntryV2, LayerSpecV2, NativeRuleInventory, RuleValue, SourceSnapshotV2,
+    feature_fingerprint,
 )
 from .paths import PathPolygon, contours_to_polygons, path_contours_mm, path_to_polygons_mm, polygon_parts
 from .resolve import resolve_contract_v2
@@ -639,6 +640,88 @@ def infer_layer_operation_policies(layer_stack, snapshot=None, *, explicit_only=
     return policies
 
 
+def _physical_role(layer_id, label, material, between_copper, is_copper):
+    if is_copper:
+        return "copper"
+    label = label.upper().replace("_", "").replace(" ", "").replace("-", "")
+    if layer_id in (5, 6) or "SOLDERMASK" in label:
+        return "solder_mask"
+    if layer_id in (3, 4) or "SILK" in label:
+        return "silkscreen"
+    if layer_id in (7, 8) or "PASTE" in label:
+        return "paste"
+    substrate = label + " " + material.upper().replace("-", "")
+    if layer_id >= 300 or between_copper or any(
+        token in substrate for token in ("DIELECTRIC", "SUBSTRATE", "CORE", "PREPREG", "FR4")
+    ):
+        return "dielectric"
+    return "other"
+
+
+def _physical_number(value) -> float | None:
+    if isinstance(value, (int, float)) and not isinstance(value, bool) and isfinite(value):
+        return float(value)
+    return None
+
+
+def _layer_phys(records, layers, active) -> list[LayerPhysEntryV2]:
+    """Retain native zeroes as evidence, without treating them as measured properties."""
+    definitions = {layer.layer_id: layer for layer in layers}
+    copper = set(active) | {layer.layer_id for layer in layers
+                            if layer.is_copper or layer.layer_type.upper() == "INNER_PLANE"}
+    physical = []
+    copper_z = []
+    for record in records:
+        if record.kind != "LAYER_PHYS" or (layer_id := _layer_id(record)) is None:
+            continue
+        z = _physical_number(record.payload.get("zIndex"))
+        z_index = int(z) if z is not None and z.is_integer() else None
+        if layer_id in copper and z_index is not None:
+            copper_z.append(z_index)
+        physical.append((layer_id, z_index, record.payload))
+
+    first_z, last_z = min(copper_z, default=0), max(copper_z, default=0)
+    entries = []
+    for layer_id, z_index, data in physical:
+        layer = definitions.get(layer_id)
+        name = layer.name if layer else ""
+        label = f"{layer.layer_type} {name}" if layer else ""
+        material = _text(data.get("material")).strip()
+        between = z_index is not None and first_z < z_index < last_z
+        role = _physical_role(layer_id, label, material, between, layer_id in copper)
+        thickness = _physical_number(data.get("thickness"))
+        permittivity = _physical_number(data.get("permittivity"))
+        has_thickness = thickness is not None and thickness > 0
+        unknowns = []
+        if not has_thickness:
+            unknowns.append("thickness_missing_or_zero")
+        if role in ("copper", "dielectric") and not material:
+            unknowns.append("material_missing")
+        confidence = "unverified"
+        if role == "dielectric":
+            if permittivity is None or permittivity <= 0:
+                unknowns.append("permittivity_missing_or_zero")
+            if unknowns:
+                unknowns.append("impedance_unverified")
+            if has_thickness and material:
+                confidence = "raw_partial" if unknowns else "confirmed"
+        elif role == "copper":
+            if has_thickness and material:
+                confidence = "confirmed"
+            elif has_thickness or material:
+                confidence = "raw_partial"
+        elif role != "other" and has_thickness:
+            confidence = "raw_partial"
+        entries.append(LayerPhysEntryV2(
+            layer_id=layer_id, z_index=z_index, layer_role=role, layer_name=name, material=material,
+            thickness_raw=thickness, thickness_unit="mil" if has_thickness else "unknown",
+            thickness_mm=round(mil_to_mm(thickness), 6) if has_thickness else None,
+            permittivity_raw=permittivity, loss_tangent_raw=_physical_number(data.get("lossTangent")),
+            confidence=confidence, unknowns=unknowns,
+        ))
+    return sorted(entries, key=lambda entry: (entry.z_index is None, entry.z_index, entry.layer_id))
+
+
 def load_board_v2(path: str | Path) -> BoardIRv2:
     """Read project metadata through cpco and reconstruct exact PCB geometry from its stream."""
     path = Path(path)
@@ -648,8 +731,8 @@ def load_board_v2(path: str | Path) -> BoardIRv2:
     _, records = _pcb_records(stream)
     layers, outline_layers, copper = _layers(records)
     layer_types = {layer.layer_id: layer.layer_type.upper() for layer in layers}
-    physical_order = {_layer_id(r): r.payload["zIndex"] for r in records
-                      if r.kind == "LAYER_PHYS" and r.payload.get("zIndex") is not None}
+    physical = _layer_phys(records, layers, copper)
+    physical_order = {entry.layer_id: entry.z_index for entry in physical if entry.z_index is not None}
     for r in records:
         if r.kind == "LAYER" and layer_types.get(layer := _layer_id(r)) == "INNER_PLANE":
             if r.payload.get("use", not physical_order or layer in physical_order):
@@ -675,9 +758,16 @@ def load_board_v2(path: str | Path) -> BoardIRv2:
             pour_nets[data["layerId"]].add(_text(data.get("netName")))
         if record.kind in {"POUR", "FILL", "LAYER"} and data.get("layerId") in inner and data.get("netName"):
             plane_nets[data["layerId"]].add(_text(data["netName"]))
+    stack_fields = {
+        entry.layer_id: dict(material=entry.material, thickness_raw=entry.thickness_raw,
+                             thickness_unit=entry.thickness_unit, thickness_mm=entry.thickness_mm,
+                             permittivity_raw=entry.permittivity_raw, stackup_confidence=entry.confidence)
+        for entry in physical if entry.layer_role == "copper"
+    }
     stack = [LayerSpecV2(
         layer_id=layer, z_index=physical_order.get(layer, idx), native_layer_type=layer_types.get(layer, "SIGNAL"),
         side={1: "OUTER_TOP", 2: "OUTER_BOTTOM"}.get(layer, "INNER"), pour_nets=sorted(pour_nets[layer]),
+        **stack_fields.get(layer, {}),
     ) for idx, layer in enumerate(active)]
     defaults = {}
     for quantity in ("diameter", "drill"):
@@ -692,6 +782,8 @@ def load_board_v2(path: str | Path) -> BoardIRv2:
         project_name=legacy.project_name, project_path=legacy.project_path,
         geometry_regions=geometry, active_copper_layers=active,
         native_rules=native, source_snapshot=snapshot, layer_stack=stack,
+        layer_phys_raw=physical, sheet_titles=legacy.schematic.sheet_titles,
+        schematic_text_notes=[note.model_dump() for note in legacy.schematic.text_notes],
         layer_operation_policies=infer_layer_operation_policies(stack, snapshot),
         authorized_via_spans=[active, *native.authorized_blind_spans.values()],
         plane_layer_nets={layer: next(iter(nets)) for layer, nets in plane_nets.items() if len(nets) == 1},
