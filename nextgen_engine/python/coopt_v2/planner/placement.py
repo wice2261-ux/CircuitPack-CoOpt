@@ -9,6 +9,7 @@ from shapely.geometry import box
 from shapely.ops import unary_union
 
 from .._geometry import courtyard_world, pad_center_world, pose_digest
+from ..eval._intent_eval import primitive_evaluation
 from ..eval.auditor import AuditReportV2, _outline, _placement_checks, _record_defect_geometry
 from ..eval.copper import _pad_copper, nearby_copper
 from ..protocol import (
@@ -209,6 +210,13 @@ class PlacementScorer:
                 self._pose_keys[comp.id] = key
         if not self.mating_legal(poses, self._courtyards):
             return False
+        # Seed fallback, local improvements and alignment can bypass the CP model.
+        # Recheck hard templates and exact distances on their resulting world poses.
+        for item in self.contract.intents:
+            if item.strength in ("H0", "H1") and item.kind != "region_constraint":
+                evidence = primitive_evaluation(item, self.board, poses, self._courtyards)
+                if evidence.status != "SATISFIED":
+                    return False
         report = AuditReportV2()
         _placement_checks(self.board, self.board, poses, self.contract, self.outline, self.cutouts, report, unlocks,
                           courtyards=self._courtyards)

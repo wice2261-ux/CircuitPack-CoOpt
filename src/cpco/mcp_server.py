@@ -4,7 +4,7 @@ from pathlib import Path
 import sys
 from typing import Any
 
-from coopt_v2.query import EngineeringSession, P0B_TOOL_NAMES, dispatch_tool, mcp_tool_schemas
+from coopt_v2.query import EngineeringSession, P0C_TOOL_NAMES, dispatch_tool, mcp_tool_schemas
 
 from . import __version__
 
@@ -84,7 +84,7 @@ class MCPServer:
             name, args = params.get("name"), params.get("arguments", {})
             if not isinstance(name, str) or not isinstance(args, dict):
                 return _error(request_id, -32602, "Expected a tool name and arguments object")
-            if name not in P0B_TOOL_NAMES:
+            if name not in P0C_TOOL_NAMES:
                 return _error(request_id, -32602, f"Unknown tool: {name}")
             args = args.copy()
             try:

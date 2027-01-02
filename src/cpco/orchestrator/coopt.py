@@ -71,6 +71,8 @@ class CoOptReport(BaseModel):
     endpoint_connectivity_ratio: float | None = None
     repour_summary: dict[str, Any] | None = None
     agent_loop: dict[str, Any] | None = None
+    intent_receipts: list[dict[str, Any]] = []
+    intent_evaluations: list[dict[str, Any]] = []
     release_tier: str | None = None
     release_eligible: bool | None = None
     release_status: str | None = None
@@ -313,7 +315,7 @@ def load_contract_file(
         unknown = sorted(set(raw) - set(Contractv2.model_fields))
         if unknown:
             raise ValueError(f"Unknown Contractv2 field(s): {', '.join(unknown)}")
-        if version != "2.0":
+        if version not in ("2.0", "2.1"):
             messages.append(f"Reading schema_version {version!r} as Contractv2 2.0")
             raw["schema_version"] = "2.0"
         contract = Contractv2.model_validate(raw)
@@ -383,6 +385,7 @@ def _run_coopt_v2_pipeline(
     started: float,
     derived_contract: bool = False,
     explicit_contract_v2: Contractv2 | None = None,
+    intent_patch_path: Path | str | None = None,
     config: CoOptConfig,
     run_native_drc: bool = False,
 ) -> CoOptReport:
@@ -433,6 +436,31 @@ def _run_coopt_v2_pipeline(
         # Derive widths from source copper before unlocked routing is discarded.
         contract_v2 = contract_v1_to_v2(source_v2 if derived_contract else working_v2, contract_v1,
                                         derived=derived_contract)
+
+    intent_receipts = []
+    if intent_patch_path is not None:
+        from coopt_v2.adapters.intent_compiler import compile_intent_patch
+        from coopt_v2.query.session import EngineeringSession, _digest
+
+        # A draft identifies the original board snapshot, before clearing unlocked copper.
+        result = compile_intent_patch(
+            working_v2, contract_v2, json.loads(Path(intent_patch_path).read_bytes()),
+            current_revision=EngineeringSession.revision, board_digest=_digest(source_v2),
+            contract_digest=_digest(contract_v2),
+        )
+        conflicts = [r.intent_id for r in result.receipts if r.status == "CONFLICTED"]
+        if result.errors or conflicts:
+            raise ValueError("Intent patch failed: " + "; ".join(result.errors or conflicts))
+        contract_v2 = result.resolved_v2
+        intent_receipts = [r.model_dump(mode="json") for r in result.receipts]
+        derived_contract = False
+        policy = contract_v2.run_policy
+        if policy.routing_retention != "replace_authorized" or policy.evidence_policy != "use_source_evidence":
+            replace_unlocked_routes = replace_unlocked_routes and policy.routing_retention == "replace_authorized"
+            working_v2 = clear_unlocked_routing(
+                source_v2, retention="replace_authorized" if replace_unlocked_routes else "preserve_existing",
+                evidence_policy=policy.evidence_policy,
+            )
 
     has_pours = any(r.feature_role == "pour_intent" for r in working_v2.geometry_regions)
     native_available = (repour_mode == "native" or (repour_mode == "auto" and run_validate and has_pours)) and (
@@ -621,6 +649,13 @@ def _run_coopt_v2_pipeline(
                 reloaded, contract=active_contract, baseline_board=working_v2,
                 rigid_edge_unlocks=winner_obj.rigid_edge_unlocks, pour_realization_mode="disabled",
             )
+            # Keep the placement trace across the native round trip. All measurements
+            # and statuses remain those of the independently reloaded geometry.
+            trace = {e.intent_id: e for e in winner_obj.audit.intent_evaluations}
+            for evaluation in final_audit.intent_evaluations:
+                if prior := trace.get(evaluation.intent_id):
+                    evaluation.frozen_by_solver = prior.frozen_by_solver.copy()
+                    evaluation.consumers = prior.consumers.copy()
             if use_native_repour:
                 repour_info.update(
                     status="verified",
@@ -767,10 +802,16 @@ def _run_coopt_v2_pipeline(
         written_path, candidate_path = _publish_candidate(
             candidate, pcb, output_dir, write_back, gate, config)
 
+    compiled = {r["intent_id"] for r in intent_receipts if r["status"] in ("COMPILED", "PARTIALLY_COMPILED")}
+    for evaluation in final_audit.intent_evaluations:
+        if evaluation.intent_id in compiled and "intent_compiler" not in evaluation.consumers:
+            evaluation.consumers.insert(0, "intent_compiler")
     report = CoOptReport(
         release_tier=gate["release_tier"], release_eligible=gate["release_eligible"],
         release_status=gate["release_status"], release_blocking_reasons=gate["blocking_reasons"],
         candidate_pcb_path=candidate_path,
+        intent_receipts=intent_receipts,
+        intent_evaluations=[e.model_dump(mode="json") for e in final_audit.intent_evaluations],
         project_name=board_v1.project_name, project_path=board_v1.project_path,
         placement_engine=placer_name, routing_engine=router_name,
         best_iteration=best_snap.iteration, converged=bool(
@@ -802,6 +843,7 @@ def _run_coopt_v2_pipeline(
 
 def run_coopt_project(
     project_path: str | Path, *, contract_path: str | Path | None = None,
+    intent_patch_path: Path | str | None = None,
     contract: ConstraintContract | Contractv2 | None = None, contract_overlay: bool = False,
     placement_engine_spec: str = "builtin",
     routing_engine_spec: str = "builtin", max_iterations: int = 3, out_dir: str | Path | None = None,
@@ -855,6 +897,7 @@ def run_coopt_project(
             project, files, board, contract,
             derived_contract=derived_contract,
             explicit_contract_v2=explicit_contract_v2,
+            intent_patch_path=intent_patch_path,
             config=config,
             placement_engine_spec=placement_engine_spec, routing_engine_spec=routing_engine_spec,
             max_iterations=max_iterations, out_dir=Path(out_dir) if out_dir is not None else None,
@@ -867,6 +910,8 @@ def run_coopt_project(
             llm_responder=llm_responder, started=started,
         )
 
+    if intent_patch_path is not None:
+        raise ValueError("An intent patch requires a V2 pipeline and a non-empty board")
     if explicit_contract_v2 is not None:
         raise ValueError("Contractv2 requires a V2 pipeline and a non-empty board")
     report = CoOptOrchestrator(

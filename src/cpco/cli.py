@@ -233,6 +233,7 @@ def _coopt_cli(args: argparse.Namespace) -> tuple[dict, str]:
         raise ValueError("--validate requires --out-dir or --write-back")
     report = run_coopt_project(
         args.project_path, contract_path=args.constraints, placement_engine_spec=args.placement_engine,
+        intent_patch_path=args.intent_patch,
         config=CoOptConfig(enable_teardrops=args.teardrops, enable_stitch_vias=args.stitch_vias,
                            enable_crystal_guard=args.crystal_guard),
         routing_engine_spec=args.routing_engine, max_iterations=args.iterations, out_dir=args.out_dir,
@@ -335,6 +336,8 @@ def _query_cli(args: argparse.Namespace) -> tuple[dict, str]:
     params = json.loads(args.args_file.read_text(encoding="utf-8-sig") if args.args_file else args.args)
     if not isinstance(params, dict):
         raise ValueError("Tool arguments must be a JSON object")
+    if args.mode is not None and params.setdefault("mode", args.mode) != args.mode:
+        raise ValueError("Conflicting query modes")
     project = args.project_path.resolve()
     contract = args.constraints.resolve() if args.constraints else None
     cache = None
@@ -370,14 +373,15 @@ def _query_cli(args: argparse.Namespace) -> tuple[dict, str]:
 
 
 def _parser() -> argparse.ArgumentParser:
-    from coopt_v2.query import P0B_TOOL_NAMES
+    from coopt_v2.query import P0C_TOOL_NAMES
 
     parser = argparse.ArgumentParser(prog="cpco", description="Inspect EasyEDA Pro projects and PCB data.")
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     commands = parser.add_subparsers(dest="command", required=True)
     query = commands.add_parser("query", help="Run a read-only engineering query")
     query.add_argument("project_path", type=Path, metavar="PROJECT_OR_PCB")
-    query.add_argument("tool", choices=P0B_TOOL_NAMES)
+    query.add_argument("tool", choices=P0C_TOOL_NAMES)
+    query.add_argument("--mode", help="Query mode (also accepted in --args)")
     arguments = query.add_mutually_exclusive_group()
     arguments.add_argument("--args", default="{}", help="JSON object of tool arguments")
     arguments.add_argument("--args-file", type=Path, help="Read tool arguments from a UTF-8 JSON file")
@@ -452,6 +456,7 @@ def _parser() -> argparse.ArgumentParser:
     coopt = commands.add_parser("coopt", help="Co-optimize placement and routing")
     coopt.add_argument("project_path", type=Path, metavar="PROJECT")
     coopt.add_argument("--constraints", type=Path)
+    coopt.add_argument("--intent-patch", type=Path, help="Compile a JSON intent patch against the V2 contract")
     coopt.add_argument("--placement-engine", default="builtin")
     coopt.add_argument("--routing-engine", default="builtin")
     coopt.add_argument("--iterations", type=_positive_iterations, default=3)

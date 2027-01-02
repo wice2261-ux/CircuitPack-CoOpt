@@ -14,10 +14,12 @@ from .._timing import measure
 from ..protocol import BoardIRv2, ComponentPoseV2, Contractv2, PlacementPlanV2, RoutingResultV2
 from ..protocol import DefectDiff, DefectKey, LengthMetricKind, resolve_mobility_policies
 from ..protocol.board import ProtocolModel
+from ..protocol.intents import IntentEvaluation
 from ..protocol.spi import PourRealizationMode
 from ..protocol.constraints import policy_fixed_ids
 from ..protocol.rules import resolve_effective_rules
 from ..waivers import bottom_exemptions, effective_contract
+from ._intent_eval import evaluate_intents, evaluation_id, primitive_evaluation
 from ._manufacturing import ViaPadInteraction as ViaPadInteraction
 from ._manufacturing import check_layer_operations, check_manufacturing, check_preserved, digest
 from .copper import CONTACT_TOL_MM, GEOMETRY_EPS_MM, copper_gap, copper_primitives, nearby_copper, track_length_mm
@@ -68,6 +70,7 @@ class DiffPairAuditItem(ProtocolModel):
 
 
 class AuditReportV2(ProtocolModel):
+    intent_evaluations: list[IntentEvaluation] = Field(default_factory=list, exclude_if=lambda v: not v)
     project_name: str = ""
     pin_net_invariant: bool = True
     overlap_pairs: list[tuple[str, str]] = Field(default_factory=list)
@@ -292,13 +295,17 @@ def _placement_checks(board, baseline, poses, contract, outline, cutouts, report
     original_overhang = set()
     exempt = bottom_exemptions(board, contract, refs)
     locked_layers = {refs.get(ref, ref): side for ref, side in contract.layer_policy.locked_layers.items()}
-    for lock in contract.spatial_locks:
+    from ..planner.mating import EDGES, mating_axis, opening_edge, plug_access_clear, resolve_edge_locks
+
+    edge_checks = {}
+    for index, lock in enumerate(resolve_edge_locks(board, contract.spatial_locks, outline)):
         ref = refs.get(lock.comp_ref)
         if lock.lock_type == "fixed":
             fixed.add(ref or lock.comp_ref)
         elif lock.lock_type == "board_edge":
             if ref is None or outline is None:
                 report.board_edge_violations.append(lock.comp_ref)
+                edge_checks[index] = dict(passed=False, reason="missing_component_or_outline")
                 continue
             initial = courtyard_world(by_id[ref], originals.get(ref, fallback[ref]))
             if lock.allow_courtyard_overhang:
@@ -307,13 +314,31 @@ def _placement_checks(board, baseline, poses, contract, outline, cutouts, report
             old_distance = _edge_distances(initial.bounds, outline.bounds)
             edge = lock.edge if lock.edge in old_distance else min(old_distance, key=lambda e: abs(old_distance[e]))
             current = _edge_distances(courtyards[ref].bounds, outline.bounds)
-            if abs(current[edge] - old_distance[edge]) > lock.edge_tolerance_mm:
+            passed = abs(current[edge] - old_distance[edge]) <= lock.edge_tolerance_mm
+            evidence = dict(edge=edge, gap_mm=current[edge], source_gap_mm=old_distance[edge],
+                            edge_tolerance_mm=lock.edge_tolerance_mm)
+            # Symmetric headers have no lateral mouth unless access was
+            # explicitly requested. Their source-relative edge lock still applies.
+            if lock.facing == "OUTWARD" and (mating_axis(by_id[ref]) or lock.mating_clearance_mm):
+                pose, comp = poses[ref], by_id[ref]
+                if lock.edge != edge:
+                    lock = lock.model_copy(update={"edge": edge})
+                opening = opening_edge(comp, pose.angle_deg, pose.layer)
+                facing = mating_axis(comp) is None or opening == EDGES.index(edge)
+                clear = plug_access_clear(comp, pose, lock, courtyards, poses, outline,
+                                          max_inset=max(.02, lock.edge_tolerance_mm))
+                evidence.update(opening_edge=EDGES[opening] if opening is not None else None,
+                                outward=facing, plug_access_clear=clear)
+                passed = passed and facing and clear
+            if not passed:
                 report.board_edge_violations.append(ref)
+            edge_checks[index] = dict(evidence, passed=passed)
         elif lock.zone_bbox is not None:
             zone = box(*lock.zone_bbox.bounds)
             for ref_id, shape in courtyards.items():
                 if (not lock.comp_ref or ref == ref_id) and shape.intersects(zone):
                     report.component_keepout_violations.append(dict(comp_id=ref_id, region_id=f"forbid_zone:{lock.comp_ref}"))
+    report.board_edge_violations = list(dict.fromkeys(report.board_edge_violations))
     for ref in sorted(fixed):
         original, actual = originals.get(ref, fallback.get(ref)), poses.get(ref)
         if original is None or actual is None or actual.layer != original.layer or (
@@ -331,12 +356,27 @@ def _placement_checks(board, baseline, poses, contract, outline, cutouts, report
         ):
             report.layer_policy_violations.append(ref)
         for region, geometry in keepouts:
-            if region.bound_comp_id and region.bound_comp_id == ref:
+            if region.bound_comp_id == ref or ref in region.except_comp_ids:
                 continue
             if region.applies_to([1 if side == "TOP" else 2]) and (
                 not region.prohibit_types or "COMPONENT" in {p.upper() for p in region.prohibit_types}
             ) and shape.intersects(geometry):
                 report.component_keepout_violations.append(dict(comp_id=ref, region_id=region.region_id))
+    for index, item in enumerate(contract.intents):
+        if item.kind != "region_constraint" or "COMPONENT" not in map(str.upper, item.prohibit_types):
+            continue
+        if item.mode == "keepin" and item.strength.startswith("S"):
+            # Excess is reported as a soft residual, never a physical defect.
+            continue
+        check = primitive_evaluation(item, board, poses, courtyards)
+        for ref in check.violated_refs:
+            if item.scope == "component_bound" and any(
+                d["comp_id"] == ref and d["region_id"].startswith(f"cpco_ko_{refs[item.owner_ref]}")
+                for d in report.component_keepout_violations
+            ):
+                continue
+            report.component_keepout_violations.append(dict(
+                comp_id=ref, region_id=evaluation_id(item, index), reason=item.mode))
     report.layer_policy_violations.extend(sorted(set(locked_layers) - poses.keys()))
     for side in ("TOP", "BOTTOM"):
         ids = sorted(ref for ref, pose in poses.items() if pose.layer == side)
@@ -349,6 +389,7 @@ def _placement_checks(board, baseline, poses, contract, outline, cutouts, report
     report.overlap_pairs.sort()
     _check_templates(contract, refs, originals | {k: v for k, v in fallback.items() if k not in originals},
                      poses, report, {refs.get(r, r) for r in rigid_edge_unlocks}, policies)
+    return edge_checks
 
 
 def _edge_distances(bounds, outline):
@@ -701,7 +742,9 @@ def audit_board_v2(
                            pin_net_invariant=pin_net_invariant,
                            pin_net_digest=digest(reported_pins), ambiguities=contract.ambiguities)
     outline, cutouts = _outline(board)
-    _placement_checks(board, baseline, poses, contract, outline, cutouts, report, rigid_edge_unlocks)
+    courtyards = {c.id: courtyard_world(c, poses[c.id]) for c in board.components}
+    edge_checks = _placement_checks(board, baseline, poses, contract, outline, cutouts, report, rigid_edge_unlocks,
+                                    courtyards=courtyards)
     preview = (realize_pours_conservative(board, placement, routing, contract)
                if pour_realization_mode == "conservative_preview" else None)
     copper = list(copper_primitives(board, poses, routing, preview_fills=preview,
@@ -732,5 +775,6 @@ def audit_board_v2(
     report.total_track_length_mm = fsum(track_length_mm(track) for track in routing.tracks)
     report.via_count = len(routing.vias)
     report.bottom_component_count = sum(pose.layer == "BOTTOM" for pose in poses.values())
+    evaluate_intents(board, contract, placement, poses, courtyards, outline, report, copper, target_nets, edge_checks)
     _record_defect_geometry(report, poses, copper)
     return report

@@ -6,13 +6,15 @@ from shapely.geometry import Point
 
 from cpco.pack.clustering import is_ground_net
 
+from ..adapters.intent_compiler import compile_intent_patch
 from ..eval.auditor import _outline
-from ..protocol import DiffPairV2Constraint, SpatialLockV2
+from ..protocol import IntentPatch, SpatialLockV2
 from ..protocol.rules import resolve_effective_rules
 from ..waivers import waiver_allowed
 
+_PRIMITIVES = {"spatial_relations": "spatial_relation", "symmetry_arrays": "symmetry_array",
+               "region_constraints": "region_constraint"}
 _FUTURE = {
-    **dict.fromkeys(("spatial_relations", "symmetry_arrays", "region_constraints"), "P0-C"),
     **dict.fromkeys(("current_loops", "electrical_paths", "power_branches", "return_references",
                      "thermal_relations", "height_regions", "eco_request"), "P1"),
     "impedance_targets": "P2",
@@ -72,6 +74,9 @@ def _check_item(key, item, parts, nets, outline, cutouts, rules, errors):
     if not isinstance(item, dict):
         raise ValueError(f"Expected object in {key}")
     if key == "spatial_locks":
+        if item.get("lock_type") == "forbid_zone" and not item.get("comp_ref"):
+            SpatialLockV2.model_validate(item | {"comp_ref": ""}, strict=True)
+            return
         SpatialLockV2.model_validate(item, strict=True)
     for field in ("comp_ref", "anchor_ref", "target_ic", "cap_ref"):
         if field in item and item[field] not in parts:
@@ -101,8 +106,8 @@ def _check_item(key, item, parts, nets, outline, cutouts, rules, errors):
                 errors.append(f"H0_RULE_CONFLICT: {field}={item[field]} below {floor}")
 
 
-def validate_draft(session, draft):
-    from cpco.llm.agent_loop import apply_upstream_semantic_patch
+def compile_draft(session, draft):
+    """Check uncoerced inputs before compiling the private preview used by Q05 and Q06."""
 
     board = session.board.model_copy(deep=True)
     contract = session.contract.model_copy(deep=True)
@@ -112,18 +117,29 @@ def validate_draft(session, draft):
     outline, cutouts = _outline(board)
     unsupported = [{"key": k, "status": "UNSUPPORTED", "phase": _FUTURE[k]}
                    for k in sorted(draft.keys() & _FUTURE.keys())]
-    unknown = sorted(draft.keys() - _LISTS - _MAPS - _FUTURE.keys() - {"rationale"})
+    unknown = sorted(draft.keys() - IntentPatch.model_fields.keys() - _PRIMITIVES.keys() - _FUTURE.keys())
     errors = [f"Unknown patch key: {k}" for k in unknown]
     warnings, changes, ambiguities = [], [], []
     for conflict in rules.rule_conflicts:
         errors.append(f"H0_RULE_CONFLICT: {conflict}")
-    patch = {}
-    for key, value in sorted(deepcopy(draft).items()):
+    patch = deepcopy(draft)
+    for key, value in sorted(patch.items()):
         try:
             if key in ("waivers", "waiver", "equity_waivers", "waiver_requests"):
                 _check_waivers(contract, value, errors)
             if key in unknown or key in _FUTURE:
                 continue
+            # IntentPatch.model_dump() includes unused optional sections as null.
+            if value is None and draft.get("schema_version") == "2.1" and key in _LISTS | _MAPS:
+                continue
+            if key in _PRIMITIVES:
+                del patch[key]
+                if not isinstance(value, list) or not all(
+                    isinstance(v, dict) and v.get("kind", _PRIMITIVES[key]) == _PRIMITIVES[key] for v in value
+                ):
+                    raise ValueError("Expected list of intent objects")
+                if isinstance(patch.setdefault("intents", []), list):
+                    patch["intents"].extend({"kind": _PRIMITIVES[key]} | v for v in value)
             if key in _LISTS:
                 if not isinstance(value, list):
                     raise ValueError("Expected list")
@@ -133,38 +149,31 @@ def validate_draft(session, draft):
                 raise ValueError("Expected object")
             if key == "rationale" and not isinstance(value, str):
                 raise ValueError("Expected text")
-            if key == "layer_policy" and value.get("policy") not in ("top_only", "prefer_top", "both"):
+            if key == "layer_policy" and value.get("policy", "both") not in ("top_only", "prefer_top", "both"):
                 raise ValueError("Invalid layer policy")
             if key == "decoupling_targets":
                 _check_bindings(parts, value, contract, nets, errors, ambiguities)
-            if key == "diff_pairs":
-                # The upstream compiler only accepts via-budget updates. Validate full
-                # pair definitions here and let the same resolver check their endpoints.
-                pairs = {p.name: p for p in contract.diff_pairs}
-                for raw in value:
-                    previous = pairs.get(raw["name"])
-                    if raw.keys() - DiffPairV2Constraint.model_fields.keys():
-                        raise ValueError("Unknown diff_pair fields")
-                    pair = DiffPairV2Constraint.model_validate(
-                        (previous.model_dump() if previous else {}) | raw, strict=True)
-                    if pair.positive_net == pair.negative_net:
-                        raise ValueError("Differential nets must be distinct")
-                    if previous != pair:
-                        if previous and not waiver_allowed(previous, "allow_extra_diff_via",
-                                                           {"extra_vias": pair.max_vias - previous.max_vias}):
-                            errors.append(f"{previous.strength}_RULE_CONFLICT: protected pair {pair.name}")
-                            continue
-                        pairs[pair.name] = pair
-                        changes.append(f"diff_pair:{pair.name}")
-                contract.diff_pairs = list(pairs.values())
-            else:
-                patch[key] = value
         except (TypeError, ValueError, KeyError) as exc:
             errors.append(f"{key}: {exc}")
 
+    receipts = []
+    preview = contract
     try:
-        preview, applied, warnings = apply_upstream_semantic_patch(board, contract, patch)
-        changes.extend(applied)
+        result = compile_intent_patch(
+            board, contract, patch, current_revision=session.revision, board_digest=session.board_digest,
+            contract_digest=session.contract_digest, allow_unsupported_passthrough=True,
+        )
+        preview = result.resolved_v2
+        receipts = [r.model_dump(mode="json") for r in result.receipts]
+        changes.extend(result.changes)
+        errors.extend(result.errors)
+        warnings.extend(result.warnings)
+        for r in result.receipts:
+            if r.status == "UNSUPPORTED" and r.kind not in _FUTURE:
+                unsupported.append(dict(key=r.kind, intent_id=r.intent_id, status=r.status,
+                                        phase="P2" if r.kind in {"thermal", "STEP", "controlled_impedance"} else "P1"))
+            if r.kind == "decoupling" and any("multiple pads" in w for w in r.warnings):
+                ambiguities.extend(r.warnings)
         ambiguities.extend(sorted(set(preview.ambiguities) - set(contract.ambiguities)))
         for warning in warnings:
             if "ambiguous" in warning.lower() and warning not in ambiguities:
@@ -174,7 +183,15 @@ def validate_draft(session, draft):
         for conflict in resolve_effective_rules(board, preview).rule_conflicts:
             if conflict not in rules.rule_conflicts:
                 errors.append(f"H0_RULE_CONFLICT: {conflict}")
-    except (TypeError, ValueError, KeyError) as exc:
+    except (TypeError, ValueError, KeyError, AttributeError) as exc:
         errors.append(str(exc))
-    return dict(valid=not (errors or unsupported or ambiguities), errors=errors, warnings=warnings,
-                unsupported_items=unsupported, ambiguities=ambiguities, unknown_keys=unknown, preview_changes=changes)
+    conflicts = [r["intent_id"] for r in receipts if r["status"] == "CONFLICTED"]
+    conflicts.extend(e for e in errors if "RULE_CONFLICT" in e and e not in conflicts)
+    data = dict(valid=not (errors or unsupported or ambiguities or conflicts), errors=errors, warnings=warnings,
+                unsupported_items=unsupported, ambiguities=ambiguities, unknown_keys=unknown, preview_changes=changes,
+                receipts=receipts, conflicts=conflicts, schema_version=preview.schema_version)
+    return data, preview
+
+
+def validate_draft(session, draft):
+    return compile_draft(session, draft)[0]

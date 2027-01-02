@@ -9,6 +9,7 @@ from .components import ComponentsMixin
 from .diagnostics import DiagnosticsMixin
 from .intent import validate_draft
 from .models import INPUTS, QueryCoverage, QueryResult
+from .placement_eval import PlacementEvalMixin
 from .session import EngineeringSession
 from .space import SpaceMixin
 
@@ -33,7 +34,7 @@ def _validated(method):
     return invoke
 
 
-class EngineeringQueryService(ComponentsMixin, SpaceMixin, DiagnosticsMixin):
+class EngineeringQueryService(ComponentsMixin, SpaceMixin, PlacementEvalMixin, DiagnosticsMixin):
     def __init__(self, session: EngineeringSession):
         self.session = session
 
@@ -85,6 +86,7 @@ class EngineeringQueryService(ComponentsMixin, SpaceMixin, DiagnosticsMixin):
     query_components = _validated(ComponentsMixin.query_components)
     query_topology = _validated(ComponentsMixin.query_topology)
     analyze_space = _validated(SpaceMixin.analyze_space)
+    evaluate_placement = _validated(PlacementEvalMixin.evaluate_placement)
     inspect_diagnostics = _validated(DiagnosticsMixin.inspect_diagnostics)
     check_release_readiness = _validated(DiagnosticsMixin.check_release_readiness)
 

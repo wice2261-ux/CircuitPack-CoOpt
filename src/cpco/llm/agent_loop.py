@@ -643,6 +643,54 @@ def _apply_decoupling_targets(board, contract, targets, changes, warnings):
         changes.append(f"decoupling_target:{cap.designator}->{target.designator}")
 
 
+_LEGACY_PATCH_KEYS = {
+    "layer_policy", "anchor_hints", "component_keepouts", "spatial_locks", "module_groups",
+    "net_classes", "net_class_neck_down", "decoupling_max_dist_mm", "decoupling_targets",
+    "diff_pair_max_vias", "zone_hints", "rationale",
+}
+
+
+def _needs_intent_compiler(contract, patch):
+    """Keep legacy best-effort parsing only for the original, unversioned suggestions."""
+    from coopt_v2.protocol import IntentPatch
+
+    if contract.schema_version == "2.1" or contract.intent_meta or contract.intents:
+        return True
+    if (patch.keys() - _LEGACY_PATCH_KEYS) & IntentPatch.model_fields.keys():
+        return True
+    layer = patch.get("layer_policy")
+    if isinstance(layer, dict) and layer.keys() - {"policy"}:
+        return True
+    for section in ("spatial_locks", "component_keepouts", "decoupling"):
+        if section in patch or (section == "decoupling" and "decoupling_targets" in patch):
+            if any(row.strength in ("H0", "H1") for row in getattr(contract, section)):
+                return True
+    fields = {
+        "module_groups": {"pack_id", "mode"},
+        "spatial_locks": {"comp_ref", "lock_type", "edge", "allow_courtyard_overhang", "facing", "mating_clearance_mm"},
+        "component_keepouts": {"comp_ref", "margin_mm", "prohibit_types", "layer_ids", "reason"},
+        "net_classes": {"name", "nets", "width_mm", "clearance_mm", "neck_down"},
+    }
+    for section, legacy in fields.items():
+        rows = patch.get(section)
+        if isinstance(rows, list) and any(isinstance(row, dict) and row.keys() - legacy for row in rows):
+            return True
+    classes = patch.get("net_classes")
+    if isinstance(classes, list) and any(isinstance(row, dict) and not {"nets", "width_mm"} <= row.keys()
+                                         for row in classes):
+        return True
+    hints = {h.hint_id: h.model_dump() for h in contract.zone_hints}
+    rows = patch.get("zone_hints")
+    if isinstance(rows, list):
+        for row in rows:
+            if not isinstance(row, dict) or not isinstance(row.get("hint_id"), str):
+                continue
+            prior = hints.get(row.get("hint_id"))
+            if prior and any(prior.get(key) != value for key, value in row.items()):
+                return True
+    return False
+
+
 def apply_upstream_semantic_patch(
     board: BoardIRv2,
     base_contract: Contractv2,
@@ -651,13 +699,18 @@ def apply_upstream_semantic_patch(
     provenance: str = "agent_upstream_semantic",
 ) -> tuple[Contractv2, list[str], list[str]]:
     """Deterministically validate and apply a Stage 1 semantic patch onto Contractv2."""
+    if _needs_intent_compiler(base_contract, patch):
+        from coopt_v2.adapters.intent_compiler import compile_intent_patch
+        from coopt_v2.query.session import _digest
+
+        result = compile_intent_patch(
+            board, base_contract, patch, provenance=provenance, current_revision=EngineeringSession.revision,
+            board_digest=_digest(board), contract_digest=_digest(base_contract),
+        )
+        return result.resolved_v2, result.changes, [*result.warnings, *result.errors]
+
     changes: list[str] = []
-    supported = {
-        "layer_policy", "anchor_hints", "component_keepouts", "spatial_locks", "module_groups",
-        "net_classes", "net_class_neck_down", "decoupling_max_dist_mm", "decoupling_targets",
-        "diff_pair_max_vias", "zone_hints", "rationale",
-    }
-    warnings = [f"Ignored unsupported upstream patch key: {k!r}" for k in patch if k not in supported]
+    warnings = [f"Ignored unsupported upstream patch key: {k!r}" for k in patch if k not in _LEGACY_PATCH_KEYS]
     refs = component_refs(board)
     known_packs = {g.pack_id for g in base_contract.module_groups}
     known_classes = {nc.name for nc in base_contract.net_classes}

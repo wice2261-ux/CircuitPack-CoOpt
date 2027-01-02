@@ -8,12 +8,14 @@ from time import monotonic
 from math import ceil, floor, hypot, isqrt
 
 from ortools.sat.python import cp_model as cp
-from shapely.geometry import box
+from shapely.geometry import Polygon, box
 from shapely.ops import unary_union
 
 from .._geometry import (courtyard_world, footprint_to_world, packing_footprint_world, pad_center_world,
                          silkscreen_overlaps, silkscreen_world)
 from ..eval import audit_board_v2
+from ..eval._intent_eval import evaluation_id, intent_trace_enabled, primitive_evaluation
+from ..intent_geometry import direction, slots
 from ..planner.density_field import escape_throats
 from ..planner.mating import EDGES, opening_edge
 from ..planner.topology import evaluate_port_inversions, port_face_misalignments
@@ -24,10 +26,10 @@ from ..planner.placement import (
 )
 from ..protocol import EngineCapabilities, PlacementEngineV2, PlacementPlanV2
 from ..protocol.rules import resolve_effective_rules
-from .objective import _pad_offsets, objective_terms
+from .objective import _pad_offsets, objective_terms, placement_intent_terms
 from ..planner.urban import derive_urban_zone_hints
 from .hierarchical import hierarchical_seed, zone_constraints, zone_overflow
-from .packing import obstacles, pack_seed
+from .packing import Obstacle, region_obstacles, pack_seed
 
 S = 1000
 
@@ -214,7 +216,7 @@ def _constrain_geometry(model, bounds, layers, obstacles, limit, frozen):
     for i, rect in frozen.items():
         include(layers[i], rect, intervals[i])
     # Obstacles may intersect one another. Never impose mutual disjointness on them.
-    for rect, side, ref, margin in obstacles:
+    for rect, side, targets, margin, exceptions in obstacles:
         a,b,c,d = [round(v*S) for v in rect]
         gap = round(margin*S)
         if a >= c or b >= d:
@@ -222,10 +224,13 @@ def _constrain_geometry(model, bounds, layers, obstacles, limit, frozen):
         obstacle = [model.new_fixed_size_interval_var(lo-gap, hi-lo+2*gap, "obstacle")
                     for lo, hi in ((a,c), (b,d))]
         for layer, items in by_side.items():
-            if side and layer != side or ref and (ref not in intervals or layers.get(ref) != layer):
+            if side and layer != side:
                 continue
-            if ref:
-                model.add_no_overlap_2d(*zip(obstacle, intervals[ref]))
+            if targets or exceptions:
+                for cid, part in intervals.items():
+                    if (layers[cid] == layer and cid not in exceptions and cid not in frozen
+                            and (not targets or cid in targets)):
+                        model.add_no_overlap_2d(*zip(obstacle, part))
             else:
                 include(layer, box(a-gap,b-gap,c+gap,d+gap), obstacle)
     for layer, items in by_side.items():
@@ -233,11 +238,8 @@ def _constrain_geometry(model, bounds, layers, obstacles, limit, frozen):
             model.add_no_overlap_2d(*zip(*items, *group))
 
 
-def _seed_intent_residuals(board, contract, blocks, seed, seed_turns, layers, refs):
-    """Return movable anchors involved in violations, and the electrical subset."""
-    if not (contract.zone_hints or contract.decoupling or contract.diff_pairs):
-        return set(), set()
-    components = {c.id: c for c in board.components}
+def _seed_intent_residuals(board, contract, blocks, seed, seed_turns, layers, refs, *, include_ids=None):
+    """Reconstruct world poses before testing residuals, including rigid members."""
     poses = pose_map(board, None)
     owners = {i: b.anchor for b in blocks if not b.fixed for i in b.offsets}
     for group in contract.module_groups:
@@ -253,7 +255,17 @@ def _seed_intent_residuals(board, contract, blocks, seed, seed_turns, layers, re
             px, py = seed.get(i, (x+dx, y+dy))
             poses[i] = poses[i].model_copy(update=dict(x_mm=px, y_mm=py, layer=layers[i],
                                                        angle_deg=(poses[i].angle_deg+90*k)%360))
-    dirty, electrical = set(), set()
+    result = _placement_residuals(board, contract, poses, refs, owners)
+    # Original v2.0 callers unpacked a pair before intent IDs existed.
+    if include_ids is None:
+        include_ids = intent_trace_enabled(contract)
+    return result if include_ids else result[:2]
+
+
+def _placement_residuals(board, contract, poses, refs, owners):
+    components = {c.id: c for c in board.components}
+    dirty, electrical, ids = set(), set(), set()
+    targets = []
     zones, gaps = zone_constraints(contract, contract.zone_hints, refs)
     outline = board.board_outline_bbox
     if outline:
@@ -264,6 +276,19 @@ def _seed_intent_residuals(board, contract, blocks, seed, seed_turns, layers, re
         for hint in hints:
             if zone_overflow(hint, p.x_mm, p.y_mm, center if outline else (p.x_mm, p.y_mm)) > 1e-9:
                 dirty.add(i)
+                ids.add(evaluation_id(hint, 0))
+                if hint.zone_bbox:
+                    targets.append(box(*hint.zone_bbox.bounds))
+    packs = {group.pack_id: group.members for group in contract.module_groups}
+    for hint in contract.zone_hints:
+        if hint.flow_axis:
+            axis, sign = direction(hint.flow_axis.upper())
+            coord = ("x_mm", "y_mm")[axis]
+            chain = [refs[r] for target in hint.targets for r in packs.get(target, [target]) if r in refs]
+            if any(sign*(getattr(poses[j], coord)-getattr(poses[i], coord)) < -1e-9
+                   for i, j in zip(chain, chain[1:])):
+                dirty.update(chain)
+                ids.add(evaluation_id(hint, 0))
     boxes = {}
     if gaps:
         rules = resolve_effective_rules(board, contract)
@@ -279,6 +304,10 @@ def _seed_intent_residuals(board, contract, blocks, seed, seed_turns, layers, re
             x, y, u, v = boxes[j]
             if max(l-u, x-r, b-v, y-t) < gap-1e-9:
                 dirty.update((i, j))
+                for hint in zones[i] + zones[j]:
+                    _, links = zone_constraints(contract, [hint], refs)
+                    if max(l-u, x-r, b-v, y-t) < links[i].get(j, -float("inf"))-1e-9:
+                        ids.add(evaluation_id(hint, 0))
 
     def point(i, endpoint, net, pin=""):
         matches = [p for p in components[i].pads if p.net == net and (not pin or p.pad_number == pin)
@@ -293,8 +322,9 @@ def _seed_intent_residuals(board, contract, blocks, seed, seed_turns, layers, re
             continue
         cap = point(i, a, pair.power_net, a.pad_number if a else "")
         target = point(j, b, pair.power_net, b.pad_number if b else pair.target_pin)
-        if cap is not None and target is not None and cap.distance(target) > pair.max_dist_mm+1e-9:
+        if cap is None or target is None or cap.distance(target) > pair.max_dist_mm+1e-9:
             electrical.update((i, j))
+            ids.add(evaluation_id(pair, 0))
     if contract.diff_pairs:
         plan = PlacementPlanV2(poses=list(poses.values()))
         flow, _ = zone_constraints(contract, derive_urban_zone_hints(board, contract), refs)
@@ -302,20 +332,50 @@ def _seed_intent_residuals(board, contract, blocks, seed, seed_turns, layers, re
             chain = [s.comp_id for s in pair.stages] or [refs[t] for t in pair.flow_chain if t in refs]
             axis = next((h.flow_axis.upper() for i in chain for h in flow[i] if h.flow_axis), "")
             if axis:
-                attr = "y_mm" if "Y" in axis else "x_mm"
-                sign = -1 if "-" in axis else 1
+                d, sign = direction(axis)
+                attr = ("x_mm", "y_mm")[d]
                 for i, j in zip(chain, chain[1:]):
                     if sign*(getattr(poses[j], attr)-getattr(poses[i], attr)) < .1-1e-9:
-                        electrical.update((i, j))
+                        electrical.update(chain)
+                        ids.add(evaluation_id(pair, 0))
             for src, dst in zip(pair.stages, pair.stages[1:]):
                 segment = pair.model_copy(update={"stages": [src, dst]})
                 view = contract.model_copy(update={"diff_pairs": [segment]})
                 nets = {pair.positive_net, pair.negative_net}
                 if (evaluate_port_inversions(board, plan, view, nets).polarity_crossings
                         or port_face_misalignments(board, plan, view)):
-                    electrical.update((src.comp_id, dst.comp_id))
+                    electrical.update(chain)
+                    ids.add(evaluation_id(pair, 0))
+    if contract.intents or targets:
+        bodies = {i: courtyard_world(components[i], p) for i, p in poses.items()}
+    for index, item in enumerate(contract.intents):
+        result = primitive_evaluation(item, board, poses, bodies)
+        if result.status == "SATISFIED":
+            continue
+        ids.add(evaluation_id(item, index))
+        dirty.update(result.violated_refs)
+        if item.kind == "symmetry_array":
+            members = [refs[m] for m in item.members]
+            dirty.update(members)
+            cx, cy = item.center_hint_mm or result.measured["center_mm"]
+            px, py = (result.measured[f"pitch_{axis}_mm"] for axis in "xy")
+            for i, (a, b) in zip(members, slots(item)):
+                x, y, u, v = bodies[i].bounds
+                tx, ty = cx+a*px, cy+b*py
+                targets.append(box(tx-(u-x)/2, ty-(v-y)/2, tx+(u-x)/2, ty+(v-y)/2))
+        elif item.kind == "spatial_relation":
+            dirty.update(refs[m] for m in item.subject_refs + item.object_refs)
+            if item.region_bbox:
+                targets.append(box(*item.region_bbox.bounds))
+        elif item.owner_ref:
+            dirty.add(refs[item.owner_ref])
+        elif item.mode == "keepin":
+            targets.append(box(*item.bbox.bounds) if item.bbox else Polygon(item.polygon_mm))
+    if targets:
+        area = unary_union(targets)
+        dirty.update(i for i in owners if area.distance(bodies[i]) <= 2.)
     return ({owners[i] for i in dirty | electrical if i in owners},
-            {owners[i] for i in electrical if i in owners})
+            {owners[i] for i in electrical if i in owners}, ids)
 
 
 def _refine_electrical(model, request, original, layers, xy, rotations, *, soft=False):
@@ -477,7 +537,7 @@ class CPSATPlacementEngineV2(PlacementEngineV2):
         large = movable_count >= 20 and scope is None and not request.local_window
         construct = False
         if scope is None and not request.local_window and not unlocks:
-            construct = bool(hints) or (large and not request.iteration and
+            construct = bool(hints or (fresh and contract.intents)) or (large and not request.iteration and
                 (fresh or not scorer.legal(PlacementPlanV2(poses=list(previous.values())))))
         # A non-cardinal source (e.g. diagonal header) cannot reach an absolute
         # cardinal lock by quarter turns. Rebase independent rotatable parts.
@@ -575,20 +635,20 @@ class CPSATPlacementEngineV2(PlacementEngineV2):
         # Already reserved half_gap in the packing boxes. Notches and internal
         # cutouts need the remaining setback, as does the coarse seed.
         margin = max(0., edge_gap - half_gap) if edge_bounds else 0.
-        avoid = list(obstacles(board, contract, outline, scorer.cutouts, refs, edge_margin=margin))
+        avoid = list(region_obstacles(board, contract, outline, scorer.cutouts, refs, edge_margin=margin))
         neighbours = []
         if scope is not None:
             # Frozen footprints are obstacles, with no rotation, grid or objective variables.
             window = box(*request.local_window.bounds)
-            avoid = [(rect, side, ref, margin) for rect, side, ref, margin in avoid
-                     if (not ref or ref in scope.members) and window.intersects(box(*rect).buffer(margin))]
+            avoid = [o for o in avoid if (not o.target_ids or o.target_ids & scope.members)
+                     and window.intersects(box(*o.bounds).buffer(o.margin))]
             for i in sorted(components.keys() - scope.members):
                 c, pose = components[i], base[i]
                 shapes = [packing_footprint_world(c, pose, include_silkscreen=use_silkscreen)]
                 shapes.extend(footprint_to_world(p.local_copper(), pose).buffer(half_gap) for p in c.pads)
                 rect = unary_union(shapes).envelope
                 if rect.intersects(window):
-                    neighbours.append((rect.bounds, pose.layer, None, 0))
+                    neighbours.append(Obstacle(rect.bounds, pose.layer, frozenset(), 0))
         seed, seed_turns = {}, {}
         if construct:
             seed, seed_turns = hierarchical_seed(
@@ -599,16 +659,35 @@ class CPSATPlacementEngineV2(PlacementEngineV2):
             seed = pack_seed(request, blocks, components, layers, outline, avoid, pack_local, refs,
                              body_bounds=body_local)
         polish = large and bool(seed_turns)
-        residuals, electrical_residuals = set(), set()
+        residuals, electrical_residuals, residual_ids = set(), set(), set()
         if polish:
-            residuals, electrical_residuals = _seed_intent_residuals(
-                board, contract, blocks, seed, seed_turns, layers, refs)
+            residuals, electrical_residuals, residual_ids = _seed_intent_residuals(
+                board, contract, blocks, seed, seed_turns, layers, refs, include_ids=True)
         pinned = {b.anchor for b in blocks if polish and not b.fixed
                   and b.anchor not in residuals and not hints.keys() & b.offsets.keys()}
         macros = {b.anchor for b in blocks if len(b.offsets) > 1 or len(components[b.anchor].pads) > 3}
-        metrics = dict(frozen_by_solver=len(pinned & macros), unfrozen_for_residuals=len(residuals))
+
+        def metrics(plan):
+            frozen = (initial_pins if plan is pinned_candidate else pinned) & macros
+            result = dict(frozen_by_solver=len(frozen), unfrozen_for_residuals=len(residuals))
+            if intent_trace_enabled(contract) or residuals or request.local_window or status == cp.UNKNOWN:
+                result.update(frozen_comp_ids=sorted(i for b in blocks if b.anchor in frozen for i in b.offsets),
+                              unfrozen_comp_ids=sorted(i for b in blocks if b.anchor in residuals for i in b.offsets),
+                              residual_intent_ids=sorted(residual_ids), polish_active=polish, seeded=bool(seed_turns),
+                              global_infeasibility_proven=False)
+            return result
+
+        # A coarse grid relative to each source pose can make exact alignment
+        # or a sensitive offset impossible even when the board has ample room.
+        precise = {refs[m] for a in contract.symmetry_arrays for m in a.members}
+        for rule in contract.spatial_relations:
+            if rule.relation == "align" and rule.tolerance_mm < .1:
+                precise.update(refs[m] for m in rule.subject_refs + rule.object_refs)
         pitch = 50 if request.local_window and not fresh else 100
         model = cp.CpModel()
+        if pinned:
+            freeze = model.new_bool_var("polish")
+            model.add_assumption(freeze)
         limit = ceil((max(map(abs, outline.bounds)) + 100)*S)
         xy, rotations, bounds, shifts, anchors = {}, {}, {}, {}, {}
         decisions = defaultdict(list)
@@ -625,8 +704,8 @@ class CPSATPlacementEngineV2(PlacementEngineV2):
                 costs.append(2 * pitch * (1 - bits[turn]))
             model.add_exactly_one(bits)
             if anchor in pinned:
-                model.add(bits[turn] == 1)
-            elif block.fixed or not block.rotate:
+                model.add(bits[turn] == 1).only_enforce_if(freeze)
+            if block.fixed or not block.rotate:
                 model.add(bits[turn if block.fixed else 0] == 1)
             for k, bit in enumerate(bits):
                 model.add_hint(bit, int(k == turn))
@@ -636,7 +715,7 @@ class CPSATPlacementEngineV2(PlacementEngineV2):
                 if block.fixed:
                     coords.append(round(value*S))
                 else:
-                    step = 1 if axis in normal_axes else pitch
+                    step = 1 if axis in normal_axes or precise.intersection(block.offsets) else pitch
                     grid = model.new_int_var(-limit//step, limit//step, "grid")
                     decisions[anchor].append(grid)
                     origin = round(hint*S) % step if seed_turns else 0 if fresh else round(value*S) % step
@@ -645,7 +724,8 @@ class CPSATPlacementEngineV2(PlacementEngineV2):
                     if anchor in pinned:
                         # Pin the macro skeleton and polish passive neighbourhoods.
                         span = 0 if anchor in macros else 500
-                        model.add_linear_constraint(coords[-1], round(hint*S)-span, round(hint*S)+span)
+                        model.add_linear_constraint(coords[-1], round(hint*S)-span,
+                                                    round(hint*S)+span).only_enforce_if(freeze)
             anchors[anchor] = coords
             for i, (dx,dy) in block.offsets.items():
                 rotations[i] = bits
@@ -759,6 +839,7 @@ class CPSATPlacementEngineV2(PlacementEngineV2):
                 for left, right in zip(rotations[first], rotations[other]):
                     model.add(left == right).only_enforce_if(mismatch.Not())
                 costs.append(limit * mismatch)
+        costs.extend(placement_intent_terms(model, request, original, base, layers, xy, rotations, outline, S))
         # A large solve can consume the whole budget. Include electrical
         # residuals in its first objective rather than relying on spare time.
         if electrical_residuals:
@@ -778,7 +859,9 @@ class CPSATPlacementEngineV2(PlacementEngineV2):
         if large and params.max_time_in_seconds >= 10:
             params.max_deterministic_time = min(params.max_time_in_seconds/5, movable_count/15)
         if polish:
-            params.max_time_in_seconds = min(4., max(.01, params.max_time_in_seconds-(monotonic()-started)))
+            available = params.max_time_in_seconds - (monotonic()-started)
+            # Leave a budget for a full-model retry when the seed has unresolved goals.
+            params.max_time_in_seconds = min(4., max(.01, available * (.65 if pinned and residual_ids else 1)))
         params.cp_model_probing_level = 0
         params.linearization_level = 0
         status = solver.solve(model)
@@ -806,9 +889,57 @@ class CPSATPlacementEngineV2(PlacementEngineV2):
                         x_mm=x+dx+u, y_mm=y+dy+v, layer=layers[i], angle_deg=(original[i].angle_deg+90*k)%360))
             return PlacementPlanV2(poses=list(poses.values()))
 
+        reports = {}
+
+        def report_for(plan):
+            # Cache only actual candidates, never the many transient rounding probes.
+            key = id(plan)
+            if key not in reports:
+                report = audit_board_v2(board, plan, contract=contract, rigid_edge_unlocks=authorized)
+                if not any(plan is candidate for candidate in candidates) and plan is not refined:
+                    return report
+                reports[key] = report
+            return reports[key]
+
+        def verified(plan):
+            baseline = scope.source_audit if scope is not None else None
+            if use_silkscreen and silkscreen_overlaps(components, pose_map(board, plan), movable):
+                return False
+            if not scorer.legal(plan, authorized, source_audit=baseline):
+                return False
+            if board.tracks or board.vias or any(r.is_filled and r.kind == "copper_zone"
+                                                 for r in board.geometry_regions):
+                audit = report_for(plan)
+                if baseline is not None:
+                    changes = audit.compare_defects(baseline)
+                    return not changes.new and not changes.worsened
+                return not audit.lexicographic_key()[0]
+            return True
+
+        refined = None
         elapsed = solver.wall_time
         candidates = [extract(True)] if solved else []
-        refined = None
+        initial_pins = pinned.copy()
+        pinned_candidate = candidates[0] if pinned and solved else None
+        if pinned:
+            owners = {i: b.anchor for b in blocks if not b.fixed for i in b.offsets}
+            remaining_ids = set()
+            if solved and residual_ids:
+                _, _, remaining_ids = _placement_residuals(board, contract, pose_map(board, candidates[0]),
+                                                           refs, owners)
+            if not solved or remaining_ids & residual_ids or not verified(candidates[0]):
+                # Drop *all* polish assumptions, keeping the same exact geometry and hard rules.
+                model.clear_assumptions()
+                model.add(freeze == 0)
+                pinned.clear()
+                params.max_time_in_seconds = max(.01, (request.time_budget_s or 2.5) - (monotonic()-started))
+                status = solver.solve(model)
+                elapsed += solver.wall_time
+                if status == cp.MODEL_INVALID:
+                    raise ValueError(model.validate())
+                if status in (cp.FEASIBLE, cp.OPTIMAL):
+                    solved = True
+                    candidates.insert(0, extract(True))
         # Reserve a short second search for the electrically critical neighbourhood.
         # Fix unrelated blocks and bound base-cost degradation.
         if solved and not request.local_window and not request.target_nets and not polish:
@@ -852,31 +983,6 @@ class CPSATPlacementEngineV2(PlacementEngineV2):
             candidates.append(extract(False))
         if not fresh and scope is None and not hints:
             candidates.append(PlacementPlanV2(poses=list(base.values())))
-        reports = {}
-
-        def report_for(plan):
-            if refined is None or (plan is not refined and plan is not candidates[0]):
-                return audit_board_v2(board, plan, contract=contract, rigid_edge_unlocks=authorized)
-            key = plan is refined
-            if key not in reports:
-                reports[key] = audit_board_v2(board, plan, contract=contract, rigid_edge_unlocks=authorized)
-            return reports[key]
-
-        def verified(plan):
-            baseline = scope.source_audit if scope is not None else None
-            if use_silkscreen and silkscreen_overlaps(components, pose_map(board, plan), movable):
-                return False
-            if not scorer.legal(plan, authorized, source_audit=baseline):
-                return False
-            if board.tracks or board.vias or any(r.is_filled and r.kind == "copper_zone"
-                                                 for r in board.geometry_regions):
-                audit = report_for(plan)
-                if baseline is not None:
-                    changes = audit.compare_defects(baseline)
-                    return not changes.new and not changes.worsened
-                return not audit.lexicographic_key()[0]
-            return True
-
         def quality(plan):
             ports = evaluate_port_inversions(board, plan, contract)
             passed = sum(item.geom_pass for item in report_for(plan).decoupling_reports)
@@ -908,7 +1014,7 @@ class CPSATPlacementEngineV2(PlacementEngineV2):
         for index, plan in enumerate(candidates):
             if verified(plan):
                 plan.engine_name = self.describe().engine_name
-                plan.metrics.update(metrics)
+                plan.metrics.update(metrics(plan))
                 plan.iteration = request.iteration
                 plan.score = scorer.hpwl(scorer.positions(plan))
                 plan.score_breakdown = {"cp_seconds": elapsed, "placement_seconds": monotonic()-started}
@@ -931,7 +1037,7 @@ class CPSATPlacementEngineV2(PlacementEngineV2):
                         repaired = translate(trial, block.offsets, dx, dy)
                         if verified(repaired):
                             repaired.engine_name = self.describe().engine_name
-                            repaired.metrics.update(metrics)
+                            repaired.metrics.update(metrics(repaired))
                             repaired.iteration = request.iteration
                             repaired.score = scorer.hpwl(scorer.positions(repaired))
                             repaired.warnings.append(f"Repaired rounding at {block.anchor} by {delta} mm")

@@ -12,6 +12,7 @@ from ..planner.placement import component_refs, pose_map
 from ..planner.topology import _port_map, _stage_chords, _tree_chords, count_inversions
 from ..planner.urban import derive_urban_zone_hints
 from .halo import compute_routing_halos_mm
+from .intent_terms import primitive_terms
 
 
 def _halo_terms(model, board, contract, poses, bounds, scale):
@@ -56,6 +57,13 @@ def _pad_offsets(pad, pose, scale):
     a = round(scale * (x * cos(theta) - y * sin(theta)))
     b = round(scale * (x * sin(theta) + y * cos(theta)))
     return ((a, b), (-b, a), (-a, -b), (b, -a))
+
+
+def placement_intent_terms(model, request, original, base, layers, xy, rotations, outline, scale):
+    if not (request.contract.intents or request.contract.component_keepouts):
+        return []
+    return primitive_terms(model, request, original, base, layers, xy, rotations, outline,
+                           component_refs(request.board), scale, _pad_offsets)
 
 
 def _orientation_terms(model, request, poses, rotations, xy, positions, offsets, scale):

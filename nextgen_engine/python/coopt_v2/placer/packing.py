@@ -2,9 +2,10 @@
 
 from collections import defaultdict
 from math import ceil, floor
+from typing import NamedTuple
 
 import numpy as np
-from shapely.geometry import box
+from shapely.geometry import Polygon, box
 
 from .._geometry import pad_center_world
 from ..protocol import ComponentPoseV2
@@ -46,23 +47,98 @@ def preserved_via_bounds(board):
             yield (via.x_mm-radius, via.y_mm-radius, via.x_mm+radius, via.y_mm+radius)
 
 
-def obstacles(board, contract, outline, cutouts, refs, *, edge_margin=0):
+class Obstacle(NamedTuple):
+    bounds: tuple[float, float, float, float]
+    layer: str | None
+    target_ids: frozenset[str]
+    margin: float
+    except_ids: frozenset[str] = frozenset()
+
+    def applies_to(self, cid, layer):
+        return ((not self.layer or self.layer == layer)
+                and (not self.target_ids or cid in self.target_ids) and cid not in self.except_ids)
+
+
+def _ids(names, refs):
+    return frozenset(refs.get(name, name) for name in names if name)
+
+
+def _layers(region):
+    for side, layer in (("TOP", 1), ("BOTTOM", 2)):
+        if 12 in region.layer_ids or layer in region.layer_ids:
+            yield side
+
+
+def _shape(region):
+    return Polygon(region.polygon_mm) if region.polygon_mm else box(*region.bbox.bounds)
+
+
+def keepins(contract, refs, cid, layer):
+    """Board keepins are modeled by their envelope and audited as exact polygons."""
+    for region in contract.region_constraints:
+        if (region.scope == "board" and region.mode == "keepin" and layer in _layers(region)
+                and "COMPONENT" in map(str.upper, region.prohibit_types)
+                and (not region.target_refs or cid in _ids(region.target_refs, refs))
+                and cid not in _ids(region.except_refs, refs)):
+            yield region, _shape(region).bounds
+
+
+def component_gaps(contract, refs, layers):
+    """Movable exclusions follow their owner regardless of insertion order."""
+    gaps = defaultdict(dict)
+    bound = [r for r in contract.region_constraints if r.scope == "component_bound" and r.mode == "keepout"]
+    for rule in [*contract.component_keepouts, *bound]:
+        if "COMPONENT" not in map(str.upper, rule.prohibit_types):
+            continue
+        owner = refs.get(getattr(rule, "comp_ref", None) or rule.owner_ref)
+        if owner not in layers:
+            continue
+        targets = _ids(getattr(rule, "target_refs", ()), refs) or layers.keys()
+        # Boundary contact counts as an intersection in the exact audit.
+        # Quantize before adding the extra micron to avoid rounding it twice.
+        gap = (ceil(rule.margin_mm*1000-1e-9)+1)/1000
+        for cid in sorted(targets - _ids(rule.except_refs, refs) - {owner}):
+            if layers.get(cid) in _layers(rule):
+                gaps[owner][cid] = gaps[cid][owner] = max(gap, gaps[owner].get(cid, 0.))
+    return gaps
+
+
+def region_obstacles(board, contract, outline, cutouts, refs, *, edge_margin=0):
     for rect in preserved_via_bounds(board):
-        yield rect, None, None, .001  # Both sides, with a micron for solver rounding.
+        yield Obstacle(rect, None, frozenset(), .001)
     for shape, margin in ((outline.envelope.difference(outline), edge_margin), (cutouts, max(.001, edge_margin))):
         for rect in rectangles(shape):
-            yield rect, None, None, margin
+            yield Obstacle(rect, None, frozenset(), margin)
     for region in board.geometry_regions:
         if region.kind != "keepout" or (region.prohibit_types and
                                         "COMPONENT" not in map(str.upper, region.prohibit_types)):
             continue
+        exempt = _ids([region.bound_comp_id, *region.except_comp_ids], refs)
         for side, layer in (("TOP", 1), ("BOTTOM", 2)):
             if region.applies_to([layer]):
                 for rect in rectangles(region.polygon):
-                    yield rect, side, None, .001
+                    yield Obstacle(rect, side, frozenset(), .001, exempt)
+    for region in contract.region_constraints:
+        if (region.scope != "board" or region.mode != "keepout"
+                or "COMPONENT" not in map(str.upper, region.prohibit_types)):
+            continue
+        targets, exempt = _ids(region.target_refs, refs), _ids(region.except_refs, refs)
+        for rect in rectangles(_shape(region)):
+            for side in _layers(region):
+                yield Obstacle(rect, side, targets, .001, exempt)
     for lock in contract.spatial_locks:
         if lock.lock_type == "forbid_zone" and lock.zone_bbox:
-            yield lock.zone_bbox.bounds, None, refs.get(lock.comp_ref, lock.comp_ref or None), .001
+            yield Obstacle(lock.zone_bbox.bounds, None, _ids([lock.comp_ref], refs), .001)
+
+
+def obstacles(board, contract, outline, cutouts, refs, *, edge_margin=0):
+    """Legacy four-tuples. Expand only the obstacles needing per-component scope."""
+    for item in region_obstacles(board, contract, outline, cutouts, refs, edge_margin=edge_margin):
+        if not item.target_ids and not item.except_ids:
+            yield item.bounds, item.layer, None, item.margin
+        else:
+            for cid in sorted((item.target_ids or set(refs.values())) - item.except_ids):
+                yield item.bounds, item.layer, cid, item.margin
 
 
 def pack_seed(request, blocks, components, layers, outline, obstacles, bounds, refs, *, body_bounds=None):
@@ -153,7 +229,12 @@ def pack_seed(request, blocks, components, layers, outline, obstacles, bounds, r
             l, b, r, t = (v + shift[k%2] for k, v in enumerate((body_bounds or bounds)[i]))
             valid &= (xx >= x0-l) & (xx <= x1-r) & (yy >= y0-b) & (yy <= y1-t)
             for exclusions, (l, b, r, t) in ((obstacles, (l, b, r, t)), (placed, rect)):
-                for (a, e, c, d), side, ref, margin in exclusions:
+                for item in exclusions:
+                    if isinstance(item, Obstacle):
+                        if not item.applies_to(i, layers[i]):
+                            continue
+                        item = item.bounds, item.layer, None, item.margin
+                    (a, e, c, d), side, ref, margin = item
                     if (side and layers[i] != side) or (ref and ref != i):
                         continue
                     gap = margin + .05

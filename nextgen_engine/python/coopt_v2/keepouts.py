@@ -69,6 +69,10 @@ def generate_keepouts(board, regions, poses, specs):
         comp = refs.get(spec.comp_ref)
         if comp is None:
             raise ValueError(f"Unknown component keepout owner {spec.comp_ref!r}")
+        for ref in spec.except_refs:
+            if ref not in refs:
+                raise ValueError(f"Unknown component keepout exception {ref!r}")
+        exempt = list(dict.fromkeys(refs[ref].id for ref in spec.except_refs))
         body = courtyard_world(comp, poses[comp.id])
         x, y, u, v = body.bounds
         m = spec.margin_mm
@@ -80,7 +84,8 @@ def generate_keepouts(board, regions, poses, specs):
             covered = set()
             for n in requested:
                 shapes = [r.polygon for r in existing[comp.id]
-                          if r.applies_to([n]) and flags.issubset(map(str.upper, r.prohibit_types))]
+                          if r.applies_to([n]) and flags.issubset(map(str.upper, r.prohibit_types))
+                          and set(r.except_comp_ids) == set(exempt)]
                 if shapes and unary_union(shapes).covers(interior):
                     covered.add(n)
             remaining = [n for n in requested if n not in covered] if covered else [layer]
@@ -99,6 +104,7 @@ def generate_keepouts(board, regions, poses, specs):
                 region = GeometryRegion(
                     region_id=key, kind="keepout", feature_role="keepout", layer_ids=[n],
                     bound_comp_id=comp.id, mutation_policy="component_bound",
+                    except_comp_ids=exempt,
                     prohibit_types=spec.prohibit_types,
                     outer_ring_mm=list(requested_box.exterior.coords),
                 )

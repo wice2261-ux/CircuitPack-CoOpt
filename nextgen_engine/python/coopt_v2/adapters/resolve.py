@@ -87,9 +87,13 @@ def resolve_contract_v2(board: BoardIRv2, legacy_contract=None) -> tuple[Contrac
         contract = legacy_contract.model_copy(deep=True)
     else:
         raw = legacy_contract.model_dump() if isinstance(legacy_contract, BaseModel) else dict(legacy_contract)
-        if raw.get("schema_version", "1.0") not in ("1.0", "2.0"):
+        if raw.get("schema_version", "1.0") not in ("1.0", "2.0", "2.1"):
             raise ValueError(f"Unsupported contract schema version {raw['schema_version']!r}")
-        contract = Contractv2.model_validate({**raw, "schema_version": "2.0"})
+        if raw.get("schema_version", "1.0") == "1.0":
+            raw["schema_version"] = "2.0"
+        contract = Contractv2.model_validate(raw)
+    if contract.intents or contract.intent_meta:
+        contract.schema_version = "2.1"
     if derived:
         for rule in contract.net_classes:
             rule.provenance = "legacy_derived_contract"

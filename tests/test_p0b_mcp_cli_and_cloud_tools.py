@@ -9,7 +9,7 @@ import sys
 
 import pytest
 
-from coopt_v2.query import EngineeringSession, P0B_TOOL_NAMES, QueryResult, mcp_tool_schemas
+from coopt_v2.query import EngineeringSession, P0C_TOOL_NAMES, QueryResult, mcp_tool_schemas
 from cpco import __version__, cli
 from cpco.mcp_server import MCPServer
 
@@ -33,6 +33,7 @@ def test_mcp_subprocess(boardc_eprj3):
         "query_components": {"refs": ["U2", "U4"], "sections": ["pins", "schematic"]},
         "query_topology": {"mode": "net"},
         "analyze_space": {"mode": "edge_slots"},
+        "evaluate_placement": {"mode": "congestion"},
         "validate_intent_draft": {"draft": {}},
         "inspect_diagnostics": {},
         "check_release_readiness": {},
@@ -42,8 +43,8 @@ def test_mcp_subprocess(boardc_eprj3):
         {"jsonrpc": "2.0", "method": "notifications/initialized"},
         _rpc(2, "ping"), _rpc(3, "tools/list"),
         *[_rpc(i, "tools/call", name=name, arguments=args) for i, (name, args) in enumerate(calls.items(), 4)],
-        _rpc(11, "unknown"), _rpc(12, "tools/call", name="plan_eco"),
-        _rpc(13, "tools/call", name="inspect_board", arguments={"project_path": "ignored"}),
+        _rpc(12, "unknown"), _rpc(13, "tools/call", name="plan_eco"),
+        _rpc(14, "tools/call", name="inspect_board", arguments={"project_path": "ignored"}),
     ]
     stream = "\n{bad json\n" + "".join(json.dumps(req) + "\n" for req in requests)
     proc = subprocess.run(
@@ -52,7 +53,7 @@ def test_mcp_subprocess(boardc_eprj3):
     )
     assert hashes() == before
     responses = [json.loads(line) for line in proc.stdout.splitlines()]
-    assert [r["id"] for r in responses] == [None, *range(1, 14)]
+    assert [r["id"] for r in responses] == [None, *range(1, 15)]
     assert all(r["jsonrpc"] == "2.0" for r in responses)
     assert responses[0]["error"]["code"] == -32700
     assert responses[1]["result"] == {
@@ -62,9 +63,10 @@ def test_mcp_subprocess(boardc_eprj3):
     assert responses[2]["result"] == {}
     tools = responses[3]["result"]["tools"]
     assert tools == mcp_tool_schemas()
-    assert tuple(t["name"] for t in tools) == P0B_TOOL_NAMES == tuple(calls)
-    assert not {"evaluate_placement", "analyze_domain", "plan_eco"}.intersection(calls)
-    for reply in responses[4:11]:
+    assert tuple(t["name"] for t in tools) == P0C_TOOL_NAMES == tuple(calls)
+    assert "evaluate_placement" in calls
+    assert not {"analyze_domain", "plan_eco"}.intersection(calls)
+    for reply in responses[4:12]:
         result = reply["result"]
         assert not result["isError"]
         assert json.loads(result["content"][0]["text"]) == result["structuredContent"]
@@ -77,10 +79,10 @@ def test_mcp_subprocess(boardc_eprj3):
         assert {p["pad_number"]: p["pin_name"] for p in row["pins"]} == {
             "1": "IN", "2": "GND", "3": "EN", "4": "NC", "5": "OUT",
         }
-    assert responses[11]["error"]["code"] == -32601
-    assert responses[12]["error"]["code"] == -32602
-    assert responses[13]["result"]["isError"]
-    assert responses[13]["result"]["structuredContent"]["status"] == "error"
+    assert responses[12]["error"]["code"] == -32601
+    assert responses[13]["error"]["code"] == -32602
+    assert responses[14]["result"]["isError"]
+    assert responses[14]["result"]["structuredContent"]["status"] == "error"
 
 
 def test_mcp_unpinned_reload(boardc_eprj3, tmp_path):
@@ -202,7 +204,7 @@ def test_cloud_compile_with_tools():
 
     def respond(request):
         assert request["tool_choice"] == "auto"
-        assert [t["function"]["name"] for t in request["tools"]] == list(P0B_TOOL_NAMES)
+        assert [t["function"]["name"] for t in request["tools"]] == list(P0C_TOOL_NAMES)
         last = request["messages"][-1]
         if last["role"] == "user":
             message = _assistant_call("query_components", '{"refs":["U2"]}')

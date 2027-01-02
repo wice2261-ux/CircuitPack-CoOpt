@@ -111,7 +111,7 @@ class EngineeringSession:
     def ensure_audit(self):
         if self.audit is None:
             routing = getattr(self.routing, "result", self.routing)
-            self.audit = audit_board_v2(self.board, self.placement, routing, self.contract)
+            return audit_board_v2(*deepcopy((self.board, self.placement, routing, self.contract)))
         return self.audit
 
     def with_snapshot(self, *, contract=None, placement=None, routing=None, audit=None, native_drc_summary=None,

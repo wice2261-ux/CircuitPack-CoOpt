@@ -81,11 +81,31 @@ class _Topology(_Page):
 
 
 class _Space(_Page):
-    """Inspect board occupancy, open rectangles, pad escape and edge slots."""
-    mode: Literal["region", "free_space", "area_escape", "edge_slots"]
+    """Inspect occupancy, free rectangles, pad escape, edge slots and group or array fit."""
+    mode: Literal["region", "free_space", "area_escape", "edge_slots", "fit_group", "fit_array"]
     bbox: list[float] | dict[str, float] | None = None
     comp_refs: list[str] | None = None
     grid_step_mm: float = Field(1.0, gt=0)
+    module_id: str | None = None
+    clearance_mm: float = Field(0.0, ge=0, allow_inf_nan=False)
+    rows: int | None = Field(default=None, ge=1)
+    cols: int | None = Field(default=None, ge=1)
+    pitch_x_mm: float | None = Field(default=None, gt=0, allow_inf_nan=False)
+    pitch_y_mm: float | None = Field(default=None, gt=0, allow_inf_nan=False)
+    pattern: Literal["linear", "grid", "mirror", "common_centroid"] | None = None
+
+
+class _PlacementEval(_Page):
+    """Rank orientations, preview poses or sketches, estimate congestion or compare placements."""
+    mode: Literal["rank_orientations", "preview_pose", "preview_sketch", "congestion", "compare"]
+    comp_refs: list[str] | None = None
+    poses: list[dict[str, Any]] | None = None
+    candidate_a: list[dict[str, Any]] | None = None
+    candidate_b: list[dict[str, Any]] | None = None
+    draft: dict[str, Any] | None = None
+    bbox: list[float] | dict[str, float] | None = None
+    time_budget_s: float = Field(0.8, gt=0, le=5.0)
+    grid_step_mm: float = Field(2.0, gt=0, allow_inf_nan=False)
 
 
 class _Draft(_Input):
@@ -95,7 +115,7 @@ class _Draft(_Input):
 
 class _Diagnostics(_Page):
     """Inspect audit results, intent residuals, routing feedback or native object IDs."""
-    mode: Literal["violations", "hotspot", "residuals", "explain_intent", "native_drc"] = "violations"
+    mode: Literal["violations", "hotspot", "residuals", "explain_intent", "infeasible", "native_drc"] = "violations"
     intent_id: str | None = None
     constraint_id: str | None = None
     comp_ref: str | None = None
@@ -110,10 +130,13 @@ class _Release(_Input):
 
 INPUTS = {
     "inspect_board": _Board, "query_components": _Components, "query_topology": _Topology,
-    "analyze_space": _Space, "validate_intent_draft": _Draft, "inspect_diagnostics": _Diagnostics,
+    "analyze_space": _Space, "evaluate_placement": _PlacementEval,
+    "validate_intent_draft": _Draft, "inspect_diagnostics": _Diagnostics,
     "check_release_readiness": _Release,
 }
-P0B_TOOL_NAMES = tuple(INPUTS)
+P0C_TOOL_NAMES = tuple(INPUTS)
+P0_TOOL_NAMES = P0C_TOOL_NAMES
+P0B_TOOL_NAMES = tuple(name for name in INPUTS if name != "evaluate_placement")
 TOOL_SCHEMAS = [
     {"name": name, "description": model.__doc__, "inputSchema": model.model_json_schema()}
     for name, model in INPUTS.items()

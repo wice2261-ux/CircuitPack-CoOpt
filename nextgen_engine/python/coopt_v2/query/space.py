@@ -1,7 +1,7 @@
 """Inspection and conservative, planar placement-space queries."""
 
 from itertools import combinations
-from math import floor, isfinite
+from math import ceil, floor, isfinite
 
 import numpy as np
 import shapely as shp
@@ -11,8 +11,10 @@ from shapely.ops import unary_union
 from cpco.pack.clustering import is_ground_net, is_power_net
 
 from .._geometry import courtyard_world, footprint_to_world, packing_footprint_world, pad_center_world
+from ..intent_geometry import slots
 from ..placer.halo import compute_routing_halos_mm
 from ..protocol.board import GeometryRegion
+from ..protocol.intents import SymmetryArray
 from ..protocol.rules import dedicated_plane_nets, resolve_effective_rules
 from .models import BOARD_SECTIONS, COMPONENT_SECTIONS, TOOL_SCHEMAS
 
@@ -27,11 +29,13 @@ def _capabilities():
         items[tool["name"]] = entry
     items["inspect_board"]["sections"] = list(BOARD_SECTIONS)
     items["query_components"]["sections"] = list(COMPONENT_SECTIONS)
-    items["analyze_space"].update(status="PARTIAL", planned_modes=["fit_group", "fit_array"])
+    for name in ("analyze_space", "evaluate_placement", "validate_intent_draft", "inspect_diagnostics"):
+        items[name]["phase"] = "P0-C"
+    for name in ("fit_group", "fit_array", "SpatialRelation", "SymmetryArray", "RegionConstraint"):
+        items[name] = {"status": "SUPPORTED", "phase": "P0-C"}
     roadmap = {
-        "P0-C": ("evaluate_placement", "fit_group", "fit_array", "SpatialRelation",
-                 "SymmetryArray", "RegionConstraint"),
-        "P1": ("analyze_domain", "plan_eco", "EcoRequest"),
+        "P1": ("analyze_domain", "plan_eco", "EcoRequest", "CurrentLoop", "ElectricalPath",
+               "PowerBranch", "ReturnReference", "ThermalRelation", "HeightRegion"),
         "P2": ("controlled_impedance", "thermal", "STEP"),
     }
     for phase, names in roadmap.items():
@@ -105,24 +109,28 @@ def _bbox(value):
     return box(*coords)
 
 
-def _rectangles(free, step):
+def _rectangles(free, step, *, axes=None):
     """Enumerate maximal full-cell rectangles using a monotone histogram stack."""
     if free.is_empty or not free.area:
         return []
-    x, y, right, top = free.bounds
-    w, h = (right - x) / step, (top - y) / step
-    if w < 1 or h < 1:
-        return []
-    if w * h > 2_000_000:
-        raise ValueError("Grid exceeds 2000000 cells. Increase grid_step_mm or narrow bbox.")
-    width, height = floor(w), floor(h)
-    xs = x + np.arange(width + 1) * step
+    if axes is None:
+        x, y, right, top = free.bounds
+        w, h = (right - x) / step, (top - y) / step
+        if w < 1 or h < 1:
+            return []
+        if w * h > 2_000_000:
+            raise ValueError("Grid exceeds 2000000 cells. Increase grid_step_mm or narrow bbox.")
+        xs = x + np.arange(floor(w) + 1) * step
+        ys = y + np.arange(floor(h) + 1) * step
+    else:
+        xs, ys = axes
+    width, height = len(xs) - 1, len(ys) - 1
     shp.prepare(free)
 
     def cells(row):
         if row == height:
             return np.zeros(width, dtype=bool)
-        return shp.covers(free, shp.box(xs[:-1], y + row * step, xs[1:], y + (row + 1) * step))
+        return shp.covers(free, shp.box(xs[:-1], ys[row], xs[1:], ys[row+1]))
 
     result = []
     heights = np.zeros(width + 1, dtype=int)
@@ -138,12 +146,98 @@ def _rectangles(free, step):
                 left, count = stack.pop()
                 # A clear next row would extend this rectangle upwards.
                 if blocked[end] != blocked[left]:
-                    bounds = [x + step * left, y + step * (row - count), x + step * end, y + step * row]
-                    result.append(dict(bbox=bounds, width_mm=(end - left) * step, height_mm=count * step,
-                                       area_mm2=(end - left) * count * step**2))
+                    bounds = [xs[left], ys[row - count], xs[end], ys[row]]
+                    w, h = bounds[2] - bounds[0], bounds[3] - bounds[1]
+                    result.append(dict(bbox=bounds, width_mm=w, height_mm=h, area_mm2=w*h))
             if value and (not stack or stack[-1][1] < value):
                 stack.append((left, value))
     return sorted(result, key=lambda r: (-r["area_mm2"], r["bbox"]))
+
+
+def _fit_rectangles(free, step):
+    # Vertex lines preserve every maximal rectangle of a rectilinear polygon,
+    # including narrow fractional gaps the ordinary free_space grid can miss.
+    coords = shp.get_coordinates(free)
+    axes = tuple(np.unique(axis) for axis in coords.T)
+    if len(axes[0]) * len(axes[1]) > 2_000_000:
+        return _rectangles(free, step), [f"Complex outline uses conservative full cells, grid_step_mm={step}"]
+    sloped = any(np.any(np.all(np.diff(shp.get_coordinates(ring), axis=0) != 0, axis=1))
+                 for ring in shp.get_rings(shp.get_parts(free)))
+    if sloped:
+        # A triangle can have no complete vertex-grid cell at all.
+        return _rectangles(free, step), [f"Sloped edges use conservative full cells, grid_step_mm={step}"]
+    return _rectangles(free, step, axes=axes), []
+
+
+def _fit_members(components, contract, comp_refs, module_id):
+    if not comp_refs and module_id:
+        group = next((g for g in contract.module_groups if g.pack_id == module_id), None)
+        comp_refs = group.members if group else [c.id for c in components if c.group_id == module_id]
+    if not comp_refs:
+        raise ValueError("Provide comp_refs or a module_id with members")
+    members = []
+    for ref in comp_refs:
+        matches = [c for c in components if ref in (c.id, c.designator)]
+        if len(matches) != 1:
+            raise ValueError(f"Unknown or ambiguous component: {ref}")
+        members.append(matches[0])
+    if len({c.id for c in members}) != len(members):
+        raise ValueError("Members must be distinct")
+    return members
+
+
+def _group_regions(rectangles, members, gap, data):
+    x, y, r, t = unary_union([packing_footprint_world(c, c) for c in members]).bounds
+    w, h = r-x+2*gap, t-y+2*gap
+    data.update(required_size_mm=dict(width=w, height=h),
+                area_margin_ratio=data["free_area_mm2"] / (w*h) - 1 if w*h else None)
+    for rect in rectangles:
+        x, y, r, t = rect["bbox"]
+        for angle, width, height in ((0, w, h), (90, h, w)):
+            dx, dy = r-x-width, t-y-height
+            if min(dx, dy) >= -1e-9:
+                yield dict(**rect, rotation_deg=angle, center_mm=[(x+r)/2, (y+t)/2],
+                           margin_x_mm=max(dx, 0), margin_y_mm=max(dy, 0))
+
+
+def _array_sites(rectangles, members, gap, data, rows, cols, px, py, pattern):
+    n = len(members)
+    if n < 2:
+        raise ValueError("fit_array requires at least two members")
+    rows = rows or ceil(n / (cols or n))
+    cols = cols or ceil(n / rows)
+    if rows * cols < n:
+        raise ValueError("Insufficient array capacity")
+    array = SymmetryArray(members=[c.id for c in members], rows=rows, cols=cols,
+                          pattern=pattern or ("linear" if rows == 1 else "grid"))
+    xs, ys = zip(*slots(array))
+    nx, ny = round(max(xs)-min(xs)), round(max(ys)-min(ys))
+    # Use the common local envelope so eccentric origins are safe too.
+    local = [packing_footprint_world(c, c.model_copy(update=dict(x_mm=0, y_mm=0, angle_deg=0)))
+             for c in members]
+    left, bottom, right, top = unary_union(local).bounds
+    w, h = right-left, top-bottom
+    data.update(rows=ny+1, cols=nx+1, pattern=array.pattern,
+                min_feasible_pitch_mm=dict(x=w+gap, y=h+gap), requested_pitch_mm=dict(x=px, y=py))
+    px, py = px or w+gap, py or h+gap
+    if (nx and px < w+gap-1e-9) or (ny and py < h+gap-1e-9):
+        return
+    bounds = (left+min(xs)*px-gap, bottom+min(ys)*py-gap, right+max(xs)*px+gap, top+max(ys)*py+gap)
+    for rect in rectangles:
+        x, y, r, t = rect["bbox"]
+        for angle in (0, 90):
+            l, b, u, v = bounds
+            available_x, available_y = r-x, t-y
+            if angle:
+                l, b, u, v = -v, l, -b, u
+                available_x, available_y = available_y, available_x
+            x0, y0, x1, y1 = x-l, y-b, r-u, t-v
+            if x0 <= x1+1e-9 and y0 <= y1+1e-9:
+                yield dict(center_range_bbox=[x0, y0, max(x0, x1), max(y0, y1)],
+                           recommended_center_mm=[(x0+x1)/2, (y0+y1)/2], rotation_deg=angle,
+                           max_feasible_pitch_x_mm=(available_x-w-2*gap)/nx if nx else None,
+                           max_feasible_pitch_y_mm=(available_y-h-2*gap)/ny if ny else None,
+                           envelope_size_mm=dict(width=u-l, height=v-b))
 
 
 def _edge_slots(outline, obstacles, distance):
@@ -266,18 +360,28 @@ class SpaceMixin:
         return self.page(rows, cursor, limit, "components", unknowns=unknowns,
                          evidence_level="HEURISTIC_ESTIMATE", assumptions=["routing_halo_is_estimate"])
 
-    def analyze_space(self, mode, bbox=None, comp_refs=None, grid_step_mm=1.0, cursor=None, limit=20):
+    def analyze_space(self, mode, bbox=None, comp_refs=None, grid_step_mm=1.0, cursor=None, limit=20,
+                      module_id=None, clearance_mm=0.0, rows=None, cols=None, pitch_x_mm=None,
+                      pitch_y_mm=None, pattern=None):
         if mode == "area_escape":
             return self._escape(comp_refs, cursor, limit)
-        if mode not in {"edge_slots", "region", "free_space"}:
+        fitting = mode in {"fit_group", "fit_array"}
+        if not fitting and mode not in {"edge_slots", "region", "free_space"}:
             raise ValueError("Invalid space mode")
-        clip = _bbox(bbox) if mode == "region" or (mode == "free_space" and bbox is not None) else None
+        clip = _bbox(bbox) if mode == "region" or (mode != "edge_slots" and bbox is not None) else None
         board, contract = self.session.board, self.session.contract
         regions = _regions(self.session)
         if not any(r.kind == "board_outline" for r in regions):
-            raise ValueError("missing_board_outline")
+            if not fitting or board.board_outline_bbox is None:
+                raise ValueError("missing_board_outline")
+            regions.append(GeometryRegion(region_id="outline_bbox", kind="board_outline",
+                                          outer_ring_mm=list(box(*board.board_outline_bbox.bounds).exterior.coords)))
         gross, usable = _outline(regions, clip)
         components = sorted(self.components, key=lambda c: (c.designator, c.id))
+        if fitting:
+            members = _fit_members(components, contract, comp_refs, module_id)
+            moving = {c.id for c in members}
+            components = [c for c in components if c.id not in moving]
         holes = list(_holes(board, components))
         bodies = [(c, packing_footprint_world(c, c)) for c in components]
         exclusions = [r for r in regions if r.kind == "keepout" or r.feature_role == "mechanical_obstacle"]
@@ -299,13 +403,47 @@ class SpaceMixin:
                              evidence_level="HEURISTIC_ESTIMATE",
                              assumptions=[f"near_edge_mm={grid_step_mm}", "absolute_bbox_edge_projections"])
 
-        occupied = unary_union([shape for _, shape in bodies + holes] + [r.polygon for r in exclusions])
+        blockers = [shape for _, shape in bodies + holes]
+        if fitting:
+            exclusions = [r for r in exclusions if r.bound_comp_id not in moving
+                          and moving.difference(r.except_comp_ids)]
+            refs = {ref for c in members for ref in (c.id, c.designator)}
+            for lock in contract.spatial_locks:
+                if lock.lock_type == "forbid_zone" and lock.zone_bbox and lock.comp_ref in refs:
+                    blockers.append(box(*lock.zone_bbox.bounds))
+            for region in contract.region_constraints:
+                if region.scope != "board" or "COMPONENT" not in region.prohibit_types:
+                    continue
+                if not any((not region.target_refs or {c.id, c.designator}.intersection(region.target_refs))
+                           and not {c.id, c.designator}.intersection(region.except_refs) for c in members):
+                    continue
+                shape = Polygon(region.polygon_mm) if region.polygon_mm else box(*region.bbox.bounds)
+                if region.mode == "keepout":
+                    blockers.append(shape)
+                else:
+                    usable = usable.intersection(shape)
+        occupied = unary_union(blockers + [r.polygon for r in exclusions])
         free = usable.difference(occupied)
         area = max(0.0, usable.area - free.area)
         data = dict(gross_area_mm2=gross.area, cutout_area_mm2=gross.difference(usable).area,
                     net_usable_area_mm2=usable.area, occupied_area_mm2=area, free_area_mm2=free.area,
                     utilization_ratio=area / usable.area if usable.area else None)
         assumption = "Planar union across layers of courtyards, silk boxes, holes and keepouts. Pours excluded."
+        if fitting:
+            assumptions = [assumption, "Envelope fit only. Mobility, mating and routing are unchecked."]
+            rectangles, estimates = _fit_rectangles(free, grid_step_mm)
+            if mode == "fit_group":
+                key = "candidate_regions"
+                candidates = list(_group_regions(rectangles, members, clearance_mm, data))
+                assumptions.append("Rigid envelope of current poses. Internal overlaps are unchecked.")
+            else:
+                key = "candidate_sites"
+                candidates = list(_array_sites(rectangles, members, clearance_mm, data, rows, cols,
+                                               pitch_x_mm, pitch_y_mm, pattern))
+                assumptions.append("Rotation applies to the whole uniform array. Pitch axes are local.")
+            data.update(fits=bool(candidates), comp_refs=[c.designator for c in members])
+            return self.page(candidates, cursor, limit, key, data, assumptions=assumptions + estimates,
+                             evidence_level="HEURISTIC_ESTIMATE" if estimates else "EXACT_GEOMETRY")
         if mode == "free_space":
             return self.page(_rectangles(free, grid_step_mm), cursor, limit, "rectangles", data,
                              evidence_level="HEURISTIC_ESTIMATE",

@@ -6,10 +6,11 @@ from typing import Any, Literal
 from pydantic import Field, model_validator
 
 from .consistency import LengthMetricKind
+from .intents import IntentMeta, IntentPrimitive, IntentStrength, RegionConstraint, SpatialRelation, SymmetryArray
 from .rules import LayerOperationPolicyV2, ManufacturingProfileV2, RunPolicyV2
 from .board import BBox2D, ProtocolModel, Side
 
-ConstraintStrength = Literal["H0", "H1", "S1", "S2"]
+ConstraintStrength = IntentStrength
 
 
 class _ConstraintIntent(ProtocolModel):
@@ -48,6 +49,7 @@ class ComponentKeepoutV2(_ConstraintIntent):
     prohibit_types: list[str] = Field(default_factory=lambda: ["COPPER"], min_length=1)
     margin_mm: float = Field(default=0.5, ge=0, allow_inf_nan=False)
     reason: str = ""
+    except_refs: list[str] = Field(default_factory=list, exclude_if=lambda v: not v)
 
 
 class AnchorHintV2(ProtocolModel):
@@ -121,7 +123,7 @@ class SpatialLockV2(_ConstraintIntent):
     mating_clearance_mm: float = Field(default=0.0, ge=0, allow_inf_nan=False)
 
 
-class MobilityPolicy(ProtocolModel):
+class MobilityPolicy(_ConstraintIntent):
     comp_ref: str
     comp_id: str = ""
     mode: Literal["fixed", "rigid_member", "elastic_member", "free"] = "free"
@@ -201,7 +203,7 @@ class NetClassV2(_ConstraintIntent):
         return self
 
 
-class ZoneHint(ProtocolModel):
+class ZoneHint(_ConstraintIntent):
     hint_id: str
     targets: list[str]
     preferred_zone: Literal[
@@ -241,7 +243,7 @@ class Contractv2(ProtocolModel):
     named_fab_preset: ManufacturingProfileV2 | None = None
     layer_policies: list[LayerOperationPolicyV2] = Field(default_factory=list)
     run_policy: RunPolicyV2 = Field(default_factory=RunPolicyV2)
-    schema_version: Literal["2.0"] = "2.0"
+    schema_version: Literal["2.0", "2.1"] = "2.0"
     name: str = "default"
     preserve_schematic_pins: Literal[True] = Field(default=True, frozen=True)
     module_groups: list[ModuleGroupV2] = Field(default_factory=list)
@@ -258,9 +260,25 @@ class Contractv2(ProtocolModel):
     equity_waivers: list[EquityWaiver] = Field(default_factory=list)
     ambiguities: list[str] = Field(default_factory=list)
     notes: list[str] = Field(default_factory=list)
+    intents: list[IntentPrimitive] = Field(default_factory=list, exclude_if=lambda v: not v)
+    intent_meta: dict[str, IntentMeta] = Field(default_factory=dict, exclude_if=lambda v: not v)
+
+    @property
+    def spatial_relations(self) -> list[SpatialRelation]:
+        return [item for item in self.intents if isinstance(item, SpatialRelation)]
+
+    @property
+    def symmetry_arrays(self) -> list[SymmetryArray]:
+        return [item for item in self.intents if isinstance(item, SymmetryArray)]
+
+    @property
+    def region_constraints(self) -> list[RegionConstraint]:
+        return [item for item in self.intents if isinstance(item, RegionConstraint)]
 
     def with_length_budget(self, source: TypedEndpointRef, target: TypedEndpointRef,
-                           max_routed_len_mm: float, *, max_dist_mm: float | None = None) -> "Contractv2":
+                           max_routed_len_mm: float, *, max_dist_mm: float | None = None,
+                           intent_id: str = "", strength: IntentStrength = "S1",
+                           relax_policy: dict[str, Any] | None = None) -> "Contractv2":
         """Compile any typed same-net pair into the existing audited length records.
 
         The geometric ceiling defaults to the routed ceiling. Supply it separately
@@ -269,9 +287,14 @@ class Contractv2(ProtocolModel):
         if not source.net or source.net != target.net:
             raise ValueError("A length budget requires two endpoints on the same net")
         pair = DecouplingV2Constraint(
+            intent_id=intent_id, strength=strength, relax_policy=relax_policy,
             cap_endpoint=source, target_endpoint=target, power_net=source.net,
             cap_ref=source.designator, target_ic=target.designator, target_pin=target.pad_number,
             max_routed_len_mm=max_routed_len_mm,
             max_dist_mm=max_routed_len_mm if max_dist_mm is None else max_dist_mm,
         )
         return self.model_copy(update={"decoupling": [*self.decoupling, pair]})
+
+
+class ContractV21(Contractv2):
+    schema_version: Literal["2.1"] = "2.1"

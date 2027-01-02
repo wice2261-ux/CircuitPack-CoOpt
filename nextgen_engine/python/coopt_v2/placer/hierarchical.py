@@ -1,16 +1,20 @@
 """Deterministic pin-driven macro packing and local legalization."""
 
 from collections import Counter, defaultdict
+from itertools import product
 from math import ceil, cos, floor, hypot, pi, sin
 
 import numpy as np
 from ortools.sat.python import cp_model as cp
 
 from cpco.pack.clustering import is_ground_net, is_power_net
+from ..intent_geometry import pitch_bounds, reflected, sensitive_offset, slots
 from ..planner.mating import EDGES, opening_edge
 from ..planner.urban import derive_urban_zone_hints
 from .halo import routing_halos_and_guard_owners
 from .objective import _pad_offsets
+from .packing import Obstacle
+from ._seed_intents import SeedGuide
 
 
 def zone_constraints(contract, hints, refs):
@@ -56,14 +60,141 @@ def _mask(xs, ys, rect, obstacles, side, cid, halo):
     """Rasterize forbidden anchor rectangles, not individual pad pairs."""
     valid = np.ones((len(ys), len(xs)), dtype=bool)
     l, b, r, t = rect
-    for (x, y, u, v), layer, ref, margin in obstacles:
-        if (layer and side != layer) or (ref and cid != ref):
-            continue
+    for obstacle in obstacles:
+        if isinstance(obstacle, Obstacle):
+            if not obstacle.applies_to(cid, side):
+                continue
+            (x, y, u, v), margin = obstacle.bounds, obstacle.margin
+        else:
+            (x, y, u, v), layer, ref, margin = obstacle
+            if (layer and side != layer) or (ref and cid != ref):
+                continue
         gap = margin + halo
         a, c = xs.searchsorted((x-r-gap, u-l+gap))
         d, e = ys.searchsorted((y-t-gap, v-b+gap))
         valid[d:e, a:c] = False
     return valid
+
+
+def _array_seed(array, scorer, guide, pending, refs, layers, variants, bodies, edges,
+                outline, avoid, placed, hints, zones, pads, nets, weights, pitch):
+    """Score legal translations of a complete sensitive-center template."""
+    members = [refs[r] for r in array.members]
+    template = slots(array)
+    board_center = outline.envelope.centroid.coords[0]
+    center = array.center_hint_mm or board_center
+    left, bottom, right, top = outline.bounds
+    fixed = [j for j, i in enumerate(members) if i in guide.seed]
+    if not fixed:
+        xs = _sites(left, right, pitch, center[0])
+        ys = _sites(bottom, top, pitch, center[1])
+
+    def fixed_center(j, px, py):
+        i = members[j]
+        angle = guide.poses[i].angle_deg + 90*guide.turns[i]
+        sx, sy = sensitive_offset(array, array.members[j], angle, layers[i])
+        x, y = guide.seed[i]
+        return x+sx-template[j][0]*px, y+sy-template[j][1]*py
+
+    def pitches(d):
+        if not any(slot[d] for slot in template):
+            return [0.]
+        low, high = pitch_bounds(array, scorer.board, outline, d)
+        span = max(slot[d] for slot in template) - min(slot[d] for slot in template)
+        high = min(high, (outline.bounds[d+2]-outline.bounds[d])/span)
+        if high < low:
+            return []
+        return sorted({low, min(high, low+1.), (low+high)/2, high})
+
+    def candidate(i, k, dx, dy):
+        xx, yy = xs+dx, ys+dy
+        body, rect = bodies[i][k], variants[i][k]
+        lands = edges[i][k] if i in edges else body
+        valid = _mask(xx, yy, body, avoid, layers[i], i, 0.)
+        valid &= _mask(xx, yy, rect, placed, layers[i], i, 0.)
+        valid &= (xx >= left-min(body[0], lands[0])) & (xx <= right-max(body[2], lands[2]))
+        valid &= ((yy >= bottom-min(body[1], lands[1])) & (yy <= top-max(body[3], lands[3])))[:, None]
+        x, y = xx[None, :], yy[:, None]
+        policy = scorer.mobility.get(i)
+        if policy and policy.allowed_translation_region:
+            l, b, r, t = policy.allowed_translation_region.bounds
+            valid &= (x >= l) & (x <= r) & (y >= b) & (y <= t)
+        if policy and policy.max_drift_mm is not None:
+            source = guide.components[i]
+            valid &= np.hypot(x-source.x_mm, y-source.y_mm) <= policy.max_drift_mm
+        cost = np.where(valid, 0., np.inf)
+        cost += guide.cost(i, k, x, y)
+        if i in hints:
+            h = hints[i]
+            displacement = np.hypot(x-h.x_mm, y-h.y_mm)
+            cost += displacement + 1000*np.maximum(0., displacement-h.radius_mm)
+        for zone in zones.get(i, ()):
+            cost += 100*zone_overflow(zone, x, y, board_center)
+        for pad, offsets in pads[i]:
+            if nets[pad.net]:
+                tx, ty = np.mean(nets[pad.net], axis=0) - offsets[k]
+                cost += weights[pad.net]*(np.abs(x-tx)+np.abs(y-ty))
+        return cost
+
+    # A member's feasible turn can vary by site. Store the cheapest feasible
+    # choice per translation, then install only the winning joint placement.
+    best_cost, best = np.inf, {}
+    bases = range(1 if array.orientation_mode == "free" else 4)
+    for px, py, base in product(pitches(0), pitches(1), bases):
+        if fixed:
+            cx, cy = fixed_center(fixed[0], px, py)
+            if not (left <= cx <= right and bottom <= cy <= top):
+                continue
+            xs, ys = np.array([cx]), np.array([cy])
+        cost = np.abs(xs-center[0]) + np.abs(ys[:, None]-center[1])
+        if fixed and array.center_hint_mm is None:
+            cost.fill(0.)
+        cost += .1*(px+py)
+        selected = {}
+        for j, (ref, i, slot) in enumerate(zip(array.members, members, template)):
+            target = guide.poses[members[0]].angle_deg + 90*(base+2*reflected(array, slot))
+            turns = (range(4) if array.orientation_mode == "free" else
+                     [k for k in range(4) if abs((guide.poses[i].angle_deg+90*k-target+180) % 360-180) < 1e-6])
+            if i in guide.seed:
+                fx, fy = fixed_center(j, px, py)
+                if guide.turns[i] not in turns or max(abs(fx-cx), abs(fy-cy)) > array.tolerance_mm+1e-9:
+                    break
+                continue
+            choice = np.full_like(cost, np.inf)
+            states = np.zeros(cost.shape, dtype=np.int8)
+            loc = np.zeros((2, *cost.shape))
+            for k in turns:
+                angle = (guide.poses[i].angle_deg + 90*k) % 360
+                h = hints.get(i)
+                if (k and not pending[i].rotate) or (h and h.lock_rotation and h.angle_deg is not None
+                                                     and angle != h.angle_deg):
+                    continue
+                sx, sy = sensitive_offset(array, ref, angle, layers[i])
+                dx, dy = slot[0]*px-sx, slot[1]*py-sy
+                value = candidate(i, k, dx, dy)
+                l, b, r, t = variants[i][k]
+                for j, (prior_turn, (ox, oy)) in selected.items():
+                    gap = guide.gaps.get(i, {}).get(j)
+                    if layers[i] != layers[j] and gap is None:
+                        continue
+                    u, v, w, z = np.asarray(variants[j]).T[:, prior_turn]
+                    clearance = np.maximum(np.maximum(dx+l-ox-w, ox+u-dx-r),
+                                           np.maximum(dy+b-oy-z, oy+v-dy-t))
+                    value[clearance < (gap or 0.)-1e-9] = np.inf
+                take = value < choice
+                states[take] = k
+                loc[0, take], loc[1, take] = dx, dy
+                np.minimum(choice, value, out=choice)
+            selected[i] = states, loc
+            cost += choice
+            if cost.min() >= best_cost:
+                break
+        else:
+            row, col = np.unravel_index(cost.argmin(), cost.shape)
+            best_cost = cost[row, col]
+            best = {i: (int(turn[row, col]), float(xs[col]+dx[row, col]), float(ys[row]+dy[row, col]))
+                    for i, (turn, (dx, dy)) in selected.items()}
+    return best
 
 
 def _bypass_bank(parent, caps, pairs, variants, endpoint):
@@ -174,6 +305,23 @@ def hierarchical_seed(scorer, blocks, components, original, layers, outline, avo
                 install(j, 0, original[j].x_mm, original[j].y_mm)
         else:
             pending[i] = block
+
+    guide = None
+    protected = set()
+    if contract.intents or any("COMPONENT" in rule.prohibit_types for rule in contract.component_keepouts):
+        guide = SeedGuide(contract, components, original, refs, layers, seed, turns)
+        protected.update(guide.protected)
+        for array in contract.symmetry_arrays:
+            ids = [refs[r] for r in array.members]
+            protected.update(ids)
+            # Rigid packs and edge locks retain their native placement rules.
+            if any(i not in pending or i in shell or len(pending[i].offsets) > 1 for i in ids if i not in seed):
+                continue
+            sites = _array_seed(array, scorer, guide, pending, refs, layers, variants, body_variants,
+                                edge_bounds, outline, avoid, placed, hints, zones, pads, nets, weights, pitch)
+            for i, (k, x, y) in sites.items():
+                pending.pop(i)
+                install(i, k, x, y)
 
     banks = defaultdict(list)
     if not board.tracks and body_variants != variants:
@@ -347,6 +495,8 @@ def hierarchical_seed(scorer, blocks, components, original, layers, outline, avo
                         cost += weight*(np.abs(x-np.clip(x, low[0], high[0])) +
                                         np.abs(y-np.clip(y, low[1], high[1])))
                 for c, (dx, dy, turn) in members.items():
+                    if guide:
+                        cost += guide.cost(c, turn, x+dx, y+dy)
                     if c in rigid and c in hints:
                         h = hints[c]
                         cost += np.hypot(x+dx-h.x_mm, y+dy-h.y_mm)
@@ -364,6 +514,8 @@ def hierarchical_seed(scorer, blocks, components, original, layers, outline, avo
                                               np.maximum(y+dy+d-oy-t, oy+b-y-dy-v))
                         cost += 100 * np.maximum(0, separation-distance)
                 idx = cost.argmin()
+                if not np.isfinite(cost[idx]):
+                    continue
                 candidate = (float(overflow[idx]) if hint else 0., float(cost[idx]), k, float(x[idx]), float(y[idx]))
                 if best is None or candidate < best:
                     best = candidate
@@ -414,7 +566,8 @@ def hierarchical_seed(scorer, blocks, components, original, layers, outline, avo
     for block in blocks:
         i = block.anchor
         hint = hints.get(i)
-        if (block.fixed or len(block.offsets) > 1 or not block.rotate or i in shell or len(components[i].pads) < 4
+        if (block.fixed or len(block.offsets) > 1 or not block.rotate or i in shell or i in protected
+                or len(components[i].pads) < 4
                 or hint and hint.lock_rotation and hint.angle_deg is not None):
             continue
         others = []

@@ -9,7 +9,12 @@ from .board import (
     BBox2D, BoardIRv2, ComponentV2, DiffPairV2, GeometryRegion, NetV2, PadV2,
     Point2D, TrackV2, ViaV2,
 )
+from .intents import (
+    IntentCompileStatus, IntentEvaluation, IntentEvalStatus, IntentMeta, IntentPatch, IntentPrimitive,
+    IntentReceipt, IntentStrength, LengthBudgetSpec, PatchOperation, RegionConstraint, SpatialRelation, SymmetryArray,
+)
 from .constraints import (
+    ContractV21,
     AnchorHintV2, ComponentKeepoutV2, ConstraintTier, Contractv2, DecouplingV2Constraint, DiffPairStageRef,
     DiffPairV2Constraint, EquityWaiver, LayerPolicyV2, ModuleGroupV2, NetClassV2,
     NeckDownPolicyV2, WidthProfileV2,
@@ -26,6 +31,9 @@ from .spi import (
 )
 
 __all__ = [
+    "ContractV21", "IntentCompileStatus", "IntentEvaluation", "IntentEvalStatus", "IntentMeta", "IntentPatch",
+    "IntentPrimitive", "IntentReceipt", "IntentStrength", "LengthBudgetSpec", "PatchOperation", "RegionConstraint",
+    "SpatialRelation", "SymmetryArray",
     "ContactEvidence", "DefectDiff", "DefectKey", "LengthMetricKind", "SolveStatus",
     "RuleValue", "NativeRuleInventory", "LayerPhysEntryV2", "LayerSpecV2", "LayerOperationPolicyV2",
     "SourceSnapshotV2", "ManufacturingProfileV2", "RunPolicyV2", "ResolvedRuleSet", "resolve_effective_rules",

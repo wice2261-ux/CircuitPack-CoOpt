@@ -31,6 +31,7 @@ class FootprintOutline(ProtocolModel):
 
 class GeometryRegion(PhysicalFeature):
     bound_comp_id: str = ""
+    except_comp_ids: list[str] = Field(default_factory=list, exclude_if=lambda v: not v)
     mutation_policy: Literal["preserve", "replaceable", "derived_rebuildable", "component_bound"] = "replaceable"
     # Source frame is immutable. Routing and audit consume a world projection.
     footprint: FootprintOutline | None = None

@@ -4,7 +4,10 @@ from collections import defaultdict
 import json
 
 from .._geometry import pad_center_world
+from ..adapters._intent_primitives import compile_primitive
 from ..eval.auditor import _DEFECT_FIELDS, _defect_references
+from ..protocol.rules import resolve_effective_rules
+from ..waivers import bottom_exemptions
 from .components import mobility
 
 _POLICY_FIELDS = ("layer_policy_violations", "board_edge_violations", "rigid_drift_violations")
@@ -106,8 +109,9 @@ def _native_ids(item):
 
 
 def _component_refs(source):
-    refs = {source.get(key) for key in ("comp_ref", "comp_id", "cap_ref", "target_ic", "anchor_ref", "designator")}
-    for key in ("members", "targets", "flow_chain", "locked_layers", "target_refs"):
+    fields = ("comp_ref", "comp_id", "cap_ref", "target_ic", "anchor_ref", "designator", "owner_ref")
+    refs = {source.get(key) for key in fields}
+    for key in ("members", "targets", "flow_chain", "locked_layers", "target_refs", "subject_refs", "object_refs"):
         refs.update(source.get(key, []))
     for endpoint in [source.get("cap_endpoint"), source.get("target_endpoint"),
                      *source.get("endpoint_refs", []), *source.get("stages", [])]:
@@ -143,6 +147,8 @@ def _trace(session, components, audit, intent_id, comp_ref):
                 or (not intent_id and refs.intersection(_component_refs(r)))]
     categories = set()
     for kind, values in session.contract.model_dump(mode="json").items():
+        if kind == "intent_meta":
+            values = list(values.values())
         for source in values if isinstance(values, list) else [values]:
             if not isinstance(source, dict):
                 continue
@@ -170,8 +176,20 @@ def _trace(session, components, audit, intent_id, comp_ref):
             elif kind == "net_classes":
                 categories.update(["track_width_violations", "copper_clearance_violations"])
 
+    source_ids = {s["parameters"].get("intent_id") for s in sources} - {None, ""}
+    evaluations = []
+    for e in audit.intent_evaluations:
+        members = _component_refs(e.target) | set(e.violated_refs) | set(e.frozen_by_solver)
+        if (intent_id and e.intent_id == intent_id) or (
+            not intent_id and (e.intent_id in source_ids or refs.intersection(members))
+        ):
+            evaluations.append(e.model_dump(mode="json"))
     if intent_id:
         refs = set()
+        for e in evaluations:
+            refs.update(_component_refs(e["target"]))
+            refs.update(e["violated_refs"])
+            refs.update(e["frozen_by_solver"])
         for source in sources:
             refs.update(_component_refs(source["parameters"]))
             if source["kind"] == "module_groups":
@@ -217,12 +235,93 @@ def _trace(session, components, audit, intent_id, comp_ref):
     })):
         status = "SATISFIED"
     metrics = getattr(session.placement, "metrics", {})
+    # Keep all measurements for a component, projecting the most severe row for convenience.
+    priority = ("CONFLICTED", "VIOLATED", "PARTIALLY_SATISFIED", "UNSUPPORTED", "UNVERIFIED", "SATISFIED")
+    evaluations.sort(key=lambda e: (priority.index(e["status"]), e["intent_id"]))
+    primary = evaluations[0] if evaluations else {}
+    status = primary.get("status", status)
+    frozen = set(metrics.get("frozen_comp_ids", []))
+    if "frozen_comp_ids" not in metrics:
+        frozen.update(i for e in evaluations for i in e["frozen_by_solver"])
+    for cid, part in matched.items():
+        policies[part.designator]["frozen_by_solver"] = cid in frozen
+    reasons.update(reason for e in evaluations for reason in e["blocking_reasons"])
     unknowns = [f"intent:{status}"] if status in {"NOT_FOUND", "UNVERIFIED"} else []
-    if metrics.get("frozen_by_solver"):
+    if metrics.get("frozen_by_solver") and "frozen_comp_ids" not in metrics:
         unknowns.append("solver_freeze_count_only_no_component_attribution")
     return dict(status=status, source_parameters=_ordered(sources), residual=_ordered(selected), violations=violations,
-                mobility=policies, placement_metrics=metrics,
+                mobility=policies, placement_metrics=metrics, intent_evaluations=evaluations,
+                frozen_by_solver=sorted(frozen.intersection(matched)),
+                consumers=list(dict.fromkeys(c for e in evaluations for c in e["consumers"])),
+                measured=primary.get("measured", {}), target=primary.get("target", {}),
+                residual_mm=primary.get("residual_mm"), violated_refs=primary.get("violated_refs", []),
                 blocking_reasons=sorted(reasons | {v["category"] for v in violations})), unknowns
+
+
+def _infeasible(session, audit):
+    """Report conflicting observations separately from any full-model proof."""
+    board, contract = session.board, session.contract
+    metrics = getattr(session.placement, "metrics", {})
+    feedback = getattr(session.routing, "feedback", None)
+    timeout_ids = [w.witness_id for w in feedback.witnesses if w.kind == "solver_timeout"] if feedback else []
+    causes = [key for key in ("polish_active", "frozen_comp_ids", "solver_timeout") if metrics.get(key)]
+    timeout = timeout_ids or (feedback and feedback.failure_counts_by_code.get("solver_timeout"))
+    if timeout and "solver_timeout" not in causes:
+        causes.append("solver_timeout")
+    cores = []
+
+    def add(kind, strength, reason, intent_id="", refs=()):
+        cores.append(dict(kind=kind, strength=strength, reason=reason, intent_id=intent_id, refs=sorted(refs)))
+
+    for conflict in resolve_effective_rules(board, contract).rule_conflicts:
+        add("rule_conflict", "H0", conflict)
+    for e in audit.intent_evaluations:
+        if e.strength in {"H0", "H1"} and e.status in {"VIOLATED", "CONFLICTED"}:
+            add(e.kind, e.strength, e.status, e.intent_id, e.violated_refs)
+
+    # Reuse the compiler's canonical component/group expansion and pitch checks on imported contracts.
+    trial = contract.model_copy(deep=True)
+    for item in contract.intents:
+        try:
+            compile_primitive(board, trial, item)
+        except ValueError as exc:
+            add(item.kind, "H0" if "H0_RULE_CONFLICT" in str(exc) else item.strength, str(exc), item.intent_id)
+
+    refs = {r: c.id for c in board.components for r in (c.id, c.designator)}
+    fixed = {c.id for c in board.components if c.locked}
+    fixed.update(refs.get(s.comp_ref) for s in contract.spatial_locks if s.lock_type == "fixed")
+    fixed.update(refs.get(p.comp_ref) for p in contract.mobility_policies if p.mode == "fixed")
+    policy = contract.layer_policy
+    exempt = bottom_exemptions(board, contract, refs)
+    layers = {refs.get(r, r): layer for r, layer in policy.locked_layers.items()}
+    for cid, layer in layers.items():
+        if policy.policy == "top_only" and layer == "BOTTOM" and cid not in exempt:
+            add("layer_policy", policy.strength, "top_only conflicts with BOTTOM lock", policy.intent_id, [cid])
+    parts = {c.id: c for c in board.components if c.id in fixed}
+    for cid, c in parts.items():
+        layer = layers.get(cid, "TOP" if policy.policy == "top_only" and cid not in exempt else c.layer)
+        if layer != c.layer:
+            add("layer_policy", policy.strength, "Fixed component on prohibited layer", policy.intent_id, [cid])
+    for p in contract.mobility_policies:
+        part = parts.get(refs.get(p.comp_ref))
+        if part and p.allowed_translation_region:
+            x, y, u, v = p.allowed_translation_region.bounds
+            if not (x <= part.x_mm <= u and y <= part.y_mm <= v):
+                add("mobility_policy", p.strength, "Fixed outside translation region", p.intent_id, [part.id])
+    for violation in audit.component_keepout_violations:
+        cid = violation["comp_id"]
+        if cid in fixed:
+            add("fixed_keepout", "H0", "Fixed component inside keepout", violation["region_id"], [cid])
+    for e in audit.intent_evaluations:
+        if e.kind == "region_constraint" and e.status == "VIOLATED":
+            affected = fixed.intersection(refs.get(r, r) for r in e.violated_refs)
+            if affected:
+                add(e.kind, e.strength, "Fixed component violates region", e.intent_id, affected)
+
+    return dict(conflict_cores=_ordered(cores), non_global_causes=causes,
+                global_infeasibility_proven=not causes and metrics.get("global_infeasibility_proven") is True,
+                polish_active=bool(metrics.get("polish_active")), frozen_comp_ids=metrics.get("frozen_comp_ids", []),
+                solver_timeout_witness_ids=sorted(timeout_ids))
 
 
 class DiagnosticsMixin:
@@ -273,19 +372,26 @@ class DiagnosticsMixin:
             return self.group_page(data, ["unrouted_nets", "unconnected_endpoints", "witnesses", "diff_pair_diagnostics"],
                                    cursor, limit, evidence_level="ELECTRICAL_CONNECTIVITY",
                                    unknowns=[] if feedback else ["no_routing_feedback_attached"])
+        if mode == "infeasible":
+            data = _infeasible(session, audit)
+            return self.group_page(data, ["conflict_cores"], cursor, limit, evidence_level="MODEL_BASED_ESTIMATE",
+                                   assumptions=["Local conflicts and audit failures alone do not prove infeasibility."])
         if mode == "residuals":
             data = dict(decoupling=_ordered([r.model_dump(mode="json") for r in audit.decoupling_reports]),
                         diff_pairs=_ordered([r.model_dump(mode="json") for r in audit.diff_pair_reports]),
                         placement_metrics=getattr(session.placement, "metrics", {}))
+            data["intent_evaluations"] = _ordered([e.model_dump(mode="json") for e in audit.intent_evaluations])
+            for key in ("frozen_comp_ids", "unfrozen_comp_ids", "residual_intent_ids"):
+                data[key] = data["placement_metrics"].get(key, [])
             data.update({field: _ordered(getattr(audit, field)) for field in _POLICY_FIELDS})
             unknowns = [f"length_uncertain:{r.constraint_id}" for r in audit.decoupling_reports if r.length_uncertain]
-            return self.group_page(data, ["decoupling", "diff_pairs", *_POLICY_FIELDS], cursor, limit,
+            return self.group_page(data, ["decoupling", "diff_pairs", "intent_evaluations", *_POLICY_FIELDS], cursor, limit,
                                    unknowns=sorted(unknowns), evidence_level="ELECTRICAL_CONNECTIVITY")
         if mode == "explain_intent":
             if intent_id and constraint_id and intent_id != constraint_id:
                 raise ValueError("intent_id and constraint_id must refer to the same constraint")
             data, unknowns = _trace(session, self.components, audit, intent_id or constraint_id, comp_ref)
-            return self.group_page(data, ["source_parameters", "residual", "violations"], cursor, limit,
+            return self.group_page(data, ["intent_evaluations", "source_parameters", "residual", "violations"], cursor, limit,
                                    unknowns=unknowns, evidence_level="UNVERIFIED" if data["status"] in
                                    {"UNVERIFIED", "NOT_FOUND"} else "ELECTRICAL_CONNECTIVITY")
         raise ValueError(f"Unknown diagnostics mode: {mode}")
